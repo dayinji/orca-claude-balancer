@@ -1,5 +1,5 @@
 <!doctype html><html lang="en" class="dark"><head><meta charset="utf-8"><style>
-:root{--orca-background:#18181b;--orca-foreground:#f4f4f5;--orca-card:#232326;--orca-border:#34343a;--orca-muted-foreground:#a1a1aa;--orca-accent:#2e2e33;--orca-ring:#71717a;--orca-font-sans:"Avenir Next","PingFang SC",system-ui,sans-serif;--orca-font-mono:Menlo,monospace}
+:root{--orca-background:#18181b;--orca-foreground:#f4f4f5;--orca-card:#232326;--orca-border:#34343a;--orca-muted-foreground:#a1a1aa;--orca-accent:#2e2e33;--orca-ring:#71717a;--orca-popover:#232326;--orca-popover-foreground:#f4f4f5;--orca-primary:#f4f4f5;--orca-primary-foreground:#18181b;--orca-font-sans:"Avenir Next","PingFang SC",system-ui,sans-serif;--orca-font-mono:Menlo,monospace}
 
 :root { --good:#0ca30c; --warn:#e09b00; --full:#d03b3b; --current:#2f6feb; --time:color-mix(in srgb, var(--orca-foreground) 45%, transparent); }
 html.dark { --warn:#fab219; --full:#e25555; --current:#58a6ff; }
@@ -11,7 +11,7 @@ button:disabled { opacity:.5; cursor:default; }
 .top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:12px; }
 .top h1, .top button { white-space:nowrap; }
 h1 { font-size:16px; font-weight:650; margin:0; }
-.actions { display:flex; gap:6px; }
+.actions { display:flex; gap:6px; align-items:center; }
 .secondary { border:1px solid var(--orca-border); background:var(--orca-card); border-radius:8px; padding:5px 10px; font-weight:550; }
 .secondary:hover:not(:disabled) { background:var(--orca-accent); }
 .icon { border:0; background:transparent; width:30px; height:30px; border-radius:8px; display:inline-flex; align-items:center; justify-content:center; color:var(--orca-muted-foreground); }
@@ -98,22 +98,26 @@ details.how summary { cursor:pointer; font-weight:600; font-size:12px; color:var
 details.how ul { margin:8px 0 0; padding-left:18px; font-size:12px; line-height:1.6; }
 details.how li { margin:4px 0; }
 
+.gear { border:0; background:transparent; width:28px; height:28px; border-radius:8px; display:inline-grid; place-items:center; color:inherit; opacity:.8; cursor:pointer; padding:0; }
+.gear:hover { opacity:1; background:color-mix(in srgb, currentColor 12%, transparent); }
+
 body{width:380px}
-</style></head><body><main><div class="top">
+</style></head><body><main style="container-type:inline-size"><div class="top">
   <h1>Claude quota</h1>
   <div class="actions">
     <button class="toggle" role="switch" aria-checked="false" data-action="autoswitch" data-on="true" title="Automatic switching is off: the plugin only suggests. Click to turn on."><span class="knob"></span>Auto-switch</button>
     <button class="secondary" data-action="resume">↻ Switch & resume</button>
     <button class="icon" data-action="refresh" title="Refresh every account now" aria-label="Refresh"><svg class="" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+    <button class="gear" data-action="settings" title="Settings" aria-label="Settings"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
   </div>
 </div><section class="hero">
   <div class="hero-main">
     <div>
       <p class="eyebrow">Weekly headroom</p>
-      <p class="hero-number">3.7<span> accounts</span></p>
-      <p class="muted">62% left on average · 5/6 available</p>
+      <p class="hero-number">4.4<span> accounts</span></p>
+      <p class="muted">63% left on average · 5/7 available</p>
     </div>
-    <div class="spark" aria-label="Left this week per account"><i class="good" style="flex:1" title="Personal: left 88%"><b style="height:88%"></b></i><i class="good" style="flex:1" title="Team Alpha: left 59%"><b style="height:59%"></b></i><i class="good" style="flex:1" title="Extended 1: left 72%"><b style="height:72%"></b></i><i class="warn" style="flex:1" title="Extended 2: left 45%"><b style="height:45%"></b></i><i class="warn" style="flex:1" title="Side Project: left 34%"><b style="height:34%"></b></i><i class="full" style="flex:1" title="Team Beta: left 75%"><b style="height:75%"></b></i></div>
+    <div class="spark" aria-label="Left this week per account"><i class="good" style="flex:1" title="Personal: left 88%"><b style="height:88%"></b></i><i class="good" style="flex:1" title="Team Alpha: left 59%"><b style="height:59%"></b></i><i class="good" style="flex:1" title="Extended 1: left 72%"><b style="height:72%"></b></i><i class="warn" style="flex:1" title="Extended 2: left 45%"><b style="height:45%"></b></i><i class="warn" style="flex:1" title="Side Project: left 34%"><b style="height:34%"></b></i><i class="full" style="flex:1" title="Team Beta: left 75%"><b style="height:75%"></b></i><i class="full" style="flex:1" title="Contractor: left 70%"><b style="height:70%"></b></i></div>
   </div>
   <p class="pick"><span class="dot good"></span>Using <b>Team Alpha</b><span class="muted"> · 5h 34% · 59% of the week left</span></p><p class="suggest"><span class="dot good"></span>Suggest switching to <b>Personal</b><span class="muted"> · resets in 20h with 88% left; use it before it resets</span><button class="link" data-action="select" data-id="personal">Set as default</button></p><p class="off-hint">Auto-switch is off: nothing switches on its own; use “Set as default” or turn it back on above.</p>
 </section>
@@ -307,6 +311,38 @@ body{width:380px}
   </div>
   <footer>
     <p class="verdict full">5h quota used up, back at 16:08</p>
+    
+  </footer>
+</article><article class="card is-skipped" data-id="lock">
+  <header>
+    <h3>Contractor</h3>
+    <span class="info" title="Score 0.64 = 70% of 7d left ÷ 4d 14h to reset" aria-label="Score 0.64 = 70% of 7d left ÷ 4d 14h to reset">ⓘ</span>
+  </header>
+  <div class="tags"><span class="tag full" title="locked (org disabled): over the candidate limit, so it will not be picked as the new default">Over limit</span></div>
+  <div class="body">
+    <div class="ring full" role="img" aria-label="Left this week 70%">
+  <svg viewBox="0 0 64 64" aria-hidden="true">
+    <circle class="track" cx="32" cy="32" r="26"/>
+    <circle class="arc" cx="32" cy="32" r="26" stroke-dasharray="114.4 163.4"/>
+  </svg>
+  <div class="ring-value"><b>70</b><small>%</small></div>
+</div>
+    <div class="meters"><div class="meter good">
+  <span class="meter-label">5h</span>
+  <span class="bar"><i style="width:10%"></i></span>
+  <span class="meter-value">10% · 20:20</span>
+</div><div class="meter good">
+  <span class="meter-label">7d</span>
+  <span class="bar"><i style="width:30%"></i></span>
+  <span class="meter-value">30% · Tue 05:20</span>
+</div><div class="meter time">
+  <span class="meter-label">Week</span>
+  <span class="bar"><i style="width:35%"></i></span>
+  <span class="meter-value">4d 14h left</span>
+</div></div>
+  </div>
+  <footer>
+    <p class="verdict full">Locked (org disabled)</p>
     
   </footer>
 </article></div>

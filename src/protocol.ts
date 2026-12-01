@@ -1,4 +1,5 @@
 // The panel <-> worker contract, declared once: src/panel.ts, src/view.ts and src/worker.ts read it.
+import type { LanguageSetting, StyleKey } from './prefs'
 import type { AccountUsage, Rules } from './scoring'
 
 export type UsageRow = AccountUsage & { score: number; skip: string | null }
@@ -24,6 +25,8 @@ export type Snapshot = {
   autoSwitch?: boolean
   /** The platform the worker runs on; only macOS (`darwin`) can read Claude's keychain sign-in. */
   platform?: string
+  /** The person's panel style, language setting and refresh interval (0 = manual only). */
+  prefs?: { style: StyleKey; language: LanguageSetting; refreshMinutes: number }
   /** The skip thresholds the rows were judged by, for the panel's wording. */
   rules?: Rules
 }
@@ -38,6 +41,10 @@ declare module 'orca' {
     'usage.poll': { output: Snapshot }
     /** The panel's language (Orca's locale), so worker text matches it. */
     'locale.set': { input: { locale: string }; output: Snapshot }
+    /** Refreshes unless the data is younger than `maxAgeMs` (default 60 s); the panel calls it on open. */
+    'usage.refreshIfStale': { input: { maxAgeMs?: number }; output: Snapshot }
+    /** Changes the panel style, language or refresh interval (stored in the plugin's settings). */
+    'prefs.set': { input: { style?: string; language?: string; refreshMinutes?: number }; output: Snapshot }
     /** Turns all automatic switching on or off (the `autoSwitch` setting). */
     'autoSwitch.set': { input: { on: boolean }; output: Snapshot }
     /** Makes `id` the account new Claude sessions use. */

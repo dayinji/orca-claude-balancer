@@ -254,3 +254,43 @@ test('the panel locale switches worker text to English', async () => {
   assert.equal(await worker.command('claude-balancer.autoSwitchOn'), 'Auto-switch is on')
   await worker.request('locale.set', { locale: 'zh-CN' })
 })
+
+test('style, language and refresh interval persist in settings and reach the snapshot', async () => {
+  fakeBackend({ a: { fiveHour: 10 }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  let snap = await worker.request('prefs.set', { style: 'race', language: 'en', refreshMinutes: 0 })
+  const settings = worker.host.data().settings
+  assert.equal(settings.panelStyle, 'race')
+  assert.equal(settings.language, 'en')
+  assert.equal(settings.refreshMinutes, 0)
+  assert.deepEqual(snap.prefs, { style: 'race', language: 'en', refreshMinutes: 0 })
+  // English wins over Orca's Chinese locale while the setting is English...
+  await worker.request('locale.set', { locale: 'zh-CN' })
+  assert.equal(await worker.command('claude-balancer.autoSwitchOn'), 'Auto-switch is on')
+  // ...and Auto follows Orca's locale again.
+  snap = await worker.request('prefs.set', { language: 'auto' })
+  assert.equal(snap.prefs?.language, 'auto')
+  assert.equal(await worker.command('claude-balancer.autoSwitchOn'), '自动切换已开启')
+  // Unknown values are ignored rather than stored.
+  await worker.request('prefs.set', { style: 'nope', refreshMinutes: 7 })
+  assert.equal(worker.host.data().settings.panelStyle, 'classic')
+  assert.equal(worker.host.data().settings.refreshMinutes, 0)
+})
+
+test('opening the panel refreshes only when the data is older than a minute', async () => {
+  const reads: string[] = []
+  fakeBackend({ a: {}, b: {} }, 'a')
+  const fake = (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend!
+  const inner = fake.usage
+  fake.usage = async (account) => {
+    reads.push(account.id)
+    return inner(account)
+  }
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  await worker.request('usage.refresh')
+  reads.length = 0
+  await worker.request('usage.refreshIfStale', { maxAgeMs: 60_000 })
+  assert.deepEqual(reads, [], 'fresh data is not read again')
+  await worker.request('usage.refreshIfStale', { maxAgeMs: 0 })
+  assert.deepEqual(reads, [], 'the floor of 10 seconds still applies')
+})

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "claude-balancer",
   "name": "Claude Balancer",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Balance quota across several Claude accounts in Orca: usage in the status bar, the freest account picked automatically, one-step switch & resume. 多个 Claude 账号，额度自动均衡。",
   "author": {
     "name": "dayinji",
@@ -129,6 +129,48 @@
         "default": true
       },
       {
+        "key": "panelStyle",
+        "title": "Panel style · 面板样式",
+        "description": "How the Claude Quota panel looks. Also in the panel's palette menu. Claude 额度面板的外观；面板的调色板菜单里也能改。",
+        "type": "string",
+        "default": "classic",
+        "enum": [
+          "classic",
+          "party",
+          "bit",
+          "cockpit",
+          "race",
+          "quiet",
+          "mono"
+        ],
+        "enumLabels": [
+          "Classic · 经典",
+          "The Party (RPG) · 冒险小队",
+          "8-Bit · 像素",
+          "Cockpit (sci-fi) · 驾驶舱",
+          "Grand Prix (racing) · 大奖赛",
+          "Quiet (minimal) · 安静",
+          "Mono Line (minimal) · 单线"
+        ]
+      },
+      {
+        "key": "language",
+        "title": "Language · 语言",
+        "description": "Language of the panel, status bar text and notifications. Auto follows Orca's language. Command palette titles stay bilingual. 面板、状态栏和通知的语言；自动 = 跟随 Orca。命令面板标题保持中英双语。",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "en",
+          "zh"
+        ],
+        "enumLabels": [
+          "Auto · 自动",
+          "English",
+          "简体中文"
+        ]
+      },
+      {
         "key": "autoFailover",
         "title": "Leave at once when the current account runs out · 额度用完时立即切换",
         "description": "Switch immediately when the current default reaches its leave threshold (5h or 7d) or is locked, regardless of the switch gap. Checked every minute from 10 points below the 5h threshold. 当前账号到切走阈值或被锁定时立即切走，不看切换门槛；离 5h 切走阈值 10 个百分点起每分钟检查。",
@@ -189,12 +231,30 @@
       },
       {
         "key": "refreshMinutes",
-        "title": "Refresh interval, minutes · 刷新间隔（分钟）",
+        "title": "Refresh interval · 刷新间隔",
         "type": "integer",
         "default": 10,
-        "minimum": 1,
+        "minimum": 0,
         "maximum": 120,
-        "description": "How often every account is read. 多久读一次所有账号的用量。"
+        "description": "How often every account is read. Off = refresh by hand only. Very short intervals can hit Anthropic's rate limit (429). Near the leave threshold the current account is still checked every minute. Also in the panel's palette menu. 多久读一次所有账号；关 = 只手动刷新。间隔太短可能触发限流（429）。接近切走阈值时仍每分钟检查当前账号。面板的调色板菜单里也能改。",
+        "enum": [
+          0,
+          1,
+          2,
+          5,
+          10,
+          15,
+          30
+        ],
+        "enumLabels": [
+          "Off · 关（手动）",
+          "1 min · 1 分钟",
+          "2 min · 2 分钟",
+          "5 min · 5 分钟",
+          "10 min · 10 分钟",
+          "15 min · 15 分钟",
+          "30 min · 30 分钟"
+        ]
       },
       {
         "key": "notifyOnLimit",

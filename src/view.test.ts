@@ -106,7 +106,7 @@ test('English UI when the locale is not Chinese', () => {
     assert.match(html, /Suggest switching to <b>Extended 4<\/b>/)
     assert.match(html, /How switching works/)
     assert.match(html, /Candidate limit: only accounts under 80% of 5h/)
-    assert.ok(!/[\u4e00-\u9fff]/.test(html.replace(/5h 已用 90%/g, '')), 'no Chinese text besides worker-made reasons')
+    assert.ok(!/[\u4e00-\u9fff]/.test(html.replace(/5h 已用 90%/g, '').replace(/简体中文/g, '')), 'no Chinese text besides worker-made reasons and the language name')
   } finally {
     setLang('zh')
   }

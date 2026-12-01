@@ -1,0 +1,61 @@
+<!doctype html><html lang="zh" class="dark"><head><meta charset="utf-8"><style>
+:root{--orca-background:#18181b;--orca-foreground:#f4f4f5;--orca-card:#232326;--orca-border:#34343a;--orca-muted-foreground:#a1a1aa;--orca-accent:#2e2e33;--orca-ring:#71717a;--orca-popover:#232326;--orca-popover-foreground:#f4f4f5;--orca-primary:#f4f4f5;--orca-primary-foreground:#18181b;--orca-font-sans:"Avenir Next","PingFang SC",system-ui,sans-serif;--orca-font-mono:Menlo,monospace}
+
+* { box-sizing:border-box; }
+body { margin:0; padding:0; background:var(--orca-background); color:var(--orca-foreground); font:13px/1.45 var(--orca-font-sans); }
+.settings { --acc:#2f6feb; --line:var(--orca-border, #e5e5e5); --sub:var(--orca-muted-foreground, #777); padding:14px 16px 24px; max-width:720px; }
+.settings button { font:inherit; color:inherit; cursor:pointer; }
+.settings .sh { display:flex; align-items:center; gap:6px; margin:0 0 16px; }
+.settings .sh h1 { margin:0; font-size:15px; font-weight:650; }
+.settings .back { border:0; background:transparent; width:28px; height:28px; border-radius:8px; display:grid; place-items:center; margin-left:-6px; }
+.settings .back:hover { background:var(--orca-accent, rgba(0,0,0,.06)); }
+.settings section { padding:16px 0; border-top:1px solid var(--line); }
+.settings section:first-of-type { border-top:0; padding-top:0; }
+.settings h2 { margin:0 0 10px; font-size:11px; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:var(--sub); }
+.settings .hint { margin:8px 0 0; font-size:11.5px; color:var(--sub); }
+.settings .tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 150px), 1fr)); gap:8px; }
+.settings .tile { position:relative; display:flex; align-items:center; gap:10px; min-height:52px; padding:8px; text-align:left; border:1px solid var(--line); border-radius:10px; background:var(--orca-card, transparent); }
+.settings .tile:hover { border-color:color-mix(in srgb, var(--acc) 45%, var(--line)); }
+.settings .tile.on { border-color:var(--acc); box-shadow:0 0 0 1px var(--acc) inset; }
+.settings .tile span { font-size:12px; font-weight:550; line-height:1.25; }
+.settings .st-prev { width:48px; height:30px; flex:none; border-radius:5px; box-shadow:0 0 0 1px rgba(0,0,0,.08); }
+.settings .ck { position:absolute; top:6px; right:7px; width:16px; height:16px; border-radius:50%; background:var(--acc); color:#fff; font-size:10px; display:grid; place-items:center; }
+.settings .seg { display:flex; width:100%; border:1px solid var(--line); border-radius:9px; padding:2px; gap:2px; background:var(--orca-card, transparent); }
+.settings .seg-i { flex:1; min-width:0; height:30px; border:0; border-radius:7px; background:transparent; font-size:12px; white-space:nowrap; color:var(--sub); }
+.settings .seg-i:hover { color:var(--orca-foreground); }
+.settings .seg-i.on { background:var(--acc); color:#fff; font-weight:600; }
+.settings .rows { display:grid; }
+.settings .row { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:48px; padding:6px 0; border-bottom:1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+.settings .row:last-child { border-bottom:0; }
+.settings .rl { display:grid; gap:1px; min-width:0; }
+.settings .rl span { font-size:13px; }
+.settings .rl small { font-size:11.5px; color:var(--sub); }
+.settings .tg { flex:none; width:36px; height:22px; border:0; border-radius:999px; background:color-mix(in srgb, var(--orca-foreground) 20%, transparent); position:relative; padding:0; }
+.settings .tg i { position:absolute; top:3px; left:3px; width:16px; height:16px; border-radius:50%; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.3); transition:transform .15s; }
+.settings .tg.on { background:var(--acc); }
+.settings .tg.on i { transform:translateX(14px); }
+.settings .num { flex:none; display:inline-flex; align-items:center; gap:4px; height:30px; padding:0 8px; border:1px solid var(--line); border-radius:8px; background:var(--orca-card, transparent); color:var(--sub); }
+.settings .num:focus-within { border-color:var(--acc); }
+.settings .num input { width:44px; border:0; background:transparent; color:var(--orca-foreground); font:inherit; font-variant-numeric:tabular-nums; text-align:right; outline:none; }
+html.dark .settings { --acc:#4f8dff; }
+@media (min-width:640px) { .settings { padding:20px 28px 28px; } .settings .tiles { grid-template-columns:repeat(4, 1fr); } }
+
+body{width:380px}
+</style></head><body><main><div class="settings">
+  <header class="sh"><button class="back" data-action="back" aria-label="返回"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button><h1>设置</h1></header>
+  <section><h2>外观</h2><div class="tiles" role="radiogroup" aria-label="面板样式"><button class="tile on" data-action="style" data-style="classic" role="radio" aria-checked="true"><svg class="st-prev" viewBox="0 0 64 40" aria-hidden="true"><rect width="64" height="40" rx="5" fill="#f6f6f4"/><rect x="6" y="6" width="52" height="28" rx="4" fill="#ffffff" stroke="rgba(0,0,0,.08)"/><circle cx="17" cy="20" r="7" fill="none" stroke="#16a34a" stroke-width="3"/><rect x="28" y="15" width="24" height="3" rx="1.5" fill="#16a34a"/><rect x="28" y="22" width="16" height="3" rx="1.5" fill="#2f6feb"/></svg><span>经典</span><b class="ck" aria-hidden="true">✓</b></button><button class="tile" data-action="style" data-style="party" role="radio" aria-checked="false"><svg class="st-prev" viewBox="0 0 64 40" aria-hidden="true"><rect width="64" height="40" rx="5" fill="#efe3c8"/><rect x="6" y="6" width="52" height="28" rx="4" fill="#fbf4e2" stroke="rgba(0,0,0,.08)"/><circle cx="17" cy="20" r="7" fill="none" stroke="#d23b3b" stroke-width="3"/><rect x="28" y="15" width="24" height="3" rx="1.5" fill="#d23b3b"/><rect x="28" y="22" width="16" height="3" rx="1.5" fill="#3b6fd2"/></svg><span>冒险小队 · RPG</span></button><button class="tile" data-action="style" data-style="bit" role="radio" aria-checked="false"><svg class="st-prev" viewBox="0 0 64 40" aria-hidden="true"><rect width="64" height="40" rx="5" fill="#9bbc0f"/><rect x="6" y="6" width="52" height="28" rx="4" fill="#8bac0f" stroke="rgba(0,0,0,.08)"/><circle cx="17" cy="20" r="7" fill="none" stroke="#0f380f" stroke-width="3"/><rect x="28" y="15" width="24" height="3" rx="1.5" fill="#0f380f"/><rect x="28" y="22" width="16" height="3" rx="1.5" fill="#2b5fd9"/></svg><span>8-Bit 像素</span></button><button class="tile" data-action="style" data-style="cockpit" role="radio" aria-checked="false"><svg class="st-prev" viewBox="0 0 64 40" aria-hidden="true"><rect width="64" height="40" rx="5" fill="#05080f"/><rect x="6" y="6" width="52" height="28" rx="4" fill="#0b2a3a" stroke="rgba(0,0,0,.08)"/><circle cx="17" cy="20" r="7" fill="none" stroke="#22e3ff" stroke-width="3"/><rect x="28" y="15" width="24" height="3" rx="1.5" fill="#22e3ff"/><rect x="28" y="22" width="16" height="3" rx="1.5" fill="#ff2bd6"/></svg><span>驾驶舱 · 科幻</span></button><button class="tile" data-action="style" data-style="race" role="radio" aria-checked="false"><svg class="st-prev" viewBox="0 0 64 40" aria-hidden="true"><rect width="64" height="40" rx="5" fill="#f3f1ec"/><rect x="6" y="6" width="52" height="28" rx="4" fill="#2b2b2e" stroke="rgba(0,0,0,.08)"/><circle cx="17" cy="20" r="7" fill="none" stroke="#e10600" stroke-width="3"/><rect x="28" y="15" width="24" height="3" rx="1.5" fill="#e10600"/><rect x="28" y="22" width="16" height="3" rx="1.5" fill="#ffd400"/></svg><span>大奖赛 · 赛车</span></button><button class="tile" data-action="style" data-style="quiet" role="radio" aria-checked="false"><svg class="st-prev" viewBox="0 0 64 40" aria-hidden="true"><rect width="64" height="40" rx="5" fill="#ffffff"/><rect x="6" y="6" width="52" height="28" rx="4" fill="#ffffff" stroke="rgba(0,0,0,.08)"/><circle cx="17" cy="20" r="7" fill="none" stroke="#1a1a1a" stroke-width="3"/><rect x="28" y="15" width="24" height="3" rx="1.5" fill="#1a1a1a"/><rect x="28" y="22" width="16" height="3" rx="1.5" fill="#2f6feb"/></svg><span>安静 · 极简</span></button><button class="tile" data-action="style" data-style="mono" role="radio" aria-checked="false"><svg class="st-prev" viewBox="0 0 64 40" aria-hidden="true"><rect width="64" height="40" rx="5" fill="#ffffff"/><rect x="6" y="6" width="52" height="28" rx="4" fill="#ffffff" stroke="rgba(0,0,0,.08)"/><circle cx="17" cy="20" r="7" fill="none" stroke="#000000" stroke-width="3"/><rect x="28" y="15" width="24" height="3" rx="1.5" fill="#000000"/><rect x="28" y="22" width="16" height="3" rx="1.5" fill="#ff4f00"/></svg><span>单线 · 极简</span></button></div></section>
+  <section><h2>语言</h2><div class="seg" role="radiogroup" aria-label="语言"><button class="seg-i on" role="radio" aria-checked="true" data-action="lang" data-lang="auto">自动</button><button class="seg-i" role="radio" aria-checked="false" data-action="lang" data-lang="en">English</button><button class="seg-i" role="radio" aria-checked="false" data-action="lang" data-lang="zh">简体中文</button></div>
+    <p class="hint">用于面板、状态栏和通知；命令面板标题保持中英双语。</p></section>
+  <section><h2>刷新</h2><div class="seg" role="radiogroup" aria-label="刷新间隔"><button class="seg-i" role="radio" aria-checked="false" data-action="interval" data-minutes="0">关</button><button class="seg-i" role="radio" aria-checked="false" data-action="interval" data-minutes="1">1 分</button><button class="seg-i" role="radio" aria-checked="false" data-action="interval" data-minutes="5">5 分</button><button class="seg-i on" role="radio" aria-checked="true" data-action="interval" data-minutes="10">10 分</button><button class="seg-i" role="radio" aria-checked="false" data-action="interval" data-minutes="30">30 分</button></div>
+    <p class="hint">太频繁可能被限流；接近切走阈值时仍每分钟检查当前账号。</p></section>
+  <section><h2>切换</h2><div class="rows">
+    <div class="row"><div class="rl"><span>自动切换</span><small>总开关；关闭后只给建议</small></div><button class="tg on" role="switch" aria-checked="true" data-action="setting" data-key="autoSwitch" data-value="false" aria-label="自动切换"><i></i></button></div>
+    <div class="row"><div class="rl"><span>额度用完时立即切换</span><small>到切走阈值或被锁定时</small></div><button class="tg on" role="switch" aria-checked="true" data-action="setting" data-key="autoFailover" data-value="false" aria-label="额度用完时立即切换"><i></i></button></div>
+    <div class="row"><div class="rl"><span>有明显更好的账号时切换</span><small>别的账号评分高出切换门槛时</small></div><button class="tg on" role="switch" aria-checked="true" data-action="setting" data-key="autoSelect" data-value="false" aria-label="有明显更好的账号时切换"><i></i></button></div>
+    <div class="row"><div class="rl"><span>切走阈值 · 5h</span><small>当前账号用到这里就切走</small></div><label class="num"><input type="number" inputmode="numeric" data-setting="leaveFiveHour" min="1" max="100" step="1" value="95" aria-label="切走阈值 · 5h"><span>%</span></label></div>
+    <div class="row"><div class="rl"><span>切走阈值 · 7d</span><small>100 = 用满才切</small></div><label class="num"><input type="number" inputmode="numeric" data-setting="leaveSevenDay" min="1" max="100" step="1" value="100" aria-label="切走阈值 · 7d"><span>%</span></label></div>
+    <div class="row"><div class="rl"><span>候选上限 · 5h</span><small>超过的账号不会被选成新默认</small></div><label class="num"><input type="number" inputmode="numeric" data-setting="fiveHourSkip" min="1" max="100" step="1" value="80" aria-label="候选上限 · 5h"><span>%</span></label></div>
+    <div class="row"><div class="rl"><span>候选上限 · 7d</span><small>7 天窗口同理</small></div><label class="num"><input type="number" inputmode="numeric" data-setting="sevenDaySkip" min="1" max="100" step="1" value="95" aria-label="候选上限 · 7d"><span>%</span></label></div>
+    <div class="row"><div class="rl"><span>切换门槛</span><small>别的账号评分要高出多少</small></div><label class="num"><input type="number" inputmode="numeric" data-setting="switchMarginPercent" min="0" max="1000" step="1" value="30" aria-label="切换门槛"><span>%</span></label></div>
+  </div><p class="hint">与 Orca 设置 → 插件 → Claude Balancer 中的设置相同。</p></section>
+</div></main></body></html>

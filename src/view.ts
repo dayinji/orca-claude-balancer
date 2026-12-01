@@ -1,7 +1,11 @@
 // The Claude Balancer panel's markup, as pure functions of the worker's snapshot so tests can read
 // it in Node. src/panel.ts puts it on the page and wires the buttons (data-action attributes).
 import { tr } from './i18n'
+import { DEFAULT_PREFS, type MenuPrefs } from './prefs'
+import { GEAR_CSS, gearButton } from './settings-view'
 import type { Snapshot, UsageRow } from './protocol'
+import { SKIN_CSS, SKINS } from './skins'
+import { buildVM } from './vm'
 import {
   advice,
   clock,
@@ -259,7 +263,34 @@ function autoSwitchToggle(data: Snapshot | null, working: boolean): string {
 }
 
 /** The whole panel body. */
+/** The prefs the panel draws with: the snapshot's, else the defaults (Classic). */
+export function panelPrefs(data: Snapshot | null): MenuPrefs {
+  return data?.prefs ?? { ...DEFAULT_PREFS, refreshMinutes: 10 }
+}
+
+/** Whether this snapshot draws in one of the six skins (first-run guides always use Classic). */
+export function usesSkin(data: Snapshot | null): boolean {
+  if (!data || panelPrefs(data).style === 'classic') return false
+  return !guides(data, false).blocking
+}
+
+/** The panel body in the person's chosen style. */
 export function renderPanel(data: Snapshot | null, state: ViewState, now: number): string {
+  if (data && usesSkin(data)) {
+    const prefs = panelPrefs(data)
+    const { notes } = guides(data, state.busy || data.refreshing)
+    const error = data.error ? `<div class="banner full"><b>${tr('Refresh failed', '刷新失败')}</b> ${escapeHtml(data.error)}</div>` : ''
+    return SKINS[prefs.style as keyof typeof SKINS](buildVM(data, state, now), prefs, `<div class="sk-notes">${error}${notes}</div>`)
+  }
+  return renderClassic(data, state, now)
+}
+
+/** The stylesheet for what renderPanel draws: Classic's, or the base plus the skins'. */
+export function panelCss(data: Snapshot | null): string {
+  return usesSkin(data) ? `${SKIN_BASE_CSS}${GUIDE_CSS}${SKIN_CSS}${GEAR_CSS}` : `${STYLES}${GEAR_CSS}`
+}
+
+function renderClassic(data: Snapshot | null, state: ViewState, now: number): string {
   const working = state.busy || data?.refreshing === true
   const head = `<div class="top">
   <h1>${tr('Claude quota', 'Claude 额度')}</h1>
@@ -267,6 +298,7 @@ export function renderPanel(data: Snapshot | null, state: ViewState, now: number
     ${autoSwitchToggle(data, working)}
     <button class="secondary" data-action="resume"${working ? ' disabled' : ''}>↻ ${tr('Switch & resume', '换号续聊')}</button>
     <button class="icon" data-action="refresh" title="${tr('Refresh every account now', '立即刷新所有账号')}" aria-label="${tr('Refresh', '刷新')}"${working ? ' disabled' : ''}><svg class="${working ? 'spin' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+    ${gearButton()}
   </div>
 </div>`
   const message = state.message ? `<div class="banner"><b>${tr('Switch & resume', '换号续聊')}</b> ${escapeHtml(state.message)}</div>` : ''
@@ -296,7 +328,7 @@ button:disabled { opacity:.5; cursor:default; }
 .top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:12px; }
 .top h1, .top button { white-space:nowrap; }
 h1 { font-size:16px; font-weight:650; margin:0; }
-.actions { display:flex; gap:6px; }
+.actions { display:flex; gap:6px; align-items:center; }
 .secondary { border:1px solid var(--orca-border); background:var(--orca-card); border-radius:8px; padding:5px 10px; font-weight:550; }
 .secondary:hover:not(:disabled) { background:var(--orca-accent); }
 .icon { border:0; background:transparent; width:30px; height:30px; border-radius:8px; display:inline-flex; align-items:center; justify-content:center; color:var(--orca-muted-foreground); }
@@ -382,4 +414,21 @@ details.how { margin-top:14px; border-top:1px solid var(--orca-border); padding-
 details.how summary { cursor:pointer; font-weight:600; font-size:12px; color:var(--orca-muted-foreground); }
 details.how ul { margin:8px 0 0; padding-left:18px; font-size:12px; line-height:1.6; }
 details.how li { margin:4px 0; }
+`
+
+/** Classic's first-run guide and banner rules, reused above the skins. */
+const GUIDE_CSS = STYLES.split('\n')
+  .filter((line) => /^\.(guide|empty|banner)\b/.test(line))
+  .join('\n')
+
+const SKIN_BASE_CSS = `
+:root { --good:#0ca30c; --warn:#e09b00; --full:#d03b3b; }
+html.dark { --warn:#fab219; --full:#e25555; }
+* { box-sizing:border-box; }
+body { margin:0; padding:0; background:var(--orca-background); color:var(--orca-foreground); font:13px/1.45 var(--orca-font-sans); }
+@keyframes spin { to { transform:rotate(360deg); } }
+.muted { color:var(--orca-muted-foreground); }
+.sk-notes { font:13px/1.45 var(--orca-font-sans); color:var(--orca-foreground); }
+.sk-notes:not(:empty) { margin:10px 0; }
+.sk-notes .guide, .sk-notes .banner { background:var(--orca-card); }
 `

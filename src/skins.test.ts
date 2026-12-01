@@ -1,0 +1,119 @@
+// Every panel style must draw the same functions from the same view model.
+import { assert, test } from 'orca/testing'
+import { setLang } from './i18n'
+import { effectiveLang, normalizePrefs, REFRESH_CHOICES, STYLE_KEYS, type StyleKey } from './prefs'
+import type { Snapshot } from './protocol'
+import { renderSettings } from './settings-view'
+import { panelCss, renderPanel, usesSkin } from './view'
+import { buildVM } from './vm'
+
+const H = 3_600_000
+const NOW = Date.parse('2026-12-03T12:00:00Z')
+const row = (id: string, team: string, fiveHour: number, sevenDay: number, extra: Record<string, unknown> = {}) => ({
+  id,
+  team,
+  fiveHour,
+  fiveHourResetsAt: NOW + 2 * H,
+  sevenDay,
+  sevenDayResetsAt: NOW + 40 * H,
+  score: (100 - sevenDay) / 40,
+  skip: null as string | null,
+  ...extra
+})
+function sample(style: StyleKey): Snapshot {
+  return {
+    rows: [
+      row('personal', 'Personal', 3, 12),
+      row('alpha', 'Team Alpha', 34, 41),
+      row('beta', 'Team Beta', 100, 25, { skip: '5h at 100%' }),
+      row('lock', 'Contractor', 10, 30, { skip: 'locked (org disabled)', locked: 'org disabled' })
+    ],
+    currentId: 'alpha',
+    currentIsSystem: false,
+    refreshedAt: NOW,
+    refreshing: false,
+    lastDecision: null,
+    lastFailover: { at: NOW - H, from: 'Team Beta', to: 'Team Alpha', reason: '5h at 95%' },
+    autoSwitch: true,
+    error: null,
+    prefs: { style, language: 'en', refreshMinutes: 10 }
+  }
+}
+const idle = { busy: false, message: null }
+
+test('prefs fall back to Classic and Auto, and Auto follows the locale', () => {
+  assert.deepEqual(normalizePrefs(null), { style: 'classic', language: 'auto' })
+  assert.deepEqual(normalizePrefs({ panelStyle: 'party', language: 'zh' }), { style: 'party', language: 'zh' })
+  assert.deepEqual(normalizePrefs({ panelStyle: 'nope', language: 'fr' }), { style: 'classic', language: 'auto' })
+  assert.equal(effectiveLang('auto', 'zh-CN'), 'zh')
+  assert.equal(effectiveLang('auto', 'en-US'), 'en')
+  assert.equal(effectiveLang('en', 'zh-CN'), 'en')
+  assert.equal(effectiveLang('zh', 'en-US'), 'zh')
+  assert.deepEqual([...REFRESH_CHOICES], [0, 1, 2, 5, 10, 15, 30])
+})
+
+test('every style draws every function', () => {
+  setLang('en')
+  for (const style of STYLE_KEYS) {
+    const html = renderPanel(sample(style), idle, NOW)
+    const where = `style ${style}`
+    assert.match(html, /data-action="autoswitch" data-on="false"/, `${where}: auto-switch toggle`)
+    assert.match(html, /data-action="resume"/, `${where}: switch & resume`)
+    assert.match(html, /data-action="refresh"/, `${where}: refresh`)
+    assert.match(html, /data-action="select" data-id="personal"/, `${where}: set as default`)
+    assert.ok(!html.includes('data-action="select" data-id="alpha"'), `${where}: no set-as-default on the current account`)
+    assert.ok(!html.includes('data-action="select" data-id="beta"'), `${where}: no set-as-default when over the limit`)
+    assert.match(html, /<details class="(how|pbox how)"|How switching works/, `${where}: how switching works`)
+    assert.match(html, /data-action="settings"/, `${where}: settings gear`)
+    for (const name of ['Personal', 'Team Alpha', 'Team Beta', 'Contractor']) assert.ok(html.includes(name), `${where}: ${name}`)
+    assert.match(html, />34%?[ <·]/, `${where}: 5h of the current account`)
+    assert.match(html, />?41%?[ <·]/, `${where}: 7d of the current account`)
+    assert.equal(usesSkin(sample(style)), style !== 'classic')
+    assert.ok(panelCss(sample(style)).includes(style === 'classic' ? '.ring' : `.sk-${style}`), `${where}: its stylesheet`)
+  }
+})
+
+test('every style shows the auto-switch-off hint and Chinese text', () => {
+  setLang('zh')
+  for (const style of STYLE_KEYS) {
+    const html = renderPanel({ ...sample(style), autoSwitch: false }, idle, NOW)
+    assert.match(html, /data-action="autoswitch" data-on="true"/, style)
+    assert.match(html, /自动切换已关闭/, `${style}: off hint`)
+  }
+  setLang('en')
+})
+
+test('the view model marks current, recommended, over-limit and locked', () => {
+  setLang('en')
+  const vm = buildVM(sample('quiet'), idle, NOW)
+  const by = Object.fromEntries(vm.accounts.map((a) => [a.id, a]))
+  assert.equal(by.alpha.state, 'current')
+  assert.equal(by.personal.state, 'recommended')
+  assert.equal(by.beta.state, 'over')
+  assert.equal(by.lock.state, 'locked')
+  assert.equal(by.personal.canSelect, true)
+  assert.equal(vm.suggestion?.id, 'personal')
+  assert.equal(vm.lastFailover?.to, 'Team Alpha')
+})
+
+test('the settings page groups style, language, refresh and switching, with one selection each', () => {
+  setLang('en')
+  const html = renderSettings({ panelStyle: 'race', language: 'zh', refreshMinutes: 5, autoSwitch: false, leaveFiveHour: 90 })
+  for (const h of ['Appearance', 'Language', 'Refresh', 'Switching']) assert.ok(html.includes(`<h2>${h}</h2>`), h)
+  assert.equal((html.match(/class="tile( on)?"/g) ?? []).length, 7, 'one tile per style')
+  assert.match(html, /class="tile on" data-action="style" data-style="race"/)
+  assert.equal((html.match(/class="tile on"/g) ?? []).length, 1)
+  assert.match(html, /class="seg-i on"[^>]*data-action="lang" data-lang="zh"/)
+  assert.match(html, /class="seg-i on"[^>]*data-action="interval" data-minutes="5"/)
+  for (const m of [0, 1, 5, 10, 30]) assert.match(html, new RegExp(`data-minutes="${m}"`))
+  assert.ok(!html.includes('data-minutes="2"'), 'only the five main choices')
+  assert.match(html, /data-key="autoSwitch" data-value="true"/, 'auto-switch shows off and turns on')
+  assert.match(html, /data-setting="leaveFiveHour"[^>]*value="90"/)
+  assert.match(html, /data-setting="switchMarginPercent"/)
+  assert.match(html, /data-action="back"/)
+  // A value set elsewhere (2 minutes) still shows as chosen.
+  assert.match(renderSettings({ refreshMinutes: 2 }), /class="seg-i on"[^>]*data-minutes="2"/)
+  setLang('zh')
+  assert.match(renderSettings({}), /<h2>外观<\/h2>[\s\S]*<h2>切换<\/h2>/)
+  setLang('en')
+})

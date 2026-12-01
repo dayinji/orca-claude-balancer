@@ -3,7 +3,8 @@
 // while the plugin is enabled because it owns a status bar item.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { realBackend, type Backend } from './backend'
-import { getLang, langOf, setLang, tr } from './i18n'
+import { getLang, langOf, setLang, tr, type Lang } from './i18n'
+import { effectiveLang, normalizePrefs, REFRESH_CHOICES, type Prefs } from './prefs'
 import type { Snapshot } from './protocol'
 import {
   DEFAULT_RULES,
@@ -40,7 +41,9 @@ type Settings = Rules & {
   autoSwitch: boolean
   autoSelect: boolean
   autoFailover: boolean
+  /** Minutes between full refreshes; 0 means manual only (fast polling still runs). */
   refreshMinutes: number
+  prefs: Prefs
   notifyOnLimit: boolean
 }
 
@@ -98,8 +101,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       autoSwitch: all.autoSwitch !== false,
       autoSelect: all.autoSelect !== false,
       autoFailover: all.autoFailover !== false,
-      refreshMinutes: Math.max(1, num(all.refreshMinutes, 10)),
-      notifyOnLimit: all.notifyOnLimit !== false
+      refreshMinutes: Math.max(0, num(all.refreshMinutes, 10)),
+      notifyOnLimit: all.notifyOnLimit !== false,
+      prefs: normalizePrefs(all)
     }
   }
 
@@ -107,8 +111,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snapshot.rows.find((row) => row.id === snapshot.currentId)
   }
 
+  /** Orca's own language, as the panel last reported it; Auto follows it. */
+  let orcaLang: Lang | null = null
+
+  /** Applies the language setting (or, on Auto, Orca's locale) to everything the worker writes. */
+  async function applyLanguage(): Promise<boolean> {
+    const { prefs } = await settings()
+    const next = effectiveLang(prefs.language, orcaLang ?? getLang())
+    if (next === getLang()) return false
+    setLang(next)
+    return true
+  }
+
   async function publish(next: Snapshot): Promise<Snapshot> {
-    snapshot = next
+    const rules = await settings()
+    snapshot = { ...next, prefs: { ...rules.prefs, refreshMinutes: rules.refreshMinutes } }
+    next = snapshot
     orca.panels.post('usage.changed', snapshot)
     await orca.storage.set(SNAPSHOT_KEY, snapshot)
     await paintStatusBar()
@@ -291,6 +309,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ...numbers, stale: usage.error }
   }
 
+  /** Re-words what the worker wrote (skip reasons, status bar) after a language or pref change. */
+  async function reword(): Promise<Snapshot> {
+    const rules = await settings()
+    return await publish({ ...snapshot, rows: rank(snapshot.rows, rules, Date.now()) })
+  }
+
   /** The master switch, kept in the `autoSwitch` setting so Settings shows it too. */
   async function setAutoSwitch(on: boolean): Promise<Snapshot> {
     await orca.settings.set('autoSwitch', on)
@@ -316,14 +340,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     const rules = await settings()
     if (mine !== generation) return
     if (timer) clearTimeout(timer)
-    const next = nextPoll(current(), rules.refreshMinutes * 60_000, fastMs, rules)
+    // An interval of 0 is manual only: no timed full refresh, but fast polling near the limit stays.
+    const base = rules.refreshMinutes > 0 ? rules.refreshMinutes * 60_000 : Number.POSITIVE_INFINITY
+    const next = nextPoll(current(), base, fastMs, rules)
     fastMs = next.fast ? next.delayMs : null
     if ((snapshot.fastPolling ?? false) !== next.fast) {
       snapshot = { ...snapshot, fastPolling: next.fast }
       orca.log(next.fast ? `current account 5h >= ${fastPollFrom(rules)}%, checking every minute` : 'back to the normal interval')
       orca.panels.post('usage.changed', snapshot)
     }
-    timer = setTimeout(() => void refresh({ currentOnly: next.fast }), next.delayMs)
+    timer = Number.isFinite(next.delayMs) ? setTimeout(() => void refresh({ currentOnly: next.fast }), next.delayMs) : null
     stopTimer = () => timer && clearTimeout(timer)
   }
 
@@ -556,15 +582,28 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('autoSwitch.set', ({ on }) => setAutoSwitch(on))
   orca.panels.handle('locale.set', async ({ locale }) => {
     await loaded
-    const next = langOf(locale)
-    await orca.storage.set(LOCALE_KEY, next)
-    if (next !== getLang()) {
-      setLang(next)
-      // Re-word what the worker wrote (skip reasons) and the status bar in the panel's language.
-      const rules = await settings()
-      await publish({ ...snapshot, rows: rank(snapshot.rows, rules, Date.now()) })
-    }
+    orcaLang = langOf(locale)
+    await orca.storage.set(LOCALE_KEY, orcaLang)
+    if (await applyLanguage()) await reword()
     return snapshot
+  })
+  // Opening the panel refreshes, unless the data is fresh enough (avoids 429 on quick toggles).
+  orca.panels.handle('usage.refreshIfStale', async ({ maxAgeMs }) => {
+    await loaded
+    const age = snapshot.refreshedAt ? Date.now() - snapshot.refreshedAt : Number.POSITIVE_INFINITY
+    if (age < Math.max(10_000, maxAgeMs ?? 60_000) || inFlight) return inFlight ?? snapshot
+    return refresh()
+  })
+  orca.panels.handle('prefs.set', async (input) => {
+    await loaded
+    if (input.style !== undefined) await orca.settings.set('panelStyle', normalizePrefs({ panelStyle: input.style }).style)
+    if (input.language !== undefined) await orca.settings.set('language', normalizePrefs({ language: input.language }).language)
+    if (input.refreshMinutes !== undefined && (REFRESH_CHOICES as readonly number[]).includes(input.refreshMinutes)) {
+      await orca.settings.set('refreshMinutes', input.refreshMinutes)
+      await schedule()
+    }
+    await applyLanguage()
+    return await reword()
   })
   orca.panels.handle('session.switchAndResume', async (input) => ({
     message: await switchAndResume(input.workspaceId)
@@ -594,7 +633,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('claude-balancer.switchAndResume', () => switchAndResume())
   orca.events.on('agent.status.changed', (payload) => onAgentWaiting(payload))
   orca.settings.onDidChange(({ key }) => {
-    if (key === 'refreshMinutes' || key === 'leaveFiveHour' || key === 'fiveHourSkip') void schedule()
+    if (key === 'language' || key === 'panelStyle') {
+      void applyLanguage().then(() => reword())
+    } else if (key === 'refreshMinutes') {
+      void schedule().then(() => reword())
+    } else if (key === 'leaveFiveHour' || key === 'fiveHourSkip') void schedule()
     else if (key === 'autoSwitch') {
       void settings().then((rules) => publish({ ...snapshot, autoSwitch: rules.autoSwitch }))
     } else void paintStatusBar()
@@ -602,8 +645,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // The last snapshot answers panels at once after a restart, before the first refresh lands.
   const loaded = Promise.all([orca.storage.get(SNAPSHOT_KEY), orca.storage.get(LOCALE_KEY)]).then(
-    ([stored, locale]) => {
-      if (locale === 'en' || locale === 'zh') setLang(locale)
+    async ([stored, locale]) => {
+      if (locale === 'en' || locale === 'zh') orcaLang = locale
+      await applyLanguage()
       const last = stored as Snapshot | null
       if (last && Array.isArray(last.rows)) snapshot = { ...last, refreshing: false }
     }

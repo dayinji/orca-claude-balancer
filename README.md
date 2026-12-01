@@ -19,7 +19,8 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
 - **Auto-switch master toggle.** One switch at the top of the panel (also in Settings and the command palette) turns all automatic switching off. The plugin then only suggests, and **Set as default** is one click away.
 - **Switch & resume** (command palette, `⌘⌥K`): for a Claude **terminal** session in the focused workspace, it picks the freest account, resumes the same session in a new terminal on that account and types “continue”. It never answers a Claude dialog for you.
 - **Notifications** when it switches, and when a waiting Claude session's account is out of 5-hour quota.
-- English and Chinese UI, following Orca's language; light and dark themes.
+- **Seven panel styles** and a **language switch** (Auto, English, 简体中文); light and dark themes.
+- **Refreshes when you open the panel** (if the data is over a minute old), and on a timer you choose: off, 1, 5, 10 or 30 minutes.
 
 ![Narrow sidebar and the three rules](assets/screenshot-2.png)
 
@@ -50,9 +51,24 @@ Sign-in tokens are used only in memory, only to call Anthropic's usage endpoint.
 2. Check the cards. The status bar now shows the current default account.
 3. Leave **Auto-switch** on to let the plugin manage the default, or turn it off to get suggestions only.
 
+## Styles
+
+Pick a look from the gear in the panel header → **Settings → Appearance**. Every style shows the same data and every control (auto-switch, switch & resume, refresh, set as default, how switching works), works in narrow and wide sidebars, and follows Orca's light and dark themes. **Classic** is the default.
+
+| Classic | The Party (RPG) | 8-Bit | Cockpit (sci-fi) | Grand Prix (racing) | Quiet | Mono Line |
+| --- | --- | --- | --- | --- | --- | --- |
+| <img src="assets/styles/classic.png" width="150" alt="Classic"> | <img src="assets/styles/party.png" width="150" alt="The Party (RPG)"> | <img src="assets/styles/bit.png" width="150" alt="8-Bit"> | <img src="assets/styles/cockpit.png" width="150" alt="Cockpit (sci-fi)"> | <img src="assets/styles/race.png" width="150" alt="Grand Prix (racing)"> | <img src="assets/styles/quiet.png" width="150" alt="Quiet"> | <img src="assets/styles/mono.png" width="150" alt="Mono Line"> |
+
 ## Settings
 
-In Orca → Settings → Plugins → Claude Balancer:
+The gear in the panel header opens a settings page with four sections. They are the same settings as Orca → Settings → Plugins → Claude Balancer, kept in sync both ways.
+
+<img src="assets/styles/settings-en.png" width="300" alt="The settings page: Appearance tiles, Language, Refresh and Switching">
+
+- **Appearance:** the panel style (default Classic).
+- **Language:** Auto (follows Orca), English or 简体中文, for the panel, the status bar and notifications. Command palette titles are fixed in the plugin manifest, so they stay bilingual.
+- **Refresh:** off (manual only), 1, 5, 10 (default) or 30 minutes. Very short intervals can hit Anthropic's rate limit; near the leave threshold the current account is still checked every minute, whatever this is set to. Opening the panel also refreshes when the data is more than a minute old.
+- **Switching:**
 
 | Setting | Default |
 | --- | --- |
@@ -62,8 +78,7 @@ In Orca → Settings → Plugins → Claude Balancer:
 | Leave threshold, 5h % / 7d % | 95 / 100 |
 | Candidate limit, 5h % / 7d % | 80 / 95 |
 | Switch gap % | 30 |
-| Refresh interval, minutes | 10 |
-| Notify when a waiting Claude session is out of quota | on |
+| Notify when a waiting Claude session is out of quota (Orca Settings only) | on |
 
 A leave threshold set below the candidate limit counts as the candidate limit, so an account you just left is not picked straight back.
 
