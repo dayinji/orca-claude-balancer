@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Balancer · panel directions</title>
+<style>
+/* ---------- page chrome (not part of any option) ---------- */
+:root { --page:#f3f1ee; --ink:#1b1a18; --muted:#77716a; --line:#e2ded8; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--page); color:var(--ink); font:14px/1.5 -apple-system, "SF Pro Text", "Avenir Next", "PingFang SC", sans-serif; }
+.page-head { padding:28px 36px 0; }
+.page-head h1 { margin:0; font-size:22px; letter-spacing:-.01em; }
+.page-head p { margin:6px 0 0; color:var(--muted); max-width:900px; }
+.tabs { display:flex; gap:8px; padding:18px 36px 0; flex-wrap:wrap; position:sticky; top:0; background:var(--page); z-index:5; padding-bottom:12px; border-bottom:1px solid var(--line); }
+.tabs button { font:inherit; border:1px solid var(--line); background:#fff; border-radius:12px; padding:10px 14px; cursor:pointer; text-align:left; min-width:210px; }
+.tabs button b { display:block; font-size:14px; }
+.tabs button span { display:block; color:var(--muted); font-size:12px; }
+.tabs button[aria-selected="true"] { border-color:var(--ink); box-shadow:0 0 0 1px var(--ink) inset; }
+.option { display:none; padding:22px 36px 60px; }
+.option.on { display:block; }
+.option > header h2 { margin:0; font-size:20px; }
+.option > header p { margin:4px 0 0; color:var(--muted); }
+.row { display:flex; gap:28px; flex-wrap:wrap; align-items:flex-start; margin-top:22px; }
+.shot { display:flex; flex-direction:column; gap:8px; }
+.shot > small { color:var(--muted); font-size:12px; letter-spacing:.02em; }
+.frame { container-type:inline-size; border-radius:10px; overflow:hidden; box-shadow:0 0 0 1px rgba(0,0,0,.08), 0 18px 40px -26px rgba(0,0,0,.35); }
+.w380 { width:380px; } .w1000 { width:1000px; }
+.legend { margin-top:26px; color:var(--muted); font-size:12px; max-width:1000px; }
+
+/* ===================================================================== */
+/* A · HALO — refined minimal, large concentric rings, soft depth        */
+/* ===================================================================== */
+.halo { --bg:#f5f5f7; --card:rgba(255,255,255,.82); --ink:#1d1d1f; --sub:#6e6e73; --hair:rgba(0,0,0,.08); --good:#30d158; --warn:#ff9f0a; --bad:#ff453a; --blue:#0a84ff; --track:rgba(0,0,0,.06);
+  background:radial-gradient(120% 60% at 100% 0%, #e9f0ff 0%, transparent 60%), var(--bg); color:var(--ink); font:13px/1.45 -apple-system, "SF Pro Text", "Helvetica Neue", "PingFang SC", sans-serif; padding:18px; }
+.halo.dark { --bg:#000; --card:rgba(28,28,30,.86); --ink:#f5f5f7; --sub:#98989d; --hair:rgba(255,255,255,.1); --track:rgba(255,255,255,.08); background:radial-gradient(120% 60% at 100% 0%, #10213f 0%, transparent 60%), var(--bg); }
+.halo .top { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.halo h1 { font-size:20px; font-weight:700; letter-spacing:-.02em; margin:0; }
+.halo .tools { display:flex; gap:6px; align-items:center; }
+.halo .seg { display:inline-flex; align-items:center; gap:8px; background:var(--card); border:1px solid var(--hair); border-radius:999px; padding:5px 12px 5px 6px; font-weight:600; font-size:12px; backdrop-filter:blur(12px); }
+.halo .sw { width:30px; height:18px; border-radius:999px; background:var(--good); position:relative; }
+.halo .sw::after { content:""; position:absolute; right:2px; top:2px; width:14px; height:14px; border-radius:50%; background:#fff; box-shadow:0 1px 3px rgba(0,0,0,.3); }
+.halo .pill { background:var(--blue); color:#fff; border:0; border-radius:999px; padding:7px 13px; font-weight:600; font-size:12px; }
+.halo .icon { width:30px; height:30px; border-radius:50%; border:1px solid var(--hair); background:var(--card); display:grid; place-items:center; color:var(--sub); }
+.halo .hero { margin-top:16px; background:var(--card); border:1px solid var(--hair); border-radius:22px; padding:18px; box-shadow:0 20px 40px -30px rgba(0,0,0,.4); backdrop-filter:blur(20px); display:grid; gap:14px; }
+.halo .hero .big { display:flex; align-items:center; gap:16px; }
+.halo .hero .num { font-size:44px; font-weight:700; letter-spacing:-.04em; line-height:1; }
+.halo .hero .num small { font-size:14px; font-weight:500; color:var(--sub); letter-spacing:0; margin-left:4px; }
+.halo .hero .cap { color:var(--sub); font-size:12px; }
+.halo .now, .halo .sugg { display:flex; align-items:center; gap:10px; padding:10px 12px; border-radius:14px; background:var(--track); }
+.halo .sugg { background:color-mix(in srgb, var(--good) 12%, transparent); }
+.halo .now b, .halo .sugg b { font-weight:650; }
+.halo .now .sub, .halo .sugg .sub { color:var(--sub); font-size:12px; }
+.halo .sugg .act { margin-left:auto; color:var(--good); font-weight:600; font-size:12px; white-space:nowrap; }
+.halo .grid { margin-top:16px; display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap:12px; }
+.halo .card { background:var(--card); border:1px solid var(--hair); border-radius:22px; padding:16px; display:grid; grid-template-columns:96px 1fr; gap:14px; align-items:center; box-shadow:0 18px 36px -30px rgba(0,0,0,.45); position:relative; }
+.halo .card.cur { box-shadow:0 0 0 2px var(--blue), 0 18px 40px -24px color-mix(in srgb, var(--blue) 70%, transparent); }
+.halo .card.dim { opacity:.62; }
+.halo .card h3 { margin:0; font-size:15px; font-weight:650; letter-spacing:-.01em; }
+.halo .badges { display:flex; gap:5px; flex-wrap:wrap; margin-top:4px; }
+.halo .b { font-size:10.5px; font-weight:600; padding:2px 8px; border-radius:999px; }
+.halo .b.cur { color:var(--blue); background:color-mix(in srgb, var(--blue) 14%, transparent); }
+.halo .b.rec { color:#1f9d45; background:color-mix(in srgb, var(--good) 18%, transparent); }
+.halo.dark .b.rec { color:var(--good); }
+.halo .b.over { color:var(--bad); background:color-mix(in srgb, var(--bad) 14%, transparent); }
+.halo .b.lock { color:var(--sub); background:var(--track); }
+.halo .kv { margin-top:8px; display:grid; grid-template-columns:auto 1fr; gap:2px 10px; font-size:12px; }
+.halo .kv span { color:var(--sub); }
+.halo .kv b { font-weight:600; font-variant-numeric:tabular-nums; }
+.halo .foot { grid-column:1 / -1; display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--sub); border-top:1px solid var(--hair); padding-top:10px; }
+.halo .foot a { color:var(--blue); font-weight:600; text-decoration:none; }
+.halo .ring text { font-family:inherit; }
+.halo details { margin-top:16px; background:var(--card); border:1px solid var(--hair); border-radius:16px; padding:12px 14px; font-size:12px; }
+.halo summary { cursor:pointer; font-weight:600; }
+.halo details ul { margin:8px 0 0; padding-left:18px; color:var(--sub); }
+.halo .status { margin-top:10px; font-size:11px; color:var(--sub); }
+@container (min-width:700px) {
+  .halo .hero { grid-template-columns:auto 1fr 1fr; align-items:center; }
+}
+
+/* ===================================================================== */
+/* B · SIGNAL BOARD — dense dashboard, heat cells, 7-day reset timeline  */
+/* ===================================================================== */
+.board { --bg:#f7f8fa; --panel:#fff; --ink:#111827; --sub:#6b7280; --hair:#e5e7eb; --h0:#e8f5ec; --h1:#bfe8cb; --h2:#7fd19a; --h3:#f6d58b; --h4:#f4a259; --h5:#e2524a; --blue:#2563eb;
+  background:var(--bg); color:var(--ink); font:12px/1.4 "Avenir Next", "PingFang SC", system-ui, sans-serif; padding:12px; }
+.board.dark { --bg:#0b0f17; --panel:#121826; --ink:#e5e7eb; --sub:#8b93a7; --hair:#232b3b; --h0:#0f2a1b; --h1:#14532d; --h2:#1f8a4c; --h3:#a16207; --h4:#c2410c; --h5:#dc2626; --blue:#60a5fa; }
+.board .bar { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.board h1 { font-size:13px; font-weight:700; margin:0 auto 0 0; text-transform:uppercase; letter-spacing:.08em; }
+.board .chip { border:1px solid var(--hair); background:var(--panel); border-radius:6px; padding:4px 8px; font-weight:600; font-size:11px; display:inline-flex; gap:6px; align-items:center; }
+.board .chip .led { width:8px; height:8px; border-radius:2px; background:var(--h2); }
+.board .chip.primary { background:var(--ink); color:var(--panel); border-color:var(--ink); }
+.board .kpis { margin-top:10px; display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; }
+.board .kpi { background:var(--panel); border:1px solid var(--hair); border-radius:8px; padding:8px 10px; }
+.board .kpi small { color:var(--sub); font-size:10px; text-transform:uppercase; letter-spacing:.06em; }
+.board .kpi b { display:block; font-size:20px; font-variant-numeric:tabular-nums; line-height:1.15; }
+.board .kpi em { font-style:normal; color:var(--sub); font-size:11px; }
+.board .note > span:first-child { white-space:nowrap; }
+.board .note .sub { color:var(--sub); }
+.board .note { margin-top:6px; background:var(--panel); border:1px solid var(--hair); border-left:3px solid var(--h2); border-radius:6px; padding:6px 8px; display:flex; gap:8px; align-items:center; }
+.board .note a { margin-left:auto; color:var(--blue); font-weight:700; text-decoration:none; white-space:nowrap; }
+.board .sect { margin-top:10px; background:var(--panel); border:1px solid var(--hair); border-radius:8px; overflow:hidden; }
+.board .sect > h4 { margin:0; padding:6px 10px; font-size:10px; text-transform:uppercase; letter-spacing:.08em; color:var(--sub); border-bottom:1px solid var(--hair); display:flex; justify-content:space-between; }
+.board table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+.board th { font-size:10px; color:var(--sub); font-weight:600; text-align:left; padding:5px 8px; text-transform:uppercase; letter-spacing:.05em; }
+.board td { padding:5px 8px; border-top:1px solid var(--hair); white-space:nowrap; }
+.board tr.cur td:first-child { box-shadow:inset 3px 0 0 var(--blue); }
+.board .heat { display:inline-block; min-width:38px; text-align:center; border-radius:4px; padding:2px 4px; font-weight:700; color:#111; }
+.board.dark .heat { color:#fff; }
+.board .tag { font-size:9.5px; font-weight:700; padding:1px 5px; border-radius:3px; margin-left:4px; text-transform:uppercase; letter-spacing:.04em; }
+.board .tag.cur { color:var(--blue); border:1px solid var(--blue); }
+.board .tag.rec { background:var(--h2); color:#fff; }
+.board .tag.over { background:var(--h5); color:#fff; }
+.board .tag.lock { background:var(--sub); color:var(--panel); }
+.board .set { color:var(--blue); font-weight:700; text-decoration:none; }
+.board .cyc { display:inline-block; width:52px; height:6px; background:var(--hair); border-radius:3px; vertical-align:middle; position:relative; overflow:hidden; }
+.board .cyc i { position:absolute; inset:0 auto 0 0; background:var(--sub); }
+.board .tl { padding:8px 10px 10px; }
+.board .tl svg { width:100%; max-width:460px; height:auto; display:block; }
+.board .hidew { display:none; }
+.board details { margin-top:10px; font-size:11px; color:var(--sub); }
+.board summary { cursor:pointer; color:var(--ink); font-weight:700; }
+.board details ul { margin:6px 0 0; padding-left:16px; }
+@container (min-width:700px) {
+  .board .kpis { grid-template-columns:repeat(4, 1fr); }
+  .board .hidew { display:table-cell; }
+  .board .split { display:grid; grid-template-columns:1.35fr 1fr; gap:10px; }
+}
+
+/* ===================================================================== */
+/* C · CANDY — bold, playful gradients and big numbers                   */
+/* ===================================================================== */
+.candy { --bg:#fff8f1; --ink:#2a1b3d; --sub:#7b6a8f; --card:#ffffff; --hair:#f0e4f5; --good1:#22c55e; --good2:#a3e635; --warn1:#f59e0b; --warn2:#fb7185; --bad1:#ef4444; --bad2:#a855f7; --cur:#6366f1;
+  background:linear-gradient(160deg, #fff1e6 0%, #fdf2ff 55%, #eef6ff 100%); color:var(--ink); font:13px/1.45 "Avenir Next", "PingFang SC", system-ui, sans-serif; padding:16px; }
+.candy.dark { --bg:#140f24; --ink:#fbf7ff; --sub:#b8a9d6; --card:#221a3a; --hair:#33285a; background:linear-gradient(160deg, #1b1033 0%, #12162f 60%, #0e1f2b 100%); }
+.candy .top { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.candy h1 { margin:0 auto 0 0; font-size:22px; font-weight:800; letter-spacing:-.02em; background:linear-gradient(90deg, #f97316, #ec4899, #8b5cf6); -webkit-background-clip:text; background-clip:text; color:transparent; }
+.candy .tog { display:inline-flex; align-items:center; gap:8px; font-weight:800; font-size:12px; background:var(--card); padding:6px 12px 6px 6px; border-radius:999px; box-shadow:0 6px 0 -2px var(--hair); }
+.candy .tog i { width:34px; height:20px; border-radius:999px; background:linear-gradient(90deg, var(--good1), var(--good2)); position:relative; }
+.candy .tog i::after { content:""; position:absolute; right:2px; top:2px; width:16px; height:16px; border-radius:50%; background:#fff; }
+.candy .go { border:0; color:#fff; font:800 12px/1 inherit; font-family:inherit; padding:9px 14px; border-radius:999px; background:linear-gradient(90deg, #f97316, #ec4899); box-shadow:0 6px 16px -6px #ec4899; }
+.candy .ref { width:34px; height:34px; border-radius:50%; background:var(--card); display:grid; place-items:center; box-shadow:0 6px 0 -2px var(--hair); font-weight:800; }
+.candy .hero { margin-top:14px; border-radius:26px; padding:18px; color:#fff; background:linear-gradient(135deg, #8b5cf6 0%, #ec4899 55%, #f97316 100%); box-shadow:0 20px 40px -20px #ec4899; position:relative; overflow:hidden; }
+.candy .hero::after { content:""; position:absolute; right:-40px; top:-40px; width:180px; height:180px; border-radius:50%; background:rgba(255,255,255,.14); }
+.candy .hero small { font-weight:700; letter-spacing:.08em; text-transform:uppercase; opacity:.85; font-size:11px; }
+.candy .hero .n { font-size:64px; font-weight:900; line-height:.95; letter-spacing:-.05em; }
+.candy .hero .n span { font-size:16px; font-weight:700; letter-spacing:0; margin-left:6px; }
+.candy .hero .line { margin-top:10px; background:rgba(255,255,255,.18); border-radius:14px; padding:8px 12px; font-weight:600; display:flex; gap:8px; align-items:center; }
+.candy .hero .line > span { flex:1; min-width:0; }
+.candy .hero .line a { margin-left:auto; background:#fff; color:#db2777; font-weight:800; padding:5px 10px; border-radius:999px; text-decoration:none; font-size:12px; white-space:nowrap; }
+.candy .grid { margin-top:14px; display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap:12px; }
+.candy .card { background:var(--card); border-radius:24px; padding:14px; box-shadow:0 8px 0 -3px var(--hair), 0 18px 30px -24px rgba(80,0,120,.4); position:relative; }
+.candy .card.cur { outline:3px solid var(--cur); outline-offset:-3px; }
+.candy .card .top2 { display:flex; justify-content:space-between; align-items:flex-start; gap:6px; }
+.candy .card h3 { margin:0; font-size:15px; font-weight:800; }
+.candy .sticker { font-size:10.5px; font-weight:800; padding:3px 8px; border-radius:999px; transform:rotate(-4deg); white-space:nowrap; }
+.candy .sticker.cur { background:var(--cur); color:#fff; }
+.candy .sticker.rec { background:linear-gradient(90deg, var(--good1), var(--good2)); color:#14361f; }
+.candy .sticker.over { background:linear-gradient(90deg, var(--bad1), var(--bad2)); color:#fff; }
+.candy .sticker.lock { background:#94a3b8; color:#fff; }
+.candy .left { font-size:46px; font-weight:900; letter-spacing:-.05em; line-height:1; margin-top:6px; }
+.candy .left span { font-size:13px; font-weight:700; color:var(--sub); letter-spacing:0; margin-left:4px; }
+.candy .chunk { margin-top:8px; display:grid; grid-template-columns:26px 1fr 42px; gap:6px; align-items:center; font-weight:700; font-size:11.5px; }
+.candy .chunk .t { height:12px; border-radius:999px; background:var(--hair); overflow:hidden; }
+.candy .chunk .t i { display:block; height:100%; border-radius:999px; }
+.candy .chunk .v { text-align:right; font-variant-numeric:tabular-nums; }
+.candy .meta { margin-top:8px; color:var(--sub); font-size:11.5px; display:flex; justify-content:space-between; gap:6px; }
+.candy .meta a { color:#db2777; font-weight:800; text-decoration:none; }
+.candy.dark .meta a { color:#f9a8d4; }
+.candy details { margin-top:14px; background:var(--card); border-radius:18px; padding:12px 14px; font-size:12px; }
+.candy summary { cursor:pointer; font-weight:800; }
+.candy details ul { margin:6px 0 0; padding-left:18px; color:var(--sub); }
+@container (min-width:700px) { .candy .hero { display:grid; grid-template-columns:auto 1fr; gap:18px; align-items:end; } .candy .hero .lines { display:grid; gap:8px; } }
+
+/* ===================================================================== */
+/* D · TTY — terminal / dev-tool, monospace, crisp block bars            */
+/* ===================================================================== */
+.tty { --bg:#fbfbf8; --ink:#1f2328; --sub:#6e7781; --hair:#d0d7de; --g:#1a7f37; --y:#9a6700; --r:#cf222e; --b:#0969da; --sel:#ddf4ff;
+  background:var(--bg); color:var(--ink); font:12px/1.55 "SF Mono", Menlo, "JetBrains Mono", "PingFang SC", monospace; padding:12px 14px; }
+.tty.dark { --bg:#0d1117; --ink:#c9d1d9; --sub:#8b949e; --hair:#30363d; --g:#3fb950; --y:#d29922; --r:#f85149; --b:#58a6ff; --sel:#132339; }
+.tty .prompt { color:var(--sub); }
+.tty .prompt b { color:var(--g); font-weight:600; }
+.tty .keys { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 10px; }
+.tty .k { border:1px solid var(--hair); border-radius:4px; padding:1px 6px; }
+.tty .k kbd { color:var(--b); font-family:inherit; font-weight:700; }
+.tty .k.on { color:var(--g); border-color:var(--g); }
+.tty hr { border:0; border-top:1px dashed var(--hair); margin:8px 0; }
+.tty .sum { white-space:pre-wrap; }
+.tty .sum .g { color:var(--g); } .tty .sum .y { color:var(--y); } .tty .sum .r { color:var(--r); } .tty .sum .b { color:var(--b); }
+.tty .acct { padding:6px 6px; border-radius:4px; }
+.tty .acct.cur { background:var(--sel); }
+.tty .acct .h { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
+.tty .acct .h b { font-weight:700; }
+.tty .st { font-size:11px; }
+.tty .st.cur { color:var(--b); } .tty .st.rec { color:var(--g); } .tty .st.over { color:var(--r); } .tty .st.lock { color:var(--sub); }
+.tty .act { margin-left:auto; color:var(--b); text-decoration:none; }
+.tty .ln { display:grid; grid-template-columns:3.2em 1fr 9.5em; gap:6px; white-space:pre; }
+.tty .ln .lbl { color:var(--sub); }
+.tty .blocks { letter-spacing:-1px; overflow:hidden; }
+.tty .blocks .f.g { color:var(--g); } .tty .blocks .f.y { color:var(--y); } .tty .blocks .f.r { color:var(--r); } .tty .blocks .e { color:var(--hair); }
+.tty .ln .val { text-align:right; }
+.tty details { margin-top:8px; color:var(--sub); }
+.tty summary { cursor:pointer; color:var(--ink); }
+.tty details pre { margin:6px 0 0; white-space:pre-wrap; font:inherit; }
+.tty .grid { display:grid; grid-template-columns:1fr; gap:2px; }
+@container (min-width:700px) { .tty .grid { grid-template-columns:1fr 1fr; column-gap:18px; } }
+</style>
+</head>
+<body>
+<div class="page-head">
+  <h1>Claude Balancer · four panel directions</h1>
+  <p>Same sample data in every option: 8 accounts, including the current default (Team Alpha), the recommended one (Personal), two over the candidate limit (Team Beta on 5h, Research on 7d) and one locked (Contractor). Each option is shown at sidebar width (380 px) and wide (1000 px), light and dark. Every function is present: auto-switch toggle, switch &amp; resume, refresh, summary with the current account and the suggestion, per-account 5h / 7d / cycle, current vs recommended vs over-limit vs locked, set as default, and how switching works.</p>
+</div>
+<nav class="tabs" role="tablist" id="tabs"></nav>
+<main id="options"></main>
+
+<script>
+// ---------- shared sample data ----------
+const ACCOUNTS = [
+  { id:'alpha',   name:'Team Alpha',   f5:34,  f7:41, r5:'17:50', r7:'Sat 17:20', h7:50,  cur:true },
+  { id:'personal',name:'Personal',     f5:3,   f7:12, r5:'19:20', r7:'Fri 11:20', h7:20,  rec:true },
+  { id:'ext1',    name:'Extended 1',   f5:0,   f7:28, r5:'—',     r7:'Mon 05:20', h7:86 },
+  { id:'ext2',    name:'Extended 2',   f5:62,  f7:55, r5:'16:32', r7:'Sun 13:20', h7:70 },
+  { id:'side',    name:'Side Project', f5:0,   f7:66, r5:'—',     r7:'Wed 01:20', h7:130 },
+  { id:'beta',    name:'Team Beta',    f5:100, f7:25, r5:'16:08', r7:'Sat 14:20', h7:47, over:'5h at 100%' },
+  { id:'research',name:'Research',     f5:12,  f7:96, r5:'18:40', r7:'Fri 09:00', h7:18, over:'7d at 96%' },
+  { id:'contract',name:'Contractor',   f5:10,  f7:30, r5:'—',     r7:'Tue 10:00', h7:110, locked:'org disabled' }
+];
+const CUR = ACCOUNTS.find(a => a.cur), REC = ACCOUNTS.find(a => a.rec);
+const left7 = a => 100 - a.f7;
+const cycle = a => Math.round(Math.min(100, Math.max(0, (168 - a.h7) / 168 * 100)));
+const inT = h => h < 24 ? `${h}h` : `${Math.floor(h/24)}d ${h%24}h`;
+const usable = ACCOUNTS.filter(a => !a.over && !a.locked);
+const headroom = (ACCOUNTS.filter(a => !a.locked).reduce((s,a) => s + left7(a), 0) / 100).toFixed(1);
+const avgLeft = Math.round(ACCOUNTS.filter(a => !a.locked).reduce((s,a) => s + left7(a), 0) / ACCOUNTS.filter(a => !a.locked).length);
+const lvl = (v, a) => a && (a.over || a.locked) ? 'bad' : v > 80 ? 'bad' : v >= 50 ? 'warn' : 'good';
+const RULES = [
+  'Candidate limit: only accounts under 80% of 5h and 95% of 7d can become the new default.',
+  'Leave threshold: the current default is left at once at 95% of 5h, a full 7d, or when locked (checked every minute from 85%).',
+  'Switch gap: otherwise switch only when another account scores 30% higher (score = 7d left ÷ hours to reset).',
+  'Auto-switch off: nothing switches on its own; suggestions and “Set as default” stay.'
+];
+const ICON_REFRESH = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
+
+// ---------- A · Halo ----------
+function haloRing(a, size = 96) {
+  const c = size / 2, r1 = c - 7, r2 = c - 19, C1 = 2 * Math.PI * r1, C2 = 2 * Math.PI * r2;
+  const col = v => `var(--${lvl(v, a) === 'bad' ? 'bad' : lvl(v) === 'warn' ? 'warn' : 'good'})`;
+  const outer = a.locked ? 0 : left7(a) / 100 * C1, inner = a.locked ? 0 : (100 - a.f5) / 100 * C2;
+  return `<svg class="ring" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="7d left ${left7(a)}%, 5h left ${100 - a.f5}%">
+    <g transform="rotate(-90 ${c} ${c})" fill="none" stroke-linecap="round">
+      <circle cx="${c}" cy="${c}" r="${r1}" stroke="var(--track)" stroke-width="9"/>
+      ${outer > 0 ? `<circle cx="${c}" cy="${c}" r="${r1}" stroke="${col(a.f7)}" stroke-width="9" stroke-dasharray="${outer} ${C1}"/>` : ''}
+      <circle cx="${c}" cy="${c}" r="${r2}" stroke="var(--track)" stroke-width="7"/>
+      ${inner > 0 ? `<circle cx="${c}" cy="${c}" r="${r2}" stroke="${col(a.f5)}" stroke-opacity=".75" stroke-width="7" stroke-dasharray="${inner} ${C2}"/>` : ''}
+    </g>
+    <text x="${c}" y="${c + 2}" text-anchor="middle" font-size="21" font-weight="700" fill="var(--ink)">${a.locked ? '—' : left7(a)}<tspan font-size="10" fill="var(--sub)">${a.locked ? '' : '%'}</tspan></text>
+    <text x="${c}" y="${c + 16}" text-anchor="middle" font-size="8.5" fill="var(--sub)">${a.locked ? 'locked' : 'week left'}</text>
+  </svg>`;
+}
+function halo(dark) {
+  const card = a => `<div class="card${a.cur ? ' cur' : ''}${a.locked ? ' dim' : ''}">
+    ${haloRing(a)}
+    <div>
+      <h3>${a.name}</h3>
+      <div class="badges">${a.cur ? '<span class="b cur">✓ Current default</span>' : ''}${a.rec ? '<span class="b rec">★ Recommended</span>' : ''}${a.over ? `<span class="b over">Over limit · ${a.over}</span>` : ''}${a.locked ? `<span class="b lock">Locked · ${a.locked}</span>` : ''}</div>
+      <div class="kv"><span>5h</span><b>${a.f5}% · back ${a.r5}</b><span>7d</span><b>${a.f7}% · resets ${a.r7}</b><span>Cycle</span><b>${cycle(a)}% elapsed · ${inT(a.h7)} left</b></div>
+    </div>
+    <div class="foot"><span>${a.locked ? 'Cannot be used until unlocked' : a.over ? `Resting · ${a.over}` : a.rec ? `Use first: resets in ${inT(a.h7)}` : `Resets in ${inT(a.h7)}`}</span>${a.cur || a.over || a.locked ? '' : '<a href="#">Set as default</a>'}</div>
+  </div>`;
+  return `<div class="halo${dark ? ' dark' : ''}">
+    <div class="top"><h1>Claude Quota</h1><div class="tools"><span class="seg"><span class="sw"></span>Auto-switch</span><button class="pill">Switch &amp; resume</button><span class="icon" title="Refresh">${ICON_REFRESH}</span></div></div>
+    <section class="hero">
+      <div class="big"><div><div class="num">${headroom}<small>accounts</small></div><div class="cap">weekly headroom · ${avgLeft}% left on average · ${usable.length}/${ACCOUNTS.length} available</div></div></div>
+      <div class="now"><span>●</span><div><b>Using ${CUR.name}</b><div class="sub">5h ${CUR.f5}% · ${left7(CUR)}% of the week left</div></div></div>
+      <div class="sugg"><span>★</span><div><b>Switch to ${REC.name}</b><div class="sub">resets in ${inT(REC.h7)} with ${left7(REC)}% left</div></div><span class="act">Set as default</span></div>
+    </section>
+    <div class="grid">${ACCOUNTS.map(card).join('')}</div>
+    <details open><summary>How switching works</summary><ul>${RULES.map(r => `<li>${r}</li>`).join('')}</ul></details>
+    <div class="status">Updated 15:18 · last automatic switch 13:45: Team Beta → Team Alpha (5h at 95%)</div>
+  </div>`;
+}
+
+// ---------- B · Signal board ----------
+function heat(v, a) {
+  if (a && a.locked) return 'var(--hair)';
+  const steps = ['--h0','--h1','--h2','--h3','--h4','--h5'];
+  const i = v >= 95 ? 5 : v > 80 ? 4 : v >= 50 ? 3 : v >= 25 ? 2 : v > 5 ? 1 : 0;
+  return `var(${steps[i]})`;
+}
+function boardTimeline(wide) {
+  const W = 340, H = 24 + ACCOUNTS.length * 18, x0 = 80, x1 = W - 8, sx = h => x0 + (x1 - x0) * Math.min(h, 168) / 168;
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="7-day reset timeline">`;
+  for (let d = 0; d <= 7; d++) { const x = sx(d * 24); s += `<line x1="${x}" x2="${x}" y1="12" y2="${H}" stroke="var(--hair)"/><text x="${x}" y="9" font-size="8" text-anchor="middle" fill="var(--sub)">${d === 0 ? 'now' : '+' + d + 'd'}</text>`; }
+  ACCOUNTS.forEach((a, i) => {
+    const y = 26 + i * 18, x = sx(a.h7), r = 2.5 + left7(a) / 100 * 5.5;
+    s += `<text x="0" y="${y + 3.5}" font-size="10" fill="${a.cur ? 'var(--blue)' : 'var(--ink)'}" font-weight="${a.cur ? 700 : 500}">${a.name}</text>`;
+    s += `<line x1="${x0}" x2="${x}" y1="${y}" y2="${y}" stroke="${heat(a.f7, a)}" stroke-width="4" stroke-linecap="round"/>`;
+    s += `<circle cx="${x}" cy="${y}" r="${r}" fill="${a.locked ? 'var(--sub)' : a.over ? 'var(--h5)' : 'var(--h2)'}" stroke="var(--panel)" stroke-width="1.5"><title>${a.name}: ${left7(a)}% left, resets ${a.r7}</title></circle>`;
+  });
+  return s + '</svg>';
+}
+function board(dark, wide) {
+  const rows = ACCOUNTS.map(a => `<tr class="${a.cur ? 'cur' : ''}">
+    <td><b>${a.name}</b>${a.cur ? '<span class="tag cur">default</span>' : ''}${a.rec ? '<span class="tag rec">best</span>' : ''}${a.over ? '<span class="tag over">over</span>' : ''}${a.locked ? '<span class="tag lock">locked</span>' : ''}</td>
+    <td><span class="heat" style="background:${heat(a.f5, a)}">${a.locked ? '—' : a.f5 + '%'}</span></td>
+    <td><span class="heat" style="background:${heat(a.f7, a)}">${a.locked ? '—' : a.f7 + '%'}</span></td>
+    <td class="hidew"><span class="cyc"><i style="width:${cycle(a)}%"></i></span> ${inT(a.h7)}</td>
+    <td class="hidew">${a.r5}</td>
+    <td>${a.cur || a.over || a.locked ? '' : '<a class="set" href="#">set</a>'}</td>
+  </tr>`).join('');
+  return `<div class="board${dark ? ' dark' : ''}">
+    <div class="bar"><h1>Claude quota</h1><span class="chip"><span class="led"></span>Auto-switch ON</span><span class="chip primary">⇄ Switch &amp; resume</span><span class="chip">${ICON_REFRESH}</span></div>
+    <div class="kpis">
+      <div class="kpi"><small>Headroom</small><b>${headroom}</b><em>accounts · ${avgLeft}% avg</em></div>
+      <div class="kpi"><small>Using</small><b style="font-size:15px">${CUR.name}</b><em>5h ${CUR.f5}% · 7d ${CUR.f7}%</em></div>
+      <div class="kpi"><small>Available</small><b>${usable.length}/${ACCOUNTS.length}</b><em>2 over · 1 locked</em></div>
+      <div class="kpi hidew" style="display:${wide ? 'block' : 'none'}"><small>Next reset</small><b style="font-size:15px">Research</b><em>in 18h · Fri 09:00</em></div>
+    </div>
+    <div class="note"><span>★ Suggest <b>${REC.name}</b></span><span class="sub">resets in ${inT(REC.h7)}, ${left7(REC)}% left</span><a href="#">Set as default</a></div>
+    <div class="split">
+      <div class="sect"><h4><span>Accounts</span><span>heat = used</span></h4><table><thead><tr><th>Account</th><th>5h</th><th>7d</th><th class="hidew">Cycle</th><th class="hidew">5h back</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="sect"><h4><span>7-day resets</span><span>dot = % left</span></h4><div class="tl">${boardTimeline(wide)}</div></div>
+    </div>
+    <details><summary>How switching works</summary><ul>${RULES.map(r => `<li>${r}</li>`).join('')}</ul></details>
+    <details><summary>Log</summary><ul><li>13:45 auto: Team Beta → Team Alpha (5h at 95%)</li><li>15:18 refresh · 8 accounts</li></ul></details>
+  </div>`;
+}
+
+// ---------- C · Candy ----------
+const grad = (v, a) => (a && a.locked) ? 'linear-gradient(90deg,#94a3b8,#cbd5e1)' : (a && a.over) || v > 80 ? 'linear-gradient(90deg,var(--bad1),var(--bad2))' : v >= 50 ? 'linear-gradient(90deg,var(--warn1),var(--warn2))' : 'linear-gradient(90deg,var(--good1),var(--good2))';
+function candy(dark) {
+  const card = a => `<div class="card${a.cur ? ' cur' : ''}">
+    <div class="top2"><h3>${a.name}</h3>${a.cur ? '<span class="sticker cur">YOU’RE HERE</span>' : a.rec ? '<span class="sticker rec">PICK ME</span>' : a.over ? '<span class="sticker over">TAKING A BREAK</span>' : a.locked ? '<span class="sticker lock">LOCKED</span>' : ''}</div>
+    <div class="left">${a.locked ? '—' : left7(a)}<span>${a.locked ? 'unavailable' : '% of week left'}</span></div>
+    <div class="chunk"><span>5h</span><span class="t"><i style="width:${Math.max(3, a.f5)}%;background:${grad(a.f5, a.over && a.f5 >= 80 ? a : a.locked ? a : null)}"></i></span><span class="v">${a.locked ? '—' : a.f5 + '%'}</span></div>
+    <div class="chunk"><span>7d</span><span class="t"><i style="width:${Math.max(3, a.f7)}%;background:${grad(a.f7, a.over && a.f7 >= 95 ? a : a.locked ? a : null)}"></i></span><span class="v">${a.locked ? '—' : a.f7 + '%'}</span></div>
+    <div class="chunk"><span>⏳</span><span class="t"><i style="width:${cycle(a)}%;background:linear-gradient(90deg,#c4b5fd,#93c5fd)"></i></span><span class="v">${inT(a.h7)}</span></div>
+    <div class="meta"><span>${a.over ? a.over + ', back ' + a.r5 : a.locked ? a.locked : 'resets ' + a.r7}</span>${a.cur || a.over || a.locked ? '' : '<a href="#">Make default →</a>'}</div>
+  </div>`;
+  return `<div class="candy${dark ? ' dark' : ''}">
+    <div class="top"><h1>Claude Quota</h1><span class="tog"><i></i>Auto-switch</span><button class="go">⚡ Switch &amp; resume</button><span class="ref">${ICON_REFRESH}</span></div>
+    <section class="hero"><div><small>Weekly headroom</small><div class="n">${headroom}<span>accounts</span></div></div>
+      <div class="lines"><div class="line">● Using <b>${CUR.name}</b> · ${left7(CUR)}% left</div><div class="line"><span>★ Try <b>${REC.name}</b> · ${left7(REC)}% left, resets in ${inT(REC.h7)}</span><a href="#">Make default</a></div></div></section>
+    <div class="grid">${ACCOUNTS.map(card).join('')}</div>
+    <details><summary>How switching works ✨</summary><ul>${RULES.map(r => `<li>${r}</li>`).join('')}</ul></details>
+  </div>`;
+}
+
+// ---------- D · TTY ----------
+function blocks(v, cls, n) {
+  const f = Math.round(v / 100 * n);
+  return `<span class="blocks"><span class="f ${cls}">${'█'.repeat(f)}</span><span class="e">${'░'.repeat(n - f)}</span></span>`;
+}
+function tty(dark, wide) {
+  const n = wide ? 22 : 16;
+  const c = (v, a) => (a.over || a.locked || v > 80) ? 'r' : v >= 50 ? 'y' : 'g';
+  const acct = a => `<div class="acct${a.cur ? ' cur' : ''}">
+    <div class="h"><b>${a.cur ? '▸ ' : '  '}${a.name}</b>${a.cur ? '<span class="st cur">[default]</span>' : ''}${a.rec ? '<span class="st rec">[recommended]</span>' : ''}${a.over ? `<span class="st over">[over limit: ${a.over}]</span>` : ''}${a.locked ? `<span class="st lock">[locked: ${a.locked}]</span>` : ''}${a.cur || a.over || a.locked ? '' : '<a class="act" href="#">:set-default</a>'}</div>
+    <div class="ln"><span class="lbl">  5h</span>${blocks(a.locked ? 0 : a.f5, c(a.f5, a), n)}<span class="val">${a.locked ? '   —' : String(a.f5).padStart(3) + '%'}${a.r5 === '—' ? '       ' : ' @' + a.r5}</span></div>
+    <div class="ln"><span class="lbl">  7d</span>${blocks(a.locked ? 0 : a.f7, c(a.f7, a), n)}<span class="val">${a.locked ? '   —' : String(a.f7).padStart(3) + '%'} ${a.r7.split(' ')[0]}</span></div>
+    <div class="ln"><span class="lbl"> cyc</span>${blocks(cycle(a), 'g', n).replace('f g', 'f')}<span class="val">${inT(a.h7).padStart(6)} left</span></div>
+  </div>`;
+  return `<div class="tty${dark ? ' dark' : ''}">
+    <div class="prompt"><b>~</b> $ claude-balancer status --watch</div>
+    <div class="keys"><span class="k on"><kbd>a</kbd> auto-switch: on</span><span class="k"><kbd>⌘⌥K</kbd> switch&amp;resume</span><span class="k"><kbd>r</kbd> refresh</span><span class="k"><kbd>?</kbd> rules</span></div>
+    <div class="sum">headroom  <span class="b">${headroom}</span> accounts  (avg ${avgLeft}% left, ${usable.length}/${ACCOUNTS.length} available)
+using     <span class="b">${CUR.name}</span>  5h ${CUR.f5}%  7d ${CUR.f7}%
+suggest   <span class="g">${REC.name}</span>  ${left7(REC)}% left, resets in ${inT(REC.h7)}  <a class="act" href="#" style="color:var(--b)">:set-default</a>
+last      13:45 auto  Team Beta → Team Alpha  <span class="y">(5h at 95%)</span></div>
+    <hr>
+    <div class="grid">${ACCOUNTS.map(acct).join('')}</div>
+    <hr>
+    <details open><summary>? how switching works</summary><pre>${RULES.map(r => '# ' + r).join('\n')}</pre></details>
+  </div>`;
+}
+
+// ---------- page ----------
+const OPTIONS = [
+  { key:'halo', name:'A · Halo', line:'Refined minimal, Apple-like: concentric 7d/5h rings, frosted cards, soft depth.', render:(d,w)=>halo(d) },
+  { key:'board', name:'B · Signal Board', line:'Dense dashboard: heat-coloured table plus a 7-day reset timeline to see what resets first.', render:(d,w)=>board(d,w) },
+  { key:'candy', name:'C · Candy', line:'Bold and playful: gradient hero, giant “% left” numbers, chunky bars and stickers.', render:(d,w)=>candy(d) },
+  { key:'tty', name:'D · TTY', line:'Terminal / dev-tool: monospace, crisp block bars, ANSI colours and key hints.', render:(d,w)=>tty(d,w) }
+];
+const tabs = document.getElementById('tabs'), main = document.getElementById('options');
+OPTIONS.forEach((o, i) => {
+  const b = document.createElement('button');
+  b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', i === 0);
+  b.innerHTML = `<b>${o.name}</b><span>${o.line}</span>`;
+  b.onclick = () => { document.querySelectorAll('.tabs button').forEach(x => x.setAttribute('aria-selected', x === b)); document.querySelectorAll('.option').forEach(x => x.classList.toggle('on', x.dataset.key === o.key)); location.hash = o.key; };
+  tabs.append(b);
+  const sec = document.createElement('section');
+  sec.className = 'option' + (i === 0 ? ' on' : ''); sec.dataset.key = o.key;
+  sec.innerHTML = `<header><h2>${o.name}</h2><p>${o.line}</p></header>
+    <div class="row">
+      <div class="shot"><small>Sidebar · 380 px · light</small><div class="frame w380">${o.render(false, false)}</div></div>
+      <div class="shot"><small>Sidebar · 380 px · dark</small><div class="frame w380">${o.render(true, false)}</div></div>
+    </div>
+    <div class="row"><div class="shot"><small>Wide · 1000 px · light</small><div class="frame w1000">${o.render(false, true)}</div></div></div>
+    <div class="row"><div class="shot"><small>Wide · 1000 px · dark</small><div class="frame w1000">${o.render(true, true)}</div></div></div>`;
+  main.append(sec);
+});
+const fromHash = OPTIONS.findIndex(o => o.key === location.hash.slice(1));
+if (fromHash > 0) tabs.children[fromHash].click();
+// Links and buttons are mock-ups only.
+document.addEventListener('click', e => { if (e.target.closest('a[href="#"]')) e.preventDefault(); });
+</script>
+</body>
+</html>
