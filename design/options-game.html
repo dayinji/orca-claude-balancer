@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Balancer · game and minimal directions</title>
+<style>
+/* ---------- page chrome (not part of any option) ---------- */
+:root { --page:#efede9; --ink:#1b1a18; --muted:#77716a; --line:#dcd8d1; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--page); color:var(--ink); font:14px/1.5 -apple-system, "SF Pro Text", "Avenir Next", "PingFang SC", sans-serif; }
+.page-head { padding:28px 36px 0; }
+.page-head h1 { margin:0; font-size:22px; letter-spacing:-.01em; }
+.page-head p { margin:6px 0 0; color:var(--muted); max-width:960px; }
+.tabs { display:flex; gap:8px; padding:18px 36px 12px; flex-wrap:wrap; position:sticky; top:0; background:var(--page); z-index:5; border-bottom:1px solid var(--line); }
+.tabs button { font:inherit; border:1px solid var(--line); background:#fff; border-radius:12px; padding:10px 14px; cursor:pointer; text-align:left; min-width:220px; }
+.tabs button b { display:block; font-size:14px; }
+.tabs button span { display:block; color:var(--muted); font-size:12px; }
+.tabs button[aria-selected="true"] { border-color:var(--ink); box-shadow:0 0 0 1px var(--ink) inset; }
+.option { display:none; padding:22px 36px 60px; }
+.option.on { display:block; }
+.option > header h2 { margin:0; font-size:20px; }
+.option > header p { margin:4px 0 0; color:var(--muted); }
+.row { display:flex; gap:28px; flex-wrap:wrap; align-items:flex-start; margin-top:22px; }
+.shot { display:flex; flex-direction:column; gap:8px; }
+.shot > small { color:var(--muted); font-size:12px; letter-spacing:.02em; }
+.frame { container-type:inline-size; border-radius:10px; overflow:hidden; box-shadow:0 0 0 1px rgba(0,0,0,.1), 0 18px 40px -26px rgba(0,0,0,.4); }
+.w380 { width:380px; } .w1000 { width:1000px; }
+a { cursor:pointer; }
+
+/* ===================================================================== */
+/* A · PARTY — RPG party screen                                          */
+/* ===================================================================== */
+.party { --bg:#efe3c8; --panel:#fbf4e2; --edge:#8a6a3b; --ink:#2b1d0e; --sub:#6d5634; --hp:#d23b3b; --hp2:#f08a5d; --mp:#3b6fd2; --mp2:#7fb2ff; --xp:#d9a520; --gold:#c9961c; --glow:#33d17a; --track:#e3d3ae;
+  background:radial-gradient(circle at 20% 0%, #fff7e0 0%, transparent 50%), repeating-linear-gradient(0deg, transparent 0 22px, rgba(138,106,59,.05) 22px 23px), var(--bg);
+  color:var(--ink); font:12.5px/1.45 "Avenir Next", "PingFang SC", system-ui, sans-serif; padding:14px; }
+.party.night { --bg:#14111f; --panel:#1f1a30; --edge:#6c5a9e; --ink:#efe7ff; --sub:#a99bd0; --track:#2c2545; --gold:#f2c14e;
+  background:radial-gradient(circle at 80% 0%, #2b1f4a 0%, transparent 55%), var(--bg); }
+.party .title { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.party h1 { margin:0; font:700 21px/1 Herculanum, Trattatello, "Iowan Old Style", serif; letter-spacing:.04em; color:var(--edge); }
+.party.night h1 { color:var(--gold); }
+.party .cmds { display:flex; gap:6px; flex-wrap:wrap; }
+.party .btn { font:700 11.5px/1 inherit; font-family:inherit; border:2px solid var(--edge); background:var(--panel); color:var(--ink); padding:7px 10px; border-radius:8px; box-shadow:0 3px 0 var(--edge); display:inline-flex; gap:6px; align-items:center; }
+.party .btn.main { background:linear-gradient(180deg, #ffd56a, #e8a92a); color:#3b2500; border-color:#9a6a12; box-shadow:0 3px 0 #9a6a12; }
+.party .btn .dot { width:10px; height:10px; border-radius:50%; background:var(--glow); box-shadow:0 0 6px var(--glow); }
+.party .banner { margin-top:12px; border:2px solid var(--edge); border-radius:12px; background:var(--panel); padding:12px; display:grid; gap:10px; position:relative; }
+.party .banner::before { content:""; position:absolute; inset:4px; border:1px dashed color-mix(in srgb, var(--edge) 45%, transparent); border-radius:9px; pointer-events:none; }
+.party .phd { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
+.party .phd b { font:700 13px/1 Herculanum, "Iowan Old Style", serif; letter-spacing:.06em; text-transform:uppercase; color:var(--sub); }
+.party .phd strong { font:800 26px/1 "Avenir Next", sans-serif; font-variant-numeric:tabular-nums; }
+.party .phd strong small { font-size:12px; color:var(--sub); font-weight:600; }
+.party .quest { display:flex; gap:8px; align-items:center; font-weight:600; }
+.party .quest a { margin-left:auto; color:var(--glow); font-weight:800; text-decoration:none; white-space:nowrap; filter:brightness(.8); }
+.party.night .quest a { filter:none; }
+.party .bar { height:12px; border-radius:6px; background:var(--track); border:1.5px solid color-mix(in srgb, var(--edge) 70%, transparent); overflow:hidden; position:relative; }
+.party .bar i { position:absolute; inset:0 auto 0 0; }
+.party .bar.hp i { background:linear-gradient(180deg, var(--hp2), var(--hp)); }
+.party .bar.mp i { background:linear-gradient(180deg, var(--mp2), var(--mp)); }
+.party .bar.xp { height:7px; } .party .bar.xp i { background:var(--xp); }
+.party .grid { margin-top:12px; display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap:10px; }
+.party .hero { border:2px solid var(--edge); background:var(--panel); border-radius:12px; padding:10px; display:grid; grid-template-columns:54px 1fr; gap:10px; position:relative; }
+.party .hero.active { border-color:var(--gold); box-shadow:0 0 0 2px var(--gold), 0 6px 18px -8px var(--gold); }
+.party .hero.next { box-shadow:0 0 0 2px var(--glow), 0 0 18px -2px var(--glow); }
+.party .hero.down { filter:grayscale(.65); opacity:.82; }
+.party .portrait { width:54px; height:54px; border-radius:10px; border:2px solid var(--edge); display:grid; place-items:center; font:800 20px/1 "Iowan Old Style", serif; color:#fff; position:relative; }
+.party .lv { position:absolute; bottom:-8px; left:50%; transform:translateX(-50%); background:var(--ink); color:var(--panel); font:800 9.5px/1 "Avenir Next"; padding:3px 5px; border-radius:5px; white-space:nowrap; }
+.party .nm { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.party .nm b { font-size:14px; }
+.party .flag { font:800 9.5px/1 "Avenir Next"; padding:3px 6px; border-radius:5px; letter-spacing:.04em; text-transform:uppercase; }
+.party .flag.active { background:var(--gold); color:#3b2500; }
+.party .flag.next { background:var(--glow); color:#06351a; animation:pulse 1.6s ease-in-out infinite; }
+.party .flag.ex { background:var(--hp); color:#fff; }
+.party .flag.st { background:#6b7280; color:#fff; }
+@keyframes pulse { 50% { box-shadow:0 0 10px var(--glow); } }
+.party .stat { display:grid; grid-template-columns:28px 1fr 88px; gap:6px; align-items:center; margin-top:5px; font-size:11.5px; }
+.party .stat span:first-child { font-weight:800; color:var(--sub); letter-spacing:.04em; }
+.party .stat .v { text-align:right; font-variant-numeric:tabular-nums; font-weight:600; white-space:nowrap; }
+.party .foot { grid-column:1 / -1; display:flex; justify-content:space-between; gap:8px; font-size:11.5px; color:var(--sub); border-top:1px dashed color-mix(in srgb, var(--edge) 50%, transparent); padding-top:6px; }
+.party .foot a { color:var(--edge); font-weight:800; text-decoration:none; }
+.party.night .foot a { color:var(--gold); }
+.party details { margin-top:12px; border:2px solid var(--edge); border-radius:12px; background:var(--panel); padding:10px 12px; font-size:12px; }
+.party summary { cursor:pointer; font:700 13px/1.2 Herculanum, "Iowan Old Style", serif; letter-spacing:.04em; }
+.party details ul { margin:6px 0 0; padding-left:18px; color:var(--sub); }
+
+/* ===================================================================== */
+/* B · 8-BIT — pixel art                                                 */
+/* ===================================================================== */
+.bit { --bg:#9bbc0f; --panel:#8bac0f; --ink:#0f380f; --mid:#306230; --hi:#d8f878; --heart:#c8102e; --gem:#2b5fd9; --gold:#f8b800; --dim:#4d6b2a;
+  background:var(--bg); color:var(--ink); font:12px/1.5 Menlo, "SF Mono", monospace; padding:12px; image-rendering:pixelated; }
+.bit.night { --bg:#0b0d1e; --panel:#151a3a; --ink:#e8f0ff; --mid:#3a4a9a; --hi:#4dd6ff; --heart:#ff4060; --gem:#5ca8ff; --gold:#ffd000; --dim:#6c76a8; }
+.bit .px { display:block; }
+.bit .px rect { shape-rendering:crispEdges; }
+.bit .bhud { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.bit .pbox { border:3px solid var(--ink); background:var(--panel); box-shadow:inset -3px -3px 0 var(--mid), inset 3px 3px 0 var(--hi), 4px 4px 0 var(--ink); padding:8px 10px; }
+.bit .pbtn { font:700 11px/1 Silom, Menlo, monospace; border:3px solid var(--ink); background:var(--gold); color:#2a1500; padding:7px 9px; box-shadow:inset -3px -3px 0 rgba(0,0,0,.25), 3px 3px 0 var(--ink); text-transform:uppercase; letter-spacing:.04em; }
+.bit .pbtn.alt { background:var(--panel); color:var(--ink); }
+.bit .pbtn.on::before { content:"■ "; color:#00a800; }
+.bit .blink { animation:blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity:0; } }
+.bit .score { margin-top:10px; display:grid; gap:6px; }
+.bit .score .line { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.bit .score .line b { font-family:Silom, Menlo, monospace; }
+.bit .score .line a { margin-left:auto; color:var(--ink); font:700 11px/1 Silom, monospace; background:var(--hi); border:2px solid var(--ink); padding:3px 6px; text-decoration:none; }
+.bit .grid { margin-top:12px; display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap:12px; }
+.bit .card.cur { outline:3px dashed var(--gold); outline-offset:3px; }
+.bit .card.off { opacity:.72; }
+.bit .ctop { display:flex; align-items:center; gap:8px; }
+.bit .ctop b { font:700 13px/1 Silom, Menlo, monospace; }
+.bit .tag { font:700 10px/1 Silom, monospace; padding:3px 5px; border:2px solid var(--ink); }
+.bit .tag.cur { background:var(--gold); color:#2a1500; }
+.bit .tag.rec { background:var(--hi); color:var(--ink); }
+.bit .tag.over { background:var(--heart); color:#fff; }
+.bit .tag.lock { background:var(--dim); color:#fff; }
+.bit .rowp { display:grid; grid-template-columns:30px 1fr 96px; gap:6px; align-items:center; margin-top:6px; }
+.bit .rowp > span:first-child { font:700 11px/1 Silom, monospace; }
+.bit .rowp .v { text-align:right; white-space:nowrap; font-weight:700; }
+.bit .cells { display:flex; gap:2px; }
+.bit .cells i { flex:1; height:10px; border:2px solid var(--ink); background:transparent; }
+.bit .cells i.on { background:var(--gem); }
+.bit .cells.t i.on { background:var(--dim); }
+.bit .cells.w i.on { background:var(--gold); }
+.bit .cells.r i.on { background:var(--heart); }
+.bit .hearts { display:flex; gap:2px; }
+.bit .cfoot { margin-top:6px; display:flex; justify-content:space-between; gap:6px; font-size:11px; }
+.bit .cfoot a { color:var(--ink); font:700 10.5px/1 Silom, monospace; text-decoration:underline; }
+.bit details { margin-top:12px; }
+.bit summary { cursor:pointer; font:700 12px/1 Silom, monospace; }
+.bit details ul { margin:8px 0 0; padding-left:16px; }
+
+/* ===================================================================== */
+/* C · COCKPIT — sci-fi HUD                                              */
+/* ===================================================================== */
+.hud { --bg:#05080f; --ink:#d8f6ff; --sub:#6fa3b8; --cy:#22e3ff; --mg:#ff2bd6; --ok:#39ff88; --warn:#ffc53d; --bad:#ff3d5a; --line:rgba(34,227,255,.28); --fill:rgba(34,227,255,.06);
+  background:radial-gradient(120% 70% at 50% -10%, #0b2a3a 0%, transparent 60%), var(--bg); color:var(--ink); font:12px/1.45 "SF Mono", Menlo, monospace; padding:12px; position:relative; }
+.hud::after { content:""; position:absolute; inset:0; pointer-events:none; background:repeating-linear-gradient(0deg, rgba(255,255,255,.035) 0 1px, transparent 1px 3px); }
+.hud.day { --bg:#e9eef2; --ink:#0b2230; --sub:#4f6b7a; --cy:#0a8fb5; --mg:#b5179e; --ok:#0f9d58; --warn:#c27c00; --bad:#d11a3a; --line:rgba(10,143,181,.35); --fill:rgba(10,143,181,.06);
+  background:linear-gradient(180deg, #f4f8fb, #e3eaef); }
+.hud.day::after { background:repeating-linear-gradient(0deg, rgba(0,0,0,.025) 0 1px, transparent 1px 3px); }
+.hud .bar { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.hud h1 { margin:0 auto 0 0; font:700 14px/1 "Avenir Next Condensed", "SF Mono", sans-serif; letter-spacing:.22em; text-transform:uppercase; color:var(--cy); text-shadow:0 0 10px color-mix(in srgb, var(--cy) 60%, transparent); }
+.hud .sw { border:1px solid var(--line); padding:5px 9px; font-size:10.5px; letter-spacing:.12em; text-transform:uppercase; clip-path:polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px); background:var(--fill); }
+.hud .sw.on b { color:var(--ok); }
+.hud .sw.go { color:var(--bg); background:var(--cy); font-weight:700; border-color:var(--cy); }
+.hud .frame2 { margin-top:10px; border:1px solid var(--line); background:var(--fill); padding:10px; position:relative; clip-path:polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px); }
+.hud .lab { font-size:9.5px; letter-spacing:.2em; text-transform:uppercase; color:var(--sub); }
+.hud .top3 { display:grid; grid-template-columns:auto 1fr; gap:12px; align-items:center; }
+.hud .reactor text { font-family:"SF Mono", Menlo, monospace; }
+.hud .msg { display:grid; gap:4px; }
+.hud .msg div { display:flex; gap:6px; align-items:baseline; flex-wrap:wrap; }
+.hud .msg b { color:var(--cy); }
+.hud .msg a { color:var(--ok); text-decoration:none; border:1px solid var(--ok); padding:1px 6px; font-size:10.5px; margin-left:auto; }
+.hud .grid { margin-top:10px; display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap:8px; }
+.hud .unit { border:1px solid var(--line); background:var(--fill); padding:9px 10px; position:relative; clip-path:polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px); }
+.hud .unit.cur { border-color:var(--cy); box-shadow:inset 0 0 18px -6px var(--cy); }
+.hud .unit.rec { border-color:var(--ok); }
+.hud .unit.off { opacity:.7; }
+.hud .uh { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.hud .uh b { font:700 13px/1 "Avenir Next Condensed", sans-serif; letter-spacing:.08em; text-transform:uppercase; }
+.hud .st { font-size:9.5px; letter-spacing:.14em; text-transform:uppercase; padding:1px 5px; border:1px solid currentColor; }
+.hud .st.cur { color:var(--cy); } .hud .st.rec { color:var(--ok); } .hud .st.over { color:var(--bad); } .hud .st.lock { color:var(--sub); }
+.hud .seg { display:grid; grid-template-columns:30px 1fr 112px; gap:6px; align-items:center; margin-top:6px; font-size:11px; }
+.hud .seg > span:first-child { color:var(--sub); letter-spacing:.1em; }
+.hud .segs { display:grid; grid-template-columns:repeat(20, 1fr); gap:2px; height:10px; }
+.hud .segs i { background:color-mix(in srgb, var(--sub) 22%, transparent); transform:skewX(-20deg); }
+.hud .segs i.on { background:var(--c); box-shadow:0 0 6px var(--c); }
+.hud .seg .v { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.hud .uf { margin-top:6px; display:flex; justify-content:space-between; gap:6px; color:var(--sub); font-size:10.5px; }
+.hud .uf a { color:var(--cy); text-decoration:none; letter-spacing:.08em; text-transform:uppercase; }
+.hud .radar svg { width:100%; max-width:330px; display:block; margin:0 auto; }
+.hud details { margin-top:10px; color:var(--sub); font-size:11px; }
+.hud summary { cursor:pointer; color:var(--cy); letter-spacing:.14em; text-transform:uppercase; font-size:10.5px; }
+.hud details ul { margin:6px 0 0; padding-left:16px; }
+@container (min-width:700px) { .hud .split { display:grid; grid-template-columns:1.6fr 1fr; gap:10px; align-items:start; } .hud .split .grid { margin-top:0; } .hud .radar { margin-top:0 !important; } }
+
+/* ===================================================================== */
+/* D · GRAND PRIX — racing / arcade                                      */
+/* ===================================================================== */
+.race { --bg:#f3f1ec; --panel:#fff; --ink:#111; --sub:#666; --red:#e10600; --yel:#ffd400; --grn:#00a651; --blue:#0062ff; --asph:#2b2b2e; --line:#e0ddd6;
+  background:var(--bg); color:var(--ink); font:12.5px/1.4 "Avenir Next", system-ui, sans-serif; padding:12px; }
+.race.night { --bg:#0c0c12; --panel:#17171f; --ink:#f4f4f6; --sub:#a0a0ad; --line:#2a2a36; --asph:#000;
+  background:radial-gradient(90% 50% at 50% 0%, #1c1440 0%, transparent 60%), var(--bg); }
+.race .flagbar { height:10px; margin:-12px -12px 10px; background:conic-gradient(var(--ink) 25%, var(--bg) 0 50%, var(--ink) 0 75%, var(--bg) 0) 0 0 / 10px 10px; opacity:.85; }
+.race .top { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.race h1 { margin:0 auto 0 0; font:900 italic 21px/1 "Avenir Next Condensed", Futura, Impact, sans-serif; letter-spacing:-.01em; text-transform:uppercase; }
+.race h1 span { color:var(--red); }
+.race .b { font:800 italic 11.5px/1 "Avenir Next Condensed", Futura, sans-serif; text-transform:uppercase; letter-spacing:.04em; border:0; padding:8px 11px; transform:skewX(-10deg); background:var(--panel); color:var(--ink); box-shadow:0 0 0 1.5px var(--line) inset; }
+.race .b > * , .race .b { display:inline-flex; gap:6px; align-items:center; }
+.race .b.pit { background:var(--red); color:#fff; box-shadow:none; }
+.race .b .lt { width:9px; height:9px; border-radius:50%; background:var(--grn); box-shadow:0 0 6px var(--grn); }
+.race .dash { margin-top:10px; display:grid; grid-template-columns:auto 1fr; gap:12px; align-items:center; background:var(--asph); color:#fff; border-radius:12px; padding:10px 12px; }
+.race .dash .msg { display:grid; gap:5px; font-size:12px; }
+.race .dash .msg div { display:flex; gap:6px; align-items:baseline; flex-wrap:wrap; }
+.race .dash .msg a { margin-left:auto; background:var(--yel); color:#111; font:800 italic 11px/1 "Avenir Next Condensed", sans-serif; text-transform:uppercase; padding:4px 7px; text-decoration:none; white-space:nowrap; }
+.race .dash small { color:#bdbdbd; }
+.race .board { margin-top:10px; display:grid; gap:6px; }
+.race .car { display:grid; grid-template-columns:42px 74px 1fr; gap:10px; align-items:center; background:var(--panel); border-radius:10px; padding:8px 10px 8px 0; box-shadow:0 0 0 1px var(--line) inset; position:relative; overflow:hidden; }
+.race .car::before { content:""; position:absolute; left:0; top:0; bottom:0; width:5px; background:var(--team); }
+.race .car.cur { box-shadow:0 0 0 2px var(--blue) inset; }
+.race .car.off { opacity:.75; }
+.race .pos { font:900 italic 22px/1 "Avenir Next Condensed", Futura, Impact, sans-serif; text-align:right; padding-left:8px; }
+.race .pos small { display:block; font-size:9px; color:var(--sub); font-style:normal; font-weight:700; letter-spacing:.06em; }
+.race .gauge text { font-family:"Avenir Next Condensed", sans-serif; }
+.race .info .nm { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.race .info .nm b { font:800 italic 14px/1 "Avenir Next Condensed", sans-serif; text-transform:uppercase; letter-spacing:.02em; }
+.race .chip { font:800 9.5px/1 "Avenir Next", sans-serif; text-transform:uppercase; padding:3px 5px; letter-spacing:.04em; }
+.race .chip.cur { background:var(--blue); color:#fff; }
+.race .chip.rec { background:var(--grn); color:#fff; }
+.race .chip.over { background:var(--red); color:#fff; }
+.race .chip.lock { background:var(--ink); color:var(--bg); }
+.race .mini { display:grid; grid-template-columns:56px 1fr 92px; gap:6px; align-items:center; margin-top:5px; font-size:11px; }
+.race .mini > span:first-child { color:var(--sub); font-weight:700; white-space:nowrap; }
+.race .dash .gauge { --ink:#fff; }
+.race .mini .t { height:7px; background:var(--line); border-radius:2px; overflow:hidden; }
+.race .mini .t i { display:block; height:100%; }
+.race .mini .v { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; font-weight:600; }
+.race .lap { margin-top:4px; display:flex; justify-content:space-between; gap:6px; font-size:11px; color:var(--sub); }
+.race .lap a { color:var(--red); font:800 italic 11px/1 "Avenir Next Condensed", sans-serif; text-transform:uppercase; text-decoration:none; }
+.race details { margin-top:10px; font-size:11.5px; color:var(--sub); }
+.race summary { cursor:pointer; color:var(--ink); font:800 italic 13px/1 "Avenir Next Condensed", sans-serif; text-transform:uppercase; }
+.race details ul { margin:6px 0 0; padding-left:16px; }
+@container (min-width:700px) { .race .board { grid-template-columns:1fr 1fr; } }
+
+/* ===================================================================== */
+/* E · QUIET — ultra-minimal, text first                                 */
+/* ===================================================================== */
+.quiet { --bg:#ffffff; --ink:#1a1a1a; --sub:#8a8a8a; --hair:#ececec; --accent:#2f6feb; --red:#e5484d;
+  background:var(--bg); color:var(--ink); font:13px/1.5 -apple-system, "SF Pro Text", "Helvetica Neue", "PingFang SC", sans-serif; padding:22px 20px; }
+.quiet.dark { --bg:#111111; --ink:#ececec; --sub:#7d7d7d; --hair:#262626; --accent:#5b8cff; }
+.quiet .head { display:flex; justify-content:space-between; align-items:baseline; gap:12px; flex-wrap:wrap; }
+.quiet h1 { margin:0; font-size:13px; font-weight:600; }
+.quiet .ctl { display:flex; gap:14px; font-size:12px; color:var(--sub); }
+.quiet .ctl a { color:inherit; text-decoration:none; }
+.quiet .ctl a:hover, .quiet .ctl a.on { color:var(--ink); }
+.quiet .ctl a.on::before { content:"● "; color:var(--accent); font-size:9px; vertical-align:1px; }
+.quiet .sentence { margin:26px 0 30px; font-size:17px; line-height:1.55; font-weight:400; letter-spacing:-.005em; max-width:640px; }
+.quiet .sentence b { font-weight:600; }
+.quiet .sentence .cur { color:var(--accent); }
+.quiet .sentence a { color:var(--ink); text-decoration:underline; text-decoration-color:var(--sub); text-underline-offset:3px; }
+.quiet .list { display:grid; gap:18px; }
+.quiet .acct { display:grid; grid-template-columns:1fr auto; grid-template-areas:"nm nums" "line line" "meta meta"; gap:6px 12px; align-items:baseline; }
+.quiet .acct .nm { grid-area:nm; } .quiet .acct .nums { grid-area:nums; } .quiet .acct .line { grid-area:line; } .quiet .acct .meta { grid-area:meta; }
+.quiet .acct .nm { font-weight:500; display:flex; gap:7px; align-items:baseline; }
+.quiet .acct.cur .nm { color:var(--accent); font-weight:600; }
+.quiet .acct.lock .nm { color:var(--sub); }
+.quiet .red { width:6px; height:6px; border-radius:50%; background:var(--red); display:inline-block; transform:translateY(-1px); }
+.quiet .note { font-size:11.5px; color:var(--sub); font-weight:400; }
+.quiet .nums { font-size:12px; color:var(--sub); font-variant-numeric:tabular-nums; text-align:right; white-space:nowrap; }
+.quiet .nums b { color:var(--ink); font-weight:500; }
+.quiet .line { height:2px; background:var(--hair); position:relative; }
+.quiet .line i { position:absolute; inset:0 auto 0 0; background:var(--ink); opacity:.55; }
+.quiet .acct.cur .line i { background:var(--accent); opacity:1; }
+.quiet .line u { position:absolute; top:-3px; width:1px; height:8px; background:var(--sub); }
+.quiet .meta { display:flex; justify-content:space-between; font-size:11.5px; color:var(--sub); }
+.quiet .meta a { color:var(--sub); text-decoration:none; }
+.quiet .meta a:hover { color:var(--ink); }
+.quiet details { margin-top:34px; font-size:12px; color:var(--sub); }
+.quiet summary { cursor:pointer; color:var(--ink); list-style:none; }
+.quiet summary::before { content:"+ "; color:var(--sub); }
+.quiet details[open] summary::before { content:"− "; }
+.quiet details p { margin:8px 0 0; max-width:620px; line-height:1.6; }
+@container (min-width:700px) {
+  .quiet { padding:34px 44px; }
+  .quiet .acct { grid-template-columns:200px 1fr 220px 110px; grid-template-areas:"nm line nums meta"; gap:0 24px; align-items:center; }
+  .quiet .acct .meta { display:block; text-align:right; }
+  .quiet .acct .meta span { display:none; }
+  .quiet .list { gap:22px; }
+}
+
+/* ===================================================================== */
+/* F · MONO LINE — black and white plus one accent                       */
+/* ===================================================================== */
+.mono { --bg:#fff; --ink:#000; --sub:#767676; --hair:#e6e6e6; --acc:#ff4f00;
+  background:var(--bg); color:var(--ink); font:12px/1.45 "Helvetica Neue", -apple-system, "PingFang SC", sans-serif; padding:16px; }
+.mono.dark { --bg:#000; --ink:#fff; --sub:#8c8c8c; --hair:#232323; --acc:#ff6a1f; }
+.mono .n { font-family:"SF Mono", Menlo, monospace; font-variant-numeric:tabular-nums; font-size:11px; }
+.mono .head { display:flex; justify-content:space-between; align-items:baseline; gap:10px; flex-wrap:wrap; padding-bottom:10px; border-bottom:1px solid var(--ink); }
+.mono h1 { margin:0; font-size:12px; font-weight:700; letter-spacing:.02em; text-transform:uppercase; }
+.mono .ctl { display:flex; gap:12px; font-size:11.5px; }
+.mono .ctl a { color:var(--ink); text-decoration:none; }
+.mono .ctl a.on b { color:var(--acc); font-weight:600; }
+.mono .ctl a:hover { text-decoration:underline; }
+.mono .spark { display:flex; gap:12px; align-items:flex-end; padding:12px 0; border-bottom:1px solid var(--hair); }
+.mono .spark .lab { font-size:10px; color:var(--sub); text-transform:uppercase; letter-spacing:.06em; line-height:1.3; }
+.mono .spark .lab b { display:block; color:var(--ink); font-size:20px; letter-spacing:-.02em; font-weight:500; text-transform:none; }
+.mono .spark svg { flex:1; height:34px; display:block; }
+.mono .sum { padding:10px 0; border-bottom:1px solid var(--hair); display:grid; gap:4px; }
+.mono .sum div { display:flex; gap:8px; align-items:baseline; }
+.mono .sum .k { width:62px; color:var(--sub); font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; flex:none; }
+.mono .sum a { margin-left:auto; color:var(--acc); text-decoration:none; font-size:11.5px; white-space:nowrap; }
+.mono table { width:100%; border-collapse:collapse; margin-top:4px; }
+.mono th { font-size:10px; font-weight:500; color:var(--sub); text-align:right; text-transform:uppercase; letter-spacing:.05em; padding:8px 0 6px; border-bottom:1px solid var(--hair); }
+.mono th:first-child { text-align:left; }
+.mono td { padding:7px 0; border-bottom:1px solid var(--hair); text-align:right; white-space:nowrap; vertical-align:baseline; }
+.mono td:first-child { text-align:left; white-space:normal; }
+.mono td + td, .mono th + th { padding-left:10px; }
+.mono tr.cur td:first-child { box-shadow:inset 2px 0 0 var(--acc); padding-left:8px; }
+.mono tr.cur .nm { color:var(--acc); font-weight:600; }
+.mono tr.dim td { color:var(--sub); }
+.mono .st { display:block; font-size:10px; color:var(--sub); letter-spacing:.02em; }
+.mono .act { color:var(--ink); text-decoration:none; font-size:11px; border-bottom:1px solid var(--ink); }
+.mono .hidew { display:none; }
+.mono details { margin-top:12px; font-size:11.5px; color:var(--sub); }
+.mono summary { cursor:pointer; color:var(--ink); font-size:11px; text-transform:uppercase; letter-spacing:.06em; }
+.mono details ol { margin:8px 0 0; padding-left:18px; }
+.mono .foot { margin-top:10px; font-size:10.5px; color:var(--sub); }
+@container (min-width:700px) { .mono { padding:22px 28px; } .mono .hidew { display:table-cell; } .mono .narrow { display:none; } }
+</style>
+</head>
+<body>
+<div class="page-head">
+  <h1>Claude Balancer · four game directions and two minimal ones</h1>
+  <p>Same sample data as before: 8 accounts with a current default (Team Alpha), a recommended one (Personal), two over the candidate limit (Team Beta on 5h, Research on 7d) and one locked (Contractor). Each option is shown at sidebar width (380 px) and wide (1000 px), in a day and a night variant. Every function is present: auto-switch toggle, switch &amp; resume, refresh, the summary with the current account and the suggestion, per-account 5h / 7d / cycle with reset times, current vs recommended vs over-limit vs locked, set as default, and how switching works. Numbers stay in a plain readable face; game fonts are used for headings and labels only.</p>
+</div>
+<nav class="tabs" role="tablist" id="tabs"></nav>
+<main id="options"></main>
+
+<script>
+// ---------- shared sample data (same as design/options.html) ----------
+const ACCOUNTS = [
+  { id:'alpha',   name:'Team Alpha',   f5:34,  f7:41, r5:'17:50', r7:'Sat 17:20', h7:50,  cur:true, hue:'#3b82f6' },
+  { id:'personal',name:'Personal',     f5:3,   f7:12, r5:'19:20', r7:'Fri 11:20', h7:20,  rec:true, hue:'#22c55e' },
+  { id:'ext1',    name:'Extended 1',   f5:0,   f7:28, r5:'—',     r7:'Mon 05:20', h7:86, hue:'#a855f7' },
+  { id:'ext2',    name:'Extended 2',   f5:62,  f7:55, r5:'16:32', r7:'Sun 13:20', h7:70, hue:'#f59e0b' },
+  { id:'side',    name:'Side Project', f5:0,   f7:66, r5:'—',     r7:'Wed 01:20', h7:130, hue:'#14b8a6' },
+  { id:'beta',    name:'Team Beta',    f5:100, f7:25, r5:'16:08', r7:'Sat 14:20', h7:47, over:'5h at 100%', hue:'#ef4444' },
+  { id:'research',name:'Research',     f5:12,  f7:96, r5:'18:40', r7:'Fri 09:00', h7:18, over:'7d at 96%', hue:'#ec4899' },
+  { id:'contract',name:'Contractor',   f5:10,  f7:30, r5:'—',     r7:'Tue 10:00', h7:110, locked:'org disabled', hue:'#64748b' }
+];
+const CUR = ACCOUNTS.find(a => a.cur), REC = ACCOUNTS.find(a => a.rec);
+const left7 = a => 100 - a.f7, left5 = a => 100 - a.f5;
+const cycle = a => Math.round(Math.min(100, Math.max(0, (168 - a.h7) / 168 * 100)));
+const inT = h => h < 24 ? `${h}h` : `${Math.floor(h/24)}d ${h%24}h`;
+const score = a => a.locked ? -2 : a.over ? -1 + left7(a) / 1000 : left7(a) / Math.max(.5, a.h7);
+const live = ACCOUNTS.filter(a => !a.locked);
+const usable = ACCOUNTS.filter(a => !a.over && !a.locked);
+const headroom = (live.reduce((s,a) => s + left7(a), 0) / 100).toFixed(1);
+const avgLeft = Math.round(live.reduce((s,a) => s + left7(a), 0) / live.length);
+const back5 = a => a.r5 === '—' ? 'full' : 'back ' + a.r5;
+const RULES = [
+  'Candidate limit: only accounts under 80% of 5h and 95% of 7d can become the new default.',
+  'Leave threshold: the current default is left at once at 95% of 5h, a full 7d, or when locked (checked every minute from 85%).',
+  'Switch gap: otherwise switch only when another account scores 30% higher (score = 7d left ÷ hours to reset).',
+  'Auto-switch off: nothing switches on its own; suggestions and “Set as default” stay.'
+];
+const REFRESH = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
+
+// ---------- a tiny 5×7 bitmap font, drawn as SVG rects (no font file needed) ----------
+const GLYPHS = {
+  A:'01110 10001 10001 11111 10001 10001 10001', B:'11110 10001 10001 11110 10001 10001 11110', C:'01111 10000 10000 10000 10000 10000 01111',
+  D:'11110 10001 10001 10001 10001 10001 11110', E:'11111 10000 10000 11110 10000 10000 11111', F:'11111 10000 10000 11110 10000 10000 10000',
+  G:'01111 10000 10000 10011 10001 10001 01111', H:'10001 10001 10001 11111 10001 10001 10001', I:'11111 00100 00100 00100 00100 00100 11111',
+  J:'00111 00010 00010 00010 00010 10010 01100', K:'10001 10010 10100 11000 10100 10010 10001', L:'10000 10000 10000 10000 10000 10000 11111',
+  M:'10001 11011 10101 10101 10001 10001 10001', N:'10001 11001 10101 10011 10001 10001 10001', O:'01110 10001 10001 10001 10001 10001 01110',
+  P:'11110 10001 10001 11110 10000 10000 10000', Q:'01110 10001 10001 10001 10101 10010 01101', R:'11110 10001 10001 11110 10100 10010 10001',
+  S:'01111 10000 10000 01110 00001 00001 11110', T:'11111 00100 00100 00100 00100 00100 00100', U:'10001 10001 10001 10001 10001 10001 01110',
+  V:'10001 10001 10001 10001 10001 01010 00100', W:'10001 10001 10001 10101 10101 10101 01010', X:'10001 10001 01010 00100 01010 10001 10001',
+  Y:'10001 10001 01010 00100 00100 00100 00100', Z:'11111 00001 00010 00100 01000 10000 11111',
+  0:'01110 10011 10101 10101 11001 10001 01110', 1:'00100 01100 00100 00100 00100 00100 01110', 2:'01110 10001 00001 00010 00100 01000 11111',
+  3:'11110 00001 00001 01110 00001 00001 11110', 4:'00010 00110 01010 10010 11111 00010 00010', 5:'11111 10000 11110 00001 00001 10001 01110',
+  6:'00110 01000 10000 11110 10001 10001 01110', 7:'11111 00001 00010 00100 01000 01000 01000', 8:'01110 10001 10001 01110 10001 10001 01110',
+  9:'01110 10001 10001 01111 00001 00010 01100', ' ':'00000 00000 00000 00000 00000 00000 00000', '.':'00000 00000 00000 00000 00000 01100 01100',
+  ':':'00000 01100 01100 00000 01100 01100 00000', '-':'00000 00000 00000 11111 00000 00000 00000', '%':'11001 11010 00010 00100 01000 01011 10011',
+  '!':'00100 00100 00100 00100 00100 00000 00100', '>':'01000 00100 00010 00001 00010 00100 01000', '&':'01100 10010 10100 01000 10101 10010 01101'
+};
+function pixelText(text, px = 2, color = 'currentColor') {
+  const chars = [...text.toUpperCase()];
+  let rects = '';
+  chars.forEach((ch, i) => {
+    const rows = (GLYPHS[ch] || GLYPHS[' ']).split(' ');
+    rows.forEach((row, y) => [...row].forEach((bit, x) => { if (bit === '1') rects += `<rect x="${(i * 6 + x) * px}" y="${y * px}" width="${px}" height="${px}"/>`; }));
+  });
+  const w = chars.length * 6 * px - px;
+  return `<svg class="px" width="${w}" height="${7 * px}" viewBox="0 0 ${w} ${7 * px}" fill="${color}" role="img" aria-label="${text}">${rects}</svg>`;
+}
+// 8×8 sprites: heart, crown, lock, star, bolt
+const SPRITES = {
+  heart:'01100110 11111111 11111111 11111111 01111110 00111100 00011000 00000000',
+  crown:'10011001 10111101 11111111 11111111 01111110 01111110 00000000 00000000',
+  lock:'00111100 01000010 01000010 11111111 11100111 11100111 11111111 00000000',
+  star:'00011000 00011000 11111111 01111110 00111100 01100110 11000011 00000000',
+  bolt:'00001100 00011000 00110000 01111110 00001100 00011000 00110000 00000000'
+};
+function sprite(name, color, px = 2) {
+  let r = '';
+  SPRITES[name].split(' ').forEach((row, y) => [...row].forEach((b, x) => { if (b === '1') r += `<rect x="${x * px}" y="${y * px}" width="${px}" height="${px}"/>`; }));
+  return `<svg class="px" width="${8 * px}" height="${8 * px}" viewBox="0 0 ${8 * px} ${8 * px}" fill="${color}" aria-hidden="true">${r}</svg>`;
+}
+
+// ---------- A · Party (RPG) ----------
+function party(night) {
+  const status = a => a.cur ? '<span class="flag active">♛ Active hero</span>' : a.rec ? '<span class="flag next">▶ Next up</span>' : a.over ? `<span class="flag ex">Exhausted · ${a.over}</span>` : a.locked ? `<span class="flag st">Stunned · ${a.locked}</span>` : '';
+  const lv = a => a.locked ? '—' : Math.max(1, Math.round(left7(a) / 10));
+  const hero = a => `<div class="hero${a.cur ? ' active' : ''}${a.rec ? ' next' : ''}${a.over || a.locked ? ' down' : ''}">
+    <div class="portrait" style="background:linear-gradient(160deg, ${a.hue}, color-mix(in srgb, ${a.hue} 55%, #000))">${a.name.split(' ').map(w => w[0]).join('').slice(0, 2)}<span class="lv">LV ${lv(a)}</span></div>
+    <div>
+      <div class="nm"><b>${a.name}</b>${status(a)}</div>
+      <div class="stat"><span>HP</span><span class="bar hp"><i style="width:${a.locked ? 0 : left5(a)}%"></i></span><span class="v">${a.f5}% · ${a.r5 === '—' ? 'full' : a.r5}</span></div>
+      <div class="stat"><span>MP</span><span class="bar mp"><i style="width:${a.locked ? 0 : left7(a)}%"></i></span><span class="v">${a.f7}% · ${a.r7}</span></div>
+      <div class="stat"><span>XP</span><span class="bar xp"><i style="width:${cycle(a)}%"></i></span><span class="v">${inT(a.h7)} left</span></div>
+    </div>
+    <div class="foot"><span>${a.locked ? 'Cannot act until unlocked' : a.over ? 'Resting' : a.rec ? `Fresh: ${left7(a)}% MP, resets in ${inT(a.h7)}` : `MP refills in ${inT(a.h7)}`}</span>${a.cur || a.over || a.locked ? '' : '<a>Make leader ›</a>'}</div>
+  </div>`;
+  const totalHp = Math.round(live.reduce((s, a) => s + left5(a), 0) / live.length);
+  return `<div class="party${night ? ' night' : ''}">
+    <div class="title"><h1>⚔ The Party</h1><div class="cmds"><span class="btn"><span class="dot"></span>Auto-switch: on</span><span class="btn main">⇄ Swap &amp; resume</span><span class="btn" title="Refresh">${REFRESH}</span></div></div>
+    <section class="banner">
+      <div class="phd"><b>Party MP · week</b><strong>${headroom}<small> heroes · ${avgLeft}% avg</small></strong></div>
+      <span class="bar mp"><i style="width:${avgLeft}%"></i></span>
+      <div class="phd"><b>Party HP · 5h</b><strong style="font-size:18px">${totalHp}%<small> · ${usable.length}/${ACCOUNTS.length} can fight</small></strong></div>
+      <div class="quest">♛ <span>Leading: <b>${CUR.name}</b> · HP ${left5(CUR)}% · MP ${left7(CUR)}%</span></div>
+      <div class="quest">▶ <span>Next up: <b>${REC.name}</b> · MP ${left7(REC)}%, refills in ${inT(REC.h7)}</span><a>Make leader</a></div>
+    </section>
+    <div class="grid">${ACCOUNTS.map(hero).join('')}</div>
+    <details open><summary>📜 Rules of the realm (how switching works)</summary><ul>${RULES.map(r => `<li>${r}</li>`).join('')}</ul></details>
+  </div>`;
+}
+
+// ---------- B · 8-bit ----------
+function cells(v, n, cls) { const on = Math.round(v / 100 * n); return `<span class="cells ${cls}">${Array.from({ length:n }, (_, i) => `<i class="${i < on ? 'on' : ''}"></i>`).join('')}</span>`; }
+function hearts(a, night) {
+  const full = a.locked ? 0 : Math.round(left5(a) / 20);
+  return `<span class="hearts">${Array.from({ length:5 }, (_, i) => sprite('heart', i < full ? 'var(--heart)' : (night ? '#2a3060' : '#6f8f2a'), 2)).join('')}</span>`;
+}
+function bit(night) {
+  const card = a => `<div class="pbox card${a.cur ? ' cur' : ''}${a.over || a.locked ? ' off' : ''}">
+    <div class="ctop">${a.cur ? sprite('crown', 'var(--gold)') : a.rec ? sprite('star', 'var(--hi)') : a.locked ? sprite('lock', 'var(--dim)') : a.over ? sprite('bolt', 'var(--heart)') : sprite('heart', 'var(--heart)')}<b>${a.name}</b>
+      ${a.cur ? '<span class="tag cur">P1</span>' : a.rec ? '<span class="tag rec">NEXT</span>' : a.over ? '<span class="tag over">K.O.</span>' : a.locked ? '<span class="tag lock">LOCKED</span>' : ''}</div>
+    <div class="rowp"><span>5H</span>${hearts(a, night)}<span class="v">${a.f5}% ${a.r5 === '—' ? '' : '@' + a.r5}</span></div>
+    <div class="rowp"><span>7D</span>${cells(a.locked ? 0 : left7(a), 10, a.over && a.f7 >= 95 ? 'r' : a.f7 >= 50 ? 'w' : '')}<span class="v">${a.f7}% ${a.r7.split(' ')[0]}</span></div>
+    <div class="rowp"><span>WK</span>${cells(cycle(a), 10, 't')}<span class="v">${inT(a.h7)} left</span></div>
+    <div class="cfoot"><span>${a.locked ? a.locked : a.over ? a.over : a.r7}</span>${a.cur || a.over || a.locked ? '' : '<a>SELECT ▶</a>'}</div>
+  </div>`;
+  return `<div class="bit${night ? ' night' : ''}">
+    <div class="bhud">${pixelText('CLAUDE QUOTA', 2)}<div style="display:flex;gap:6px;flex-wrap:wrap"><span class="pbtn alt on">AUTO</span><span class="pbtn">PRESS ⇄ SWITCH</span><span class="pbtn alt" title="Refresh">${REFRESH}</span></div></div>
+    <div class="pbox score">
+      <div class="line">${pixelText('1UP', 2)} <b>${headroom}</b> lives left this week · ${avgLeft}% avg · ${usable.length}/${ACCOUNTS.length} ready</div>
+      <div class="line">${sprite('crown', 'var(--gold)')} PLAYER <b>${CUR.name}</b> · 5H ${CUR.f5}% · 7D ${CUR.f7}%</div>
+      <div class="line">${sprite('star', night ? 'var(--hi)' : 'var(--ink)')} NEXT <b>${REC.name}</b> · ${left7(REC)}% left, resets ${inT(REC.h7)} <a>SELECT</a></div>
+      <div class="line blink" style="font-size:11px">${pixelText('PRESS SWITCH TO CONTINUE', 1.5)}</div>
+    </div>
+    <div class="grid">${ACCOUNTS.map(card).join('')}</div>
+    <details class="pbox" open><summary>? HOW TO PLAY (HOW SWITCHING WORKS)</summary><ul>${RULES.map(r => `<li>${r}</li>`).join('')}</ul></details>
+  </div>`;
+}
+
+// ---------- C · Cockpit (sci-fi HUD) ----------
+function segs(v, color) { const on = Math.round(v / 100 * 20); return `<span class="segs" style="--c:${color}">${Array.from({ length:20 }, (_, i) => `<i class="${i < on ? 'on' : ''}"></i>`).join('')}</span>`; }
+function reactor(v) {
+  const n = 36, r = 42, c = 52; let s = `<svg class="reactor" width="104" height="104" viewBox="0 0 104 104" role="img" aria-label="Weekly reserve ${v}%">`;
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2 - Math.PI / 2, x1 = c + Math.cos(a) * (r - 8), y1 = c + Math.sin(a) * (r - 8), x2 = c + Math.cos(a) * r, y2 = c + Math.sin(a) * r;
+    s += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${i / n < v / 100 ? 'var(--cy)' : 'color-mix(in srgb, var(--sub) 30%, transparent)'}" stroke-width="3" stroke-linecap="round"/>`;
+  }
+  return s + `<circle cx="${c}" cy="${c}" r="24" fill="none" stroke="var(--line)"/><text x="${c}" y="${c + 4}" text-anchor="middle" font-size="16" font-weight="700" fill="var(--ink)">${headroom}</text><text x="${c}" y="${c + 16}" text-anchor="middle" font-size="7" fill="var(--sub)" letter-spacing="1">RESERVE</text></svg>`;
+}
+function radar() {
+  const c = 110, R = 92; let s = `<svg viewBox="0 0 220 220" role="img" aria-label="7-day reset radar">`;
+  [1, .66, .33].forEach(k => s += `<circle cx="${c}" cy="${c}" r="${R * k}" fill="none" stroke="var(--line)"/>`);
+  for (let d = 0; d < 7; d++) { const a = d / 7 * Math.PI * 2 - Math.PI / 2; s += `<line x1="${c}" y1="${c}" x2="${c + Math.cos(a) * R}" y2="${c + Math.sin(a) * R}" stroke="var(--line)"/><text x="${c + Math.cos(a) * (R + 9)}" y="${c + Math.sin(a) * (R + 9) + 3}" text-anchor="middle" font-size="8" fill="var(--sub)">${d === 0 ? 'NOW' : '+' + d + 'D'}</text>`; }
+  s += `<path d="M${c} ${c} L${c} ${c - R} A${R} ${R} 0 0 1 ${c + R * Math.sin(Math.PI / 4)} ${c - R * Math.cos(Math.PI / 4)} Z" fill="color-mix(in srgb, var(--cy) 12%, transparent)"/>`;
+  ACCOUNTS.forEach((a, i) => {
+    const ang = Math.min(a.h7, 167) / 168 * Math.PI * 2 - Math.PI / 2, rr = R * (0.35 + 0.6 * ((i % 3) / 2)), x = c + Math.cos(ang) * rr, y = c + Math.sin(ang) * rr;
+    const col = a.locked ? 'var(--sub)' : a.over ? 'var(--bad)' : a.cur ? 'var(--cy)' : a.rec ? 'var(--ok)' : 'var(--ink)';
+    s += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${3 + left7(a) / 25}" fill="${col}" opacity=".9"><title>${a.name}: ${left7(a)}% left, resets ${a.r7}</title></circle><text x="${(x + 7).toFixed(1)}" y="${(y + 3).toFixed(1)}" font-size="7.5" fill="${col}">${a.name.toUpperCase()}</text>`;
+  });
+  return s + '</svg>';
+}
+function cockpit(day) {
+  const col = (v, a) => a.locked ? 'var(--sub)' : (a.over || v > 80) ? 'var(--bad)' : v >= 50 ? 'var(--warn)' : 'var(--ok)';
+  const unit = a => `<div class="unit${a.cur ? ' cur' : ''}${a.rec ? ' rec' : ''}${a.over || a.locked ? ' off' : ''}">
+    <div class="uh"><b>${a.name}</b>${a.cur ? '<span class="st cur">◉ Engaged</span>' : a.rec ? '<span class="st rec">▲ Standby · best</span>' : a.over ? `<span class="st over">⚠ Overheat · ${a.over}</span>` : a.locked ? `<span class="st lock">⛔ Offline · ${a.locked}</span>` : ''}</div>
+    <div class="seg"><span>5H</span>${segs(a.locked ? 0 : a.f5, col(a.f5, a.f5 >= 80 ? a : { }))}<span class="v">${a.f5}% · ${a.r5}</span></div>
+    <div class="seg"><span>7D</span>${segs(a.locked ? 0 : a.f7, col(a.f7, a.f7 >= 95 ? a : a.locked ? a : {}))}<span class="v">${a.f7}% · ${a.r7}</span></div>
+    <div class="seg"><span>CYC</span>${segs(cycle(a), 'var(--mg)')}<span class="v">T-${inT(a.h7)}</span></div>
+    <div class="uf"><span>${a.locked ? 'Unit offline' : a.over ? 'Cooling down' : `Shield ${left7(a)}%`}</span>${a.cur || a.over || a.locked ? '' : '<a>Engage ›</a>'}</div>
+  </div>`;
+  return `<div class="hud${day ? ' day' : ''}">
+    <div class="bar"><h1>Quota // Cockpit</h1><span class="sw on">Auto-switch <b>ON</b></span><span class="sw go">⇄ Switch &amp; resume</span><span class="sw" title="Refresh">${REFRESH}</span></div>
+    <div class="frame2"><div class="top3">${reactor(avgLeft)}<div class="msg">
+      <span class="lab">Weekly reserve · ${avgLeft}% avg · ${usable.length}/${ACCOUNTS.length} units ready</span>
+      <div><span>◉ ENGAGED</span><b>${CUR.name}</b><span>5H ${CUR.f5}% · 7D ${CUR.f7}%</span></div>
+      <div><span>▲ RECOMMEND</span><b style="color:var(--ok)">${REC.name}</b><span>shield ${left7(REC)}%, T-${inT(REC.h7)}</span><a>Engage</a></div>
+      <span class="lab">Last auto-switch 13:45 · Team Beta → Team Alpha · 5h at 95%</span>
+    </div></div></div>
+    <div class="split" style="margin-top:10px"><div class="grid">${ACCOUNTS.map(unit).join('')}</div>
+    <div class="frame2 radar" style="margin-top:10px"><span class="lab">7-day reset radar · clockwise from now</span>${radar()}</div></div>
+    <details><summary>▸ Flight rules (how switching works)</summary><ul>${RULES.map(r => `<li>${r}</li>`).join('')}</ul></details>
+  </div>`;
+}
+
+// ---------- D · Grand Prix (racing) ----------
+function fuel(a) {
+  const v = a.locked ? 0 : left7(a), ang = (-120 + v / 100 * 240) * Math.PI / 180, c = 37, R = 30;
+  const arc = (from, to, color) => { const p = t => [c + Math.sin(t * Math.PI / 180) * R, c - Math.cos(t * Math.PI / 180) * R]; const [x1, y1] = p(from), [x2, y2] = p(to); return `<path d="M${x1.toFixed(1)} ${y1.toFixed(1)} A${R} ${R} 0 ${to - from > 180 ? 1 : 0} 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" stroke="${color}" stroke-width="6" fill="none"/>`; };
+  return `<svg class="gauge" width="74" height="62" viewBox="0 0 74 62" role="img" aria-label="Fuel ${v}%">
+    ${arc(-120, -48, 'var(--red)')}${arc(-48, 24, 'var(--yel)')}${arc(24, 120, 'var(--grn)')}
+    <line x1="${c}" y1="${c}" x2="${(c + Math.sin(ang) * (R - 6)).toFixed(1)}" y2="${(c - Math.cos(ang) * (R - 6)).toFixed(1)}" stroke="var(--ink)" stroke-width="2.5" stroke-linecap="round"/>
+    <circle cx="${c}" cy="${c}" r="4" fill="var(--ink)"/>
+    <text x="${c}" y="58" text-anchor="middle" font-size="12" font-weight="800" fill="var(--ink)">${a.locked ? '—' : v + '%'}</text></svg>`;
+}
+function race(night) {
+  const order = [...ACCOUNTS].sort((x, y) => score(y) - score(x));
+  const col = (v, a) => (a && (a.over || a.locked)) || v > 80 ? 'var(--red)' : v >= 50 ? 'var(--yel)' : 'var(--grn)';
+  const car = (a, i) => `<div class="car${a.cur ? ' cur' : ''}${a.over || a.locked ? ' off' : ''}" style="--team:${a.hue}">
+    <div class="pos">${a.locked ? 'DNF' : a.over ? 'PIT' : 'P' + (i + 1)}<small>${a.locked ? 'black flag' : a.over ? 'cooling' : 'score ' + score(a).toFixed(2)}</small></div>
+    ${fuel(a)}
+    <div class="info">
+      <div class="nm"><b>${a.name}</b>${a.cur ? '<span class="chip cur">On track</span>' : a.rec ? '<span class="chip rec">Next in</span>' : a.over ? `<span class="chip over">Overheated · ${a.over}</span>` : a.locked ? `<span class="chip lock">Black flag · ${a.locked}</span>` : ''}</div>
+      <div class="mini"><span>Turbo 5h</span><span class="t"><i style="width:${Math.max(3, a.f5)}%;background:${col(a.f5, a.f5 >= 80 ? a : null)}"></i></span><span class="v">${a.f5}% · ${back5(a)}</span></div>
+      <div class="mini"><span>Fuel 7d</span><span class="t"><i style="width:${Math.max(3, a.f7)}%;background:${col(a.f7, a.f7 >= 95 || a.locked ? a : null)}"></i></span><span class="v">${a.f7}% · ${a.r7}</span></div>
+      <div class="mini"><span>Lap</span><span class="t"><i style="width:${cycle(a)}%;background:var(--sub)"></i></span><span class="v">${inT(a.h7)} to refuel</span></div>
+      <div class="lap"><span>${a.rec ? 'Fastest fuel to burn' : a.cur ? 'Racing now' : ''}</span>${a.cur || a.over || a.locked ? '' : '<a>Send out ›</a>'}</div>
+    </div>
+  </div>`;
+  return `<div class="race${night ? ' night' : ''}">
+    <div class="flagbar"></div>
+    <div class="top"><h1>Grand <span>Prix</span></h1><span class="b"><span class="lt"></span>Auto-switch on</span><span class="b pit">🛠 Pit stop &amp; resume</span><span class="b" title="Refresh">${REFRESH}</span></div>
+    <div class="dash">${fuel({ f7:100 - avgLeft, f5:0 })}<div class="msg">
+      <div><small>FUEL IN THE GARAGE</small><b>${headroom}</b><small>tanks · ${usable.length}/${ACCOUNTS.length} cars ready</small></div>
+      <div><small>ON TRACK</small><b>${CUR.name}</b><small>turbo ${CUR.f5}% · fuel ${left7(CUR)}%</small></div>
+      <div><small>NEXT IN</small><b>${REC.name}</b><small>${left7(REC)}% fuel, refuels in ${inT(REC.h7)}</small><a>Send out</a></div>
+    </div></div>
+    <div class="board">${order.map(car).join('')}</div>
+    <details><summary>🏁 Race rules (how switching works)</summary><ul>${RULES.map(r => `<li>${r}</li>`).join('')}<li>Leaderboard order = score; the pit stop swaps the car (switch &amp; resume a stuck terminal session).</li></ul></details>
+  </div>`;
+}
+
+// ---------- E · Quiet (ultra-minimal, text first) ----------
+function quiet(dark) {
+  const row = a => `<div class="acct${a.cur ? ' cur' : ''}${a.locked ? ' lock' : ''}">
+    <div class="nm">${a.name}${a.over ? ' <span class="red" title="over the candidate limit"></span>' : ''}<span class="note">${a.cur ? 'default' : a.rec ? 'suggested' : a.over ? a.over : a.locked ? 'locked' : ''}</span></div>
+    <div class="line" title="7d used ${a.f7}% · tick = how far the week has run (${cycle(a)}%)"><i style="width:${a.locked ? 0 : a.f7}%"></i><u style="left:${cycle(a)}%"></u></div>
+    <div class="nums">5h <b>${a.locked ? '—' : a.f5 + '%'}</b> · 7d <b>${a.locked ? '—' : a.f7 + '%'}</b> · ${a.r7}</div>
+    <div class="meta"><span>${a.r5 === '—' ? 'week ' + cycle(a) + '% gone' : '5h back ' + a.r5 + ' · week ' + cycle(a) + '% gone'}</span>${a.cur || a.over || a.locked ? '' : '<a>Set as default</a>'}</div>
+  </div>`;
+  return `<div class="quiet${dark ? ' dark' : ''}">
+    <div class="head"><h1>Claude quota</h1><div class="ctl"><a class="on">Auto-switch</a><a>Switch &amp; resume</a><a>Refresh</a></div></div>
+    <p class="sentence">You’re on <b class="cur">${CUR.name}</b> with ${left7(CUR)}% of the week left. <b>${REC.name}</b> resets in ${inT(REC.h7)} with ${left7(REC)}% left — <a>use it next</a>. ${headroom} accounts’ worth of quota remain this week.</p>
+    <div class="list">${ACCOUNTS.map(row).join('')}</div>
+    <details><summary>How switching works</summary><p>${RULES.join(' ')} The thin line is 7d used; the tick shows how far the week has run.</p></details>
+  </div>`;
+}
+
+// ---------- F · Mono line ----------
+function mono(dark) {
+  const W = 240, H = 34, bw = W / ACCOUNTS.length;
+  const spark = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="7d left per account">${ACCOUNTS.map((a, i) => {
+    const v = a.locked ? 0 : left7(a), h = Math.max(1.5, v / 100 * (H - 2));
+    return `<rect x="${(i * bw + 2).toFixed(1)}" y="${(H - h).toFixed(1)}" width="${(bw - 4).toFixed(1)}" height="${h.toFixed(1)}" fill="${a.cur ? 'var(--acc)' : 'var(--ink)'}" opacity="${a.over || a.locked ? .25 : 1}"><title>${a.name}: ${v}% left</title></rect>`;
+  }).join('')}<line x1="0" x2="${W}" y1="${H - .5}" y2="${H - .5}" stroke="var(--hair)"/></svg>`;
+  const st = a => a.cur ? 'current default' : a.rec ? '→ next' : a.over ? 'over · ' + a.over : a.locked ? 'locked' : '';
+  const rows = ACCOUNTS.map(a => `<tr class="${a.cur ? 'cur' : ''}${a.over || a.locked ? ' dim' : ''}">
+    <td><span class="nm">${a.name}</span><span class="st">${st(a)}</span><span class="st narrow n">cycle ${cycle(a)}% · ${a.r7}</span></td>
+    <td class="n">${a.locked ? '—' : a.f5}</td><td class="n">${a.locked ? '—' : a.f7}</td>
+    <td class="n hidew">${cycle(a)}%</td><td class="n hidew">${a.r5}</td><td class="n hidew">${a.r7}</td>
+    <td>${a.cur || a.over || a.locked ? '' : '<a class="act">set</a>'}</td></tr>`).join('');
+  return `<div class="mono${dark ? ' dark' : ''}">
+    <div class="head"><h1>Claude Quota</h1><div class="ctl"><a class="on">auto-switch <b>on</b></a><a>switch &amp; resume</a><a>refresh</a></div></div>
+    <div class="spark"><div class="lab">7d left<b class="n" style="font-size:20px">${headroom}</b>accounts</div>${spark}</div>
+    <div class="sum"><div><span class="k">Using</span><span>${CUR.name}</span><span class="n">5h ${CUR.f5} · 7d ${CUR.f7}</span></div>
+      <div><span class="k">Next</span><span>${REC.name}</span><span class="n">${left7(REC)}% left · ${inT(REC.h7)}</span><a>set as default</a></div></div>
+    <table><thead><tr><th>Account</th><th>5h %</th><th>7d %</th><th class="hidew">Cycle</th><th class="hidew">5h back</th><th class="hidew">7d resets</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+    <details><summary>How switching works</summary><ol>${RULES.map(r => `<li>${r}</li>`).join('')}</ol></details>
+    <div class="foot n">updated 15:18 · last auto-switch 13:45 Team Beta → Team Alpha</div>
+  </div>`;
+}
+
+// ---------- page ----------
+const OPTIONS = [
+  { key:'party', name:'A · The Party (RPG)', line:'Accounts as party members: HP = 5h, MP = 7d, XP = week; active hero, “next up” glow, exhausted and stunned.', render:(n) => party(n), variants:['Day (parchment)', 'Night (dungeon)'] },
+  { key:'bit', name:'B · 8-Bit', line:'Pixel art: bitmap headings, hearts for 5h, energy cells for 7d, sprite icons, “PRESS SWITCH”.', render:(n) => bit(n), variants:['Day (handheld green)', 'Night (arcade)'] },
+  { key:'cockpit', name:'C · Cockpit (sci-fi HUD)', line:'Neon HUD: segmented gauges, a reactor dial for weekly reserve, scanlines and a 7-day reset radar.', render:(n) => cockpit(!n), variants:['Day (daylight HUD)', 'Night (neon)'] },
+  { key:'race', name:'D · Grand Prix (racing)', line:'Leaderboard by score, fuel gauge per account, turbo = 5h, pit stop = switch & resume, black flag = locked.', render:(n) => race(n), variants:['Day (track)', 'Night (night race)'] },
+  { key:'quiet', name:'E · Quiet (minimal)', line:'Text first: no cards, no rings. One line per account, one accent for the default, a red dot for over-limit.', render:(n) => quiet(n), variants:['Light', 'Dark'] },
+  { key:'mono', name:'F · Mono Line (minimal)', line:'Black and white plus one accent: hairlines, small tabular numbers, a sparkline of every account’s 7d left.', render:(n) => mono(n), variants:['Light', 'Dark'] }
+];
+const tabs = document.getElementById('tabs'), main = document.getElementById('options');
+OPTIONS.forEach((o, i) => {
+  const b = document.createElement('button');
+  b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', i === 0);
+  b.innerHTML = `<b>${o.name}</b><span>${o.line}</span>`;
+  b.onclick = () => { document.querySelectorAll('.tabs button').forEach(x => x.setAttribute('aria-selected', x === b)); document.querySelectorAll('.option').forEach(x => x.classList.toggle('on', x.dataset.key === o.key)); history.replaceState(null, '', '#' + o.key); };
+  tabs.append(b);
+  const sec = document.createElement('section');
+  sec.className = 'option' + (i === 0 ? ' on' : ''); sec.dataset.key = o.key;
+  sec.innerHTML = `<header><h2>${o.name}</h2><p>${o.line}</p></header>
+    <div class="row">
+      <div class="shot"><small>Sidebar · 380 px · ${o.variants[0]}</small><div class="frame w380">${o.render(false)}</div></div>
+      <div class="shot"><small>Sidebar · 380 px · ${o.variants[1]}</small><div class="frame w380">${o.render(true)}</div></div>
+    </div>
+    <div class="row"><div class="shot"><small>Wide · 1000 px · ${o.variants[0]}</small><div class="frame w1000">${o.render(false)}</div></div></div>
+    <div class="row"><div class="shot"><small>Wide · 1000 px · ${o.variants[1]}</small><div class="frame w1000">${o.render(true)}</div></div></div>`;
+  main.append(sec);
+});
+const fromHash = OPTIONS.findIndex(o => o.key === location.hash.slice(1));
+if (fromHash > 0) tabs.children[fromHash].click();
+</script>
+</body>
+</html>
