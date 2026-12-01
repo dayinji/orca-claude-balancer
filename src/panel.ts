@@ -102,6 +102,16 @@ root.addEventListener('click', (event) => {
     void busy(async () => {
       data = await orca.plugin.request('autoSwitch.set', { on })
     })
+  } else if (action === 'welcome-dismiss') {
+    void busy(async () => {
+      data = await orca.plugin.request('welcome.dismiss', undefined, { timeoutMs: 60_000 })
+    })
+  } else if (action === 'welcome-show') {
+    settingsOpen = false
+    window.scrollTo(0, 0)
+    void busy(async () => {
+      data = await orca.plugin.request('welcome.show')
+    })
   } else if (action === 'resume') {
     void busy(async () => {
       const { message } = await orca.plugin.request('session.switchAndResume', {}, { timeoutMs: 120_000 })

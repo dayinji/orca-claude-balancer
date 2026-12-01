@@ -99,3 +99,12 @@ body{width:380px}
     writeFileSync(new URL(`../assets/src/settings-${style}-${theme}.html`, import.meta.url), html)
   }
 }
+
+// The first-open welcome card (1.2.0), above three sample accounts, for the README and review.
+for (const lang of ['en', 'zh'] as const) {
+  for (const theme of ['light', 'dark'] as const) {
+    const data = sample(lang)
+    const keep = new Set(['alpha', 'personal', 'ext1'])
+    page(`welcome-${lang}-${theme}`, lang, theme, 380, { ...data, rows: data.rows.filter((r) => keep.has(r.id)), lastFailover: null, welcome: 'first' })
+  }
+}

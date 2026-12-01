@@ -48,8 +48,12 @@ Sign-in tokens are used only in memory, only to call Anthropic's usage endpoint.
 ## First steps
 
 1. Open the **Claude Quota** panel in the right sidebar (gauge icon). If something is missing (no managed accounts, only one account, an expired sign-in), the panel says what to do next.
-2. Check the cards. The status bar now shows the current default account.
-3. Leave **Auto-switch** on to let the plugin manage the default, or turn it off to get suggestions only.
+2. The first time, a **welcome card** sits at the top: what the plugin does, where the panel and settings are, and a clear note that **auto-switch is on and will change your default Claude account**, with its toggle right on the card (the same setting as the toggle in the header). Until you press **Got it**, the plugin never changes your default account on its own; after that, auto-switch works if it is on. The card does not come back after a restart or an update; **Settings → Show the welcome again** brings it back.
+3. Check the cards. The status bar now shows the current default account.
+
+<img src="assets/styles/welcome-en.png" width="300" alt="The welcome card above the quota panel: three sentences on what the plugin does, an amber row saying auto-switch is on with its toggle, and a Got it button">
+
+People updating from 1.1 or older do not see the card: their auto-switch keeps working as before.
 
 ## Styles
 
@@ -66,6 +70,7 @@ The gear in the panel header opens a settings page with four sections. They are 
 <img src="assets/styles/settings-en.png" width="300" alt="The settings page: Appearance tiles, Language, Refresh and Switching">
 
 - **Appearance:** the panel style (default Classic).
+- **Show the welcome again** (a link at the bottom) brings back the first-open card.
 - **Language:** Auto (follows Orca), English or 简体中文, for the panel, the status bar and notifications. Command palette titles are fixed in the plugin manifest, so they stay bilingual.
 - **Refresh:** off (manual only), 1, 5, 10 (default) or 30 minutes. Very short intervals can hit Anthropic's rate limit; near the leave threshold the current account is still checked every minute, whatever this is set to. Opening the panel also refreshes when the data is more than a minute old.
 - **Switching:**

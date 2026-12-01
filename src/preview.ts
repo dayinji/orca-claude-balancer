@@ -21,6 +21,7 @@ export function previewSnapshot(data: Snapshot, style: StyleKey, rows: number): 
     ...data,
     rows: data.rows.filter((r) => keep.has(r.id)),
     refreshing: false,
+    welcome: null,
     prefs: { ...(data.prefs ?? { language: 'auto', refreshMinutes: 10 }), style }
   }
 }

@@ -10,11 +10,12 @@ Claude Balancer is an Orca plugin with no build step: Orca loads the TypeScript 
 | `src/worker.ts` | The worker: timer and fast polling, failover and auto-select, status bar, Switch & resume, notifications |
 | `src/backend.ts` | Everything outside the plugin API: the `orca account` CLI, the macOS keychain, Anthropic's usage endpoint. Tokens never leave this file |
 | `src/scoring.ts` | Pure rules: candidate limit, leave threshold, switch gap, score, wording |
-| `src/view.ts` | The panel's markup and styles as pure functions of the worker's snapshot (first-run guides included) |
+| `src/view.ts` | The panel's markup and styles as pure functions of the worker's snapshot (first-run guides and the welcome card included) |
 | `src/panel.ts` | The HTML panel: draws `view.ts`, wires buttons to worker requests |
 | `src/i18n.ts` | `tr(english, chinese)`; the panel passes Orca's locale to the worker |
 | `src/protocol.ts` | The panel ↔ worker contract |
-| `scripts/render-samples.ts` | Renders the panel with neutral sample data for the store screenshots |
+| `scripts/render-samples.ts` | Renders the panel with neutral sample data for the store screenshots and the welcome card images |
+| `scripts/render-first-run.ts` | Builds `design/first-run.html`: every first-run state, welcome card included |
 | `assets/` | Icon, cover and screenshots; `assets/src/` holds their HTML sources |
 
 ## Loop

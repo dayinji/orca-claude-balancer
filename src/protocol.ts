@@ -27,6 +27,9 @@ export type Snapshot = {
   platform?: string
   /** The person's panel style, language setting and refresh interval (0 = manual only). */
   prefs?: { style: StyleKey; language: LanguageSetting; refreshMinutes: number }
+  /** The welcome card to show: 'first' for a new install (automatic switching waits for Got it),
+   *  'again' when reopened from Settings, null once dismissed. */
+  welcome?: 'first' | 'again' | null
   /** The skip thresholds the rows were judged by, for the panel's wording. */
   rules?: Rules
 }
@@ -47,6 +50,10 @@ declare module 'orca' {
     'prefs.set': { input: { style?: string; language?: string; refreshMinutes?: number }; output: Snapshot }
     /** Turns all automatic switching on or off (the `autoSwitch` setting). */
     'autoSwitch.set': { input: { on: boolean }; output: Snapshot }
+    /** Got it on the welcome card: hide it for good; automatic switching may act from now on. */
+    'welcome.dismiss': { output: Snapshot }
+    /** Settings → Show the welcome again. */
+    'welcome.show': { output: Snapshot }
     /** Makes `id` the account new Claude sessions use. */
     'account.select': { input: { id: string }; output: Snapshot }
     /** 换号续聊 for the focused workspace, or the one named (for `orca plugin dev request`). */

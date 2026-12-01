@@ -27,6 +27,10 @@ import {
 const STATUS_ITEM = 'usage'
 const SNAPSHOT_KEY = 'snapshot'
 const LOCALE_KEY = 'locale'
+/** The first-open welcome card: 'pending' until Got it (auto-switch waits), 'again' when shown
+ *  again from Settings (auto-switch does not wait), 'done' once dismissed. */
+const WELCOME_KEY = 'welcome'
+type WelcomeState = 'pending' | 'again' | 'done'
 /** Re-check the current account at most this often when an agent stops for a person. */
 const LIMIT_CHECK_MS = 2 * 60_000
 /** How long an account's last good numbers stand in when a refresh fails (e.g. 429). */
@@ -85,6 +89,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let timer: ReturnType<typeof setTimeout> | null = null
   let fastMs: number | null = null
   const noticeAt = new Map<string, number>()
+  /** Until a new user presses Got it on the welcome card, automatic switching never moves the default. */
+  let welcome: WelcomeState = 'done'
 
   /** The person's settings, with the leave thresholds raised to the candidate limits if below. */
   async function settings(): Promise<Settings> {
@@ -125,7 +131,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function publish(next: Snapshot): Promise<Snapshot> {
     const rules = await settings()
-    snapshot = { ...next, prefs: { ...rules.prefs, refreshMinutes: rules.refreshMinutes } }
+    snapshot = {
+      ...next,
+      prefs: { ...rules.prefs, refreshMinutes: rules.refreshMinutes },
+      welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null
+    }
     next = snapshot
     orca.panels.post('usage.changed', snapshot)
     await orca.storage.set(SNAPSHOT_KEY, snapshot)
@@ -172,10 +182,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Reads usage (every account, or only the current one on a fast poll) and, when allowed, moves
    *  the default: at once when it ran out (failover), else to a clearly better account. */
   function refresh(options: RefreshOptions = {}): Promise<Snapshot> {
-    inFlight ??= doRefresh(options).finally(() => {
-      inFlight = null
-      void schedule()
-    })
+    // Answer once the next poll is armed, so the snapshot says whether fast polling is on.
+    inFlight ??= doRefresh(options)
+      .finally(async () => {
+        inFlight = null
+        await schedule().catch((error) => orca.log(`schedule failed: ${error instanceof Error ? error.message : String(error)}`))
+      })
+      .then(() => snapshot)
     return inFlight
   }
 
@@ -206,9 +219,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       let lastFailover = snapshot.lastFailover ?? null
 
       // A manual "pick now" (options.autoSelect) still acts with the master switch off; the timer never does.
-      const mayAct = rules.autoSwitch || options.autoSelect === true
+      // A new user's welcome card holds automatic switching until they press Got it.
+      const mayAct = (rules.autoSwitch && welcome !== 'pending') || options.autoSelect === true
       const ranOut = rules.autoFailover ? failover(usages, currentId, rules, now) : null
-      if (ranOut && !mayAct) {
+      if (ranOut && !mayAct && welcome !== 'pending') {
         suggestOff(usages, currentId, ranOut.reason, ranOut.switchTo?.team ?? null)
       }
       if (ranOut && mayAct && options.currentOnly && fetchNow.length < list.accounts.length) {
@@ -320,6 +334,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     await orca.settings.set('autoSwitch', on)
     orca.log(`auto-switch ${on ? 'on' : 'off'}`)
     return await publish({ ...snapshot, autoSwitch: on })
+  }
+
+  /** Got it on the welcome card: never show it again; auto-switch (if on) starts working now. */
+  async function dismissWelcome(): Promise<Snapshot> {
+    const first = welcome === 'pending'
+    welcome = 'done'
+    await orca.storage.set(WELCOME_KEY, welcome)
+    orca.log(`welcome dismissed${first ? '; automatic switching may act from now on' : ''}`)
+    const next = await publish(snapshot)
+    // A first dismissal lets the rules run at once rather than at the next timed refresh.
+    return first && (await settings()).autoSwitch && next.rows.length > 1 ? await refresh() : next
+  }
+
+  /** "Show the welcome again" in Settings: the card returns, without holding auto-switch. */
+  async function showWelcome(): Promise<Snapshot> {
+    if (welcome === 'done') welcome = 'again'
+    await orca.storage.set(WELCOME_KEY, welcome)
+    return await publish(snapshot)
   }
 
   async function select(id: string): Promise<Snapshot> {
@@ -576,10 +608,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     await loaded
     return snapshot
   })
-  orca.panels.handle('usage.refresh', () => refresh())
-  orca.panels.handle('usage.poll', () => refresh({ currentOnly: snapshot.fastPolling === true }))
+  orca.panels.handle('usage.refresh', async () => {
+    await loaded
+    return await refresh()
+  })
+  orca.panels.handle('usage.poll', async () => {
+    await loaded
+    return await refresh({ currentOnly: snapshot.fastPolling === true })
+  })
   orca.panels.handle('account.select', ({ id }) => select(id))
   orca.panels.handle('autoSwitch.set', ({ on }) => setAutoSwitch(on))
+  orca.panels.handle('welcome.dismiss', async () => {
+    await loaded
+    return await dismissWelcome()
+  })
+  orca.panels.handle('welcome.show', async () => {
+    await loaded
+    return await showWelcome()
+  })
   orca.panels.handle('locale.set', async ({ locale }) => {
     await loaded
     orcaLang = langOf(locale)
@@ -644,12 +690,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   // The last snapshot answers panels at once after a restart, before the first refresh lands.
-  const loaded = Promise.all([orca.storage.get(SNAPSHOT_KEY), orca.storage.get(LOCALE_KEY)]).then(
-    async ([stored, locale]) => {
+  const loaded = Promise.all([orca.storage.get(SNAPSHOT_KEY), orca.storage.get(LOCALE_KEY), orca.storage.get(WELCOME_KEY)]).then(
+    async ([stored, locale, seen]) => {
       if (locale === 'en' || locale === 'zh') orcaLang = locale
       await applyLanguage()
       const last = stored as Snapshot | null
       if (last && Array.isArray(last.rows)) snapshot = { ...last, refreshing: false }
+      if (seen === 'pending' || seen === 'again' || seen === 'done') welcome = seen
+      else {
+        // First start of this version: a stored snapshot means an upgrade from 1.1 or older, whose
+        // person already uses the plugin, so no welcome; otherwise it is a new install.
+        welcome = last && Array.isArray(last.rows) ? 'done' : 'pending'
+        await orca.storage.set(WELCOME_KEY, welcome)
+      }
+      snapshot = { ...snapshot, welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null }
     }
   )
   void (async () => {

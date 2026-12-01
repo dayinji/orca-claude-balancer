@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { Snapshot } from './protocol'
 import { escapeHtml, level, renderPanel } from './view'
+import { renderSettings } from './settings-view'
 import { setLang } from './i18n'
 
 // Most cases read the Chinese UI; the English cases switch to 'en' and back.
@@ -145,4 +146,41 @@ test('auto-switch toggle reflects the master switch, with a hint when off', () =
   assert.match(off, /aria-checked="false" data-action="autoswitch" data-on="true"/)
   assert.match(off, /自动切换已关闭：不会自动换号/)
   assert.match(off, /data-action="select"/, 'set-as-default stays available')
+})
+
+test('first open: the welcome card, its toggle writes the same setting, Got it hides it', () => {
+  const first = { ...snapshot, autoSwitch: true, welcome: 'first' as const }
+  let html = renderPanel(first, idle, NOW)
+  assert.match(html, /欢迎使用 Claude Balancer/)
+  assert.match(html, /自动切换已开启<\/b>，会更改你的默认 Claude 账号/)
+  assert.match(html, /在你点「知道了」之前，它不会动你的默认账号/)
+  assert.match(html, /data-action="welcome-dismiss">知道了/)
+  // The card's switch is the same control as the header's: it turns the `autoSwitch` setting off.
+  const card = html.slice(html.indexOf('class="welcome'), html.indexOf('</section>', html.indexOf('class="welcome')))
+  assert.match(card, /class="wl-tg on" role="switch" aria-checked="true" data-action="autoswitch" data-on="false"/)
+  // Every style shows it, in the same neutral look.
+  for (const style of ['party', 'bit', 'cockpit', 'race', 'quiet', 'mono'] as const) {
+    assert.match(renderPanel({ ...first, prefs: { style, language: 'auto', refreshMinutes: 10 } }, idle, NOW), /class="welcome is-on"/)
+  }
+  // Off: the card says so and drops the waiting line.
+  html = renderPanel({ ...first, autoSwitch: false }, idle, NOW)
+  assert.match(html, /自动切换已关闭<\/b>/)
+  assert.ok(!/它不会动你的默认账号/.test(html))
+  // Dismissed (welcome null) or not yet loaded: no card.
+  assert.ok(!/class="welcome/.test(renderPanel({ ...first, welcome: null }, idle, NOW)))
+  assert.ok(!/class="welcome/.test(renderPanel({ ...first, rows: [], refreshedAt: null }, idle, NOW)))
+  // One account: the card carries the hint, and the separate note is not repeated.
+  html = renderPanel({ ...first, rows: [first.rows[0]], currentId: 'b' }, idle, NOW)
+  assert.match(html, /加了第二个账号后/)
+  assert.match(html, /现在只有一个账号/)
+  assert.ok(!/<h2>只有一个账号/.test(html))
+  setLang('en')
+  html = renderPanel(first, idle, NOW)
+  assert.match(html, /Auto-switch is on.<\/b> It will change your default Claude account/)
+  assert.match(html, />Got it</)
+  setLang('zh')
+})
+
+test('settings page offers Show the welcome again', () => {
+  assert.match(renderSettings({}), /data-action="welcome-show">重新显示欢迎页/)
 })

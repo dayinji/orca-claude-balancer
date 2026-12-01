@@ -128,35 +128,29 @@ const STATES: State[] = [
   },
   {
     key: '9',
-    title: () => tr('9 · PROPOSAL: first-open welcome card', '9 · 提案：首次打开的欢迎卡片'),
-    when: () => tr('Not built yet. Would show once, on first open in the all-fine case.', '尚未实现。只在一切正常时第一次打开显示一次。'),
-    todo: () => tr('Read, decide on auto-switch with the toggle right there, then press Got it.', '看完后用卡片里的开关决定是否自动切换，然后点「知道了」。'),
-    data: () => snapshot(healthy()),
+    title: () => tr('9 · First open: the welcome card', '9 · 首次打开：欢迎卡片'),
+    when: () => tr('Once, on the first open after install, when nothing blocks the panel. Gone for good after Got it.', '安装后第一次打开、面板没有阻塞性提示时出现一次；点「知道了」后不再出现。'),
+    todo: () => tr('Read it, keep or turn off auto-switch with the toggle on the card, then press Got it. Until then nothing switches.', '看完后用卡片上的开关决定是否自动切换，然后点「知道了」；在那之前不会自动换号。'),
+    data: () => snapshot(healthy(), { welcome: 'first' }),
+    welcome: true
+  },
+  {
+    key: '9b',
+    title: () => tr('9b · Welcome card with one account', '9b · 只有一个账号时的欢迎卡片'),
+    when: () => tr('First open with a single managed account: the card carries the add-an-account hint.', '第一次打开、只有一个托管账号：卡片里带上「再加一个账号」的提示。'),
+    todo: () => tr('Add a second account to start balancing; press Got it.', '再加一个账号才能开始均衡；点「知道了」。'),
+    data: () => snapshot([account('alpha', 'Team Alpha', 22, 35)], { welcome: 'first' }),
+    welcome: true
+  },
+  {
+    key: '9c',
+    title: () => tr('9c · Welcome card in a style (8-Bit)', '9c · 风格里的欢迎卡片（8-Bit）'),
+    when: () => tr('The card keeps Orca\'s own colours in every style, so it reads the same whichever is chosen.', '卡片在所有风格里都用 Orca 自己的配色，选哪个风格都一样好读。'),
+    todo: () => tr('Same as 9.', '同 9。'),
+    data: () => snapshot(healthy(), { welcome: 'first', prefs: { style: 'bit', language: 'auto', refreshMinutes: 10 } }),
     welcome: true
   }
 ]
-
-const WELCOME_CSS = `
-.welcome { position:relative; margin:0 0 12px; padding:14px 14px 12px; border-radius:14px; border:1.5px dashed #d97706; background:color-mix(in srgb, #f59e0b 9%, var(--orca-card)); }
-.welcome .prop { position:absolute; top:-9px; left:12px; font:700 10px/1 var(--orca-font-sans); letter-spacing:.06em; padding:3px 7px; border-radius:999px; background:#d97706; color:#fff; }
-.welcome h3 { margin:2px 0 8px; font-size:14px; }
-.welcome ul { margin:0 0 10px; padding-left:18px; font-size:12.5px; line-height:1.55; }
-.welcome .warn { display:flex; gap:10px; align-items:center; justify-content:space-between; padding:9px 10px; border-radius:10px; background:color-mix(in srgb, var(--warn) 14%, transparent); font-size:12.5px; }
-.welcome .warn b { color:var(--warn); }
-.welcome .where { margin:10px 0 12px; font-size:12px; color:var(--orca-muted-foreground); }
-.welcome .got { border:0; border-radius:8px; padding:7px 16px; font-weight:600; background:#2f6feb; color:#fff; }
-`
-
-function welcomeCard(): string {
-  return `<section class="welcome"><span class="prop">${tr('PROPOSAL', '提案')}</span>
-<h3>${tr('Welcome to Claude Balancer', '欢迎使用 Claude Balancer')}</h3>
-<ul><li>${tr('Shows every Claude account’s 5-hour and 7-day quota.', '显示每个 Claude 账号的 5 小时和 7 天额度。')}</li>
-<li>${tr('Makes the freest account the default for new sessions.', '把最空闲的账号设为新会话的默认账号。')}</li>
-<li>${tr('Leaves an account before it runs out; Switch & resume moves a stuck terminal session.', '账号快用完前自动切走；「换号续聊」可把卡住的终端会话换号接着聊。')}</li></ul>
-<div class="warn"><span><b>${tr('Auto-switch is on.', '自动切换已开启。')}</b> ${tr('It will change your default Claude account on its own.', '它会自己更换你的默认 Claude 账号。')}</span><button class="toggle on" role="switch" aria-checked="true"><span class="knob"></span>${tr('Auto-switch', '自动切换')}</button></div>
-<p class="where">${tr('This panel lives in the right sidebar (gauge icon); the status bar shows the current account. Settings: the gear at the top right.', '面板在右侧栏（仪表图标），状态栏显示当前账号。设置：右上角齿轮。')}</p>
-<button class="got">${tr('Got it', '知道了')}</button></section>`
-}
 
 /** A stylesheet made to work in a shadow root whose host carries the theme class. */
 function scoped(css: string): string {
@@ -178,8 +172,7 @@ function cell(state: State, lang: Lang, theme: 'light' | 'dark'): string {
   } else {
     html = renderPanel(data, { busy: false, message: null }, NOW)
     if (state.openHow) html = html.replace('<details class="how">', '<details class="how" open>')
-    if (state.welcome) html = html.replace(/(<div class="top">[\s\S]*?<\/div>\s*<\/div>)/, `$1${welcomeCard()}`)
-    css = scoped(panelCss(data)) + (state.welcome ? WELCOME_CSS : '')
+    css = scoped(panelCss(data))
   }
   return `<div class="host ${theme}" style="${THEMES[theme]}${FONTS}"><template shadowrootmode="open"><style>${css}
 :host { display:block; width:380px; }
@@ -190,7 +183,7 @@ function cell(state: State, lang: Lang, theme: 'light' | 'dark'): string {
 
 function section(state: State, lang: Lang): string {
   setLang(lang)
-  return `<section class="state${state.welcome ? ' proposal' : ''}" data-lang="${lang}">
+  return `<section class="state${state.welcome ? ' welcome-state' : ''}" data-lang="${lang}">
   <header><h2>${state.title()}</h2><p><b>${tr('When', '何时出现')}:</b> ${state.when()}</p><p><b>${tr('What to do', '用户该做什么')}:</b> ${state.todo()}</p></header>
   <div class="pair"><figure><figcaption>${tr('Light', '浅色')}</figcaption>${cell(state, lang, 'light')}</figure><figure><figcaption>${tr('Dark', '深色')}</figcaption>${cell(state, lang, 'dark')}</figure></div>
 </section>`
@@ -212,7 +205,7 @@ body { margin:0; background:#ecebe7; color:#1c1917; font:14px/1.5 -apple-system,
 .lang button.on { background:#1c1917; color:#fff; }
 main { padding:8px 28px 60px; display:grid; grid-template-columns:repeat(auto-fill, minmax(840px, 1fr)); gap:18px 28px; }
 .state { background:#f7f6f3; border:1px solid #dcd8d1; border-radius:14px; padding:14px 16px 16px; }
-.state.proposal { border:2px dashed #d97706; background:#fff8ec; }
+.state.welcome-state { border-color:#e3b66b; background:#fffaf0; }
 .state h2 { margin:0 0 4px; font-size:15px; }
 .state p { margin:2px 0; font-size:12.5px; color:#57524b; }
 .state code { font-size:12px; }
@@ -224,7 +217,7 @@ body[data-lang="zh"] .state[data-lang="en"], body[data-lang="en"] .state[data-la
 </style></head>
 <body data-lang="zh">
 <div class="top"><h1>Claude Balancer · 首次使用的各种情况 / first-run states</h1>
-<p>真实面板代码（src/view.ts 与设置页）用中性示例数据渲染，宽 380 px，浅色与深色。Real panel output with neutral sample data at 380 px, light and dark. #9 is a proposal, not built.</p>
+<p>真实面板代码（src/view.ts 与设置页）用中性示例数据渲染，宽 380 px，浅色与深色。#9 是 1.2.0 的欢迎卡片。Real panel output with neutral sample data at 380 px, light and dark. #9 is the welcome card (1.2.0).</p>
 <div class="lang"><button class="on" data-l="zh">中文</button><button data-l="en">English</button></div></div>
 <main>${body}</main>
 <script>

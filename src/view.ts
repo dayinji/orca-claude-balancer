@@ -213,7 +213,8 @@ export function guides(data: Snapshot | null, working: boolean): { blocking: str
     }
   }
   const notes: string[] = []
-  if (data.rows.length === 1) {
+  // With the welcome card showing, the card carries this hint itself.
+  if (data.rows.length === 1 && !data.welcome) {
     notes.push(`<section class="guide note"><h2>${tr('Only one account', '只有一个账号')}</h2>
 <p>${tr(
       'Usage tracking works, but there is nothing to switch to. Add another Claude team or account to Orca to start balancing:',
@@ -251,6 +252,70 @@ export function howItWorks(data: Snapshot): string {
 </ul></details>`
 }
 
+/** Whether the first-open welcome card shows: it was not dismissed, and nothing blocks the panel. */
+export function showsWelcome(data: Snapshot | null): boolean {
+  return !!data?.welcome && data.rows.length > 0 && !guides(data, false).blocking
+}
+
+/** The first-open welcome card: what the plugin does, that auto-switch changes the default account
+ *  (with the same toggle as the header), where things are, and Got it. Drawn in Orca's own colours
+ *  in every style, so it reads the same whichever style is chosen. */
+export function welcomeCard(data: Snapshot, working: boolean): string {
+  const on = data.autoSwitch !== false
+  const one = data.rows.length === 1
+  const state = on
+    ? one
+      ? tr('<b>Auto-switch is on.</b> Once you add a second account, it will change your default Claude account.', '<b>自动切换已开启</b>，加了第二个账号后，会更改你的默认 Claude 账号。')
+      : tr('<b>Auto-switch is on.</b> It will change your default Claude account.', '<b>自动切换已开启</b>，会更改你的默认 Claude 账号。')
+    : tr('<b>Auto-switch is off.</b> The plugin only suggests; your default account stays as it is.', '<b>自动切换已关闭</b>，插件只给建议，不会更改默认账号。')
+  const wait =
+    data.welcome === 'first' && on
+      ? `<p class="wl-wait">${tr('Nothing switches until you press Got it.', '在你点「知道了」之前，它不会动你的默认账号。')}</p>`
+      : ''
+  const toggle = `<button class="wl-tg${on ? ' on' : ''}" role="switch" aria-checked="${on}" data-action="autoswitch" data-on="${on ? 'false' : 'true'}" aria-label="${tr('Auto-switch', '自动切换')}"${working ? ' disabled' : ''}><i></i></button>`
+  const single = one
+    ? `<p class="wl-one">${tr('You have one account so far: usage shows, but there is nothing to switch to. Add another with', '现在只有一个账号：用量照常显示，但没有可切换的。再加一个：')} <code>orca account add --agent claude</code></p>`
+    : ''
+  return `<section class="welcome${on ? ' is-on' : ''}" aria-labelledby="wl-h">
+<h2 id="wl-h">${tr('Welcome to Claude Balancer', '欢迎使用 Claude Balancer')}</h2>
+<p>${tr(
+    "It shows every Claude account's 5-hour and 7-day quota. It makes the freest account the default for new sessions, and leaves an account before it runs out. Switch & resume moves a stuck terminal session to another account in one step.",
+    '它显示每个 Claude 账号的 5 小时和 7 天额度。它把最空闲的账号设为新会话的默认账号，并在账号快用完前切走。「换号续聊」能一步把卡住的终端会话换到别的账号上接着聊。'
+  )}</p>
+<div class="wl-auto"><p>${state}</p>${toggle}</div>${wait}${single}
+<p class="wl-where">${tr(
+    'This panel is in the right sidebar (gauge icon) and the status bar shows the current account. Rules, style and language: the gear at the top right.',
+    '面板在右侧栏（仪表图标），状态栏显示当前账号。换号规则、样式和语言：右上角的齿轮。'
+  )}</p>
+<div class="wl-row"><button class="wl-got" data-action="welcome-dismiss">${tr('Got it', '知道了')}</button></div>
+</section>`
+}
+
+/** The welcome card's look: Orca's theme colours, an amber frame and an amber auto-switch row. */
+export const WELCOME_CSS = `
+.welcome { --wl-amber:#b45309; margin:0 0 14px; padding:14px 16px 14px; border-radius:14px; border:1.5px solid color-mix(in srgb, #d97706 55%, transparent); background:color-mix(in srgb, #f59e0b 7%, var(--orca-card)); color:var(--orca-foreground); font:13px/1.5 var(--orca-font-sans); text-align:left; }
+html.dark .welcome { --wl-amber:#fbbf24; }
+.welcome h2 { margin:0 0 6px; font-size:15px; font-weight:650; font-family:var(--orca-font-sans); letter-spacing:0; text-transform:none; color:inherit; }
+.welcome p { margin:6px 0; }
+.welcome .wl-auto { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:10px 0 4px; padding:9px 10px 9px 12px; border-radius:10px; background:color-mix(in srgb, #f59e0b 15%, transparent); }
+.welcome .wl-auto p { margin:0; }
+.welcome .wl-auto b { color:var(--wl-amber); font-weight:650; }
+.welcome:not(.is-on) .wl-auto { background:color-mix(in srgb, var(--orca-foreground) 6%, transparent); }
+.welcome:not(.is-on) .wl-auto b { color:inherit; }
+.welcome .wl-wait, .welcome .wl-where, .welcome .wl-one { font-size:12px; color:var(--orca-muted-foreground); }
+.welcome code { font:12px/1.4 var(--orca-font-mono); background:color-mix(in srgb, var(--orca-foreground) 7%, transparent); padding:1px 6px; border-radius:6px; white-space:nowrap; }
+.welcome button { font:inherit; cursor:pointer; }
+.welcome button:disabled { opacity:.5; cursor:default; }
+.welcome .wl-tg { flex:none; width:36px; height:22px; border:0; border-radius:999px; background:color-mix(in srgb, var(--orca-foreground) 22%, transparent); position:relative; padding:0; }
+.welcome .wl-tg i { position:absolute; top:3px; left:3px; width:16px; height:16px; border-radius:50%; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.3); transition:transform .15s; }
+.welcome .wl-tg.on { background:#d97706; }
+.welcome .wl-tg.on i { transform:translateX(14px); }
+.welcome .wl-row { display:flex; justify-content:flex-end; margin-top:10px; }
+.welcome .wl-got { border:0; border-radius:8px; padding:7px 18px; font-weight:600; background:#2f6feb; color:#fff; }
+.welcome .wl-got:hover { background:#255fd0; }
+html.dark .welcome .wl-got { background:#4f8dff; color:#0b1220; }
+`
+
 /** The master switch for all automatic switching. */
 function autoSwitchToggle(data: Snapshot | null, working: boolean): string {
   if (!data || data.rows.length === 0) return ''
@@ -278,16 +343,18 @@ export function usesSkin(data: Snapshot | null): boolean {
 export function renderPanel(data: Snapshot | null, state: ViewState, now: number): string {
   if (data && usesSkin(data)) {
     const prefs = panelPrefs(data)
-    const { notes } = guides(data, state.busy || data.refreshing)
+    const working = state.busy || data.refreshing
+    const { notes } = guides(data, working)
+    const welcome = showsWelcome(data) ? welcomeCard(data, working) : ''
     const error = data.error ? `<div class="banner full"><b>${tr('Refresh failed', '刷新失败')}</b> ${escapeHtml(data.error)}</div>` : ''
-    return SKINS[prefs.style as keyof typeof SKINS](buildVM(data, state, now), prefs, `<div class="sk-notes">${error}${notes}</div>`)
+    return SKINS[prefs.style as keyof typeof SKINS](buildVM(data, state, now), prefs, `<div class="sk-notes">${welcome}${error}${notes}</div>`)
   }
   return renderClassic(data, state, now)
 }
 
 /** The stylesheet for what renderPanel draws: Classic's, or the base plus the skins'. */
 export function panelCss(data: Snapshot | null): string {
-  return usesSkin(data) ? `${SKIN_BASE_CSS}${GUIDE_CSS}${SKIN_CSS}${GEAR_CSS}` : `${STYLES}${GEAR_CSS}`
+  return usesSkin(data) ? `${SKIN_BASE_CSS}${GUIDE_CSS}${SKIN_CSS}${GEAR_CSS}${WELCOME_CSS}` : `${STYLES}${GEAR_CSS}${WELCOME_CSS}`
 }
 
 function renderClassic(data: Snapshot | null, state: ViewState, now: number): string {
@@ -312,7 +379,8 @@ function renderClassic(data: Snapshot | null, state: ViewState, now: number): st
   const polling = data.fastPolling ? tr(' · near the leave threshold, checking every minute', ' · 当前账号接近切走阈值，每分钟检查') : ''
   const updated = data.refreshedAt ? tr(`Updated ${clock(data.refreshedAt, now)}`, `更新于 ${clock(data.refreshedAt, now)}`) : tr('Not refreshed yet', '尚未刷新')
   const footer = `${failover}<p class="foot muted">${data.lastDecision ? `${escapeHtml(data.lastDecision)} · ` : ''}${updated}${polling}</p>${howItWorks(data)}`
-  return `${head}${error}${message}${notes}${summary(data, recommended, now)}
+  const welcome = showsWelcome(data) ? welcomeCard(data, working) : ''
+  return `${head}${welcome}${error}${message}${notes}${summary(data, recommended, now)}
 <div class="grid">${data.rows.map((row) => card(row, data, recommended?.id ?? null, now)).join('')}</div>
 ${footer}`
 }

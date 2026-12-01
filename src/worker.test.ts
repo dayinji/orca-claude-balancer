@@ -40,6 +40,11 @@ function fakeBackend(usage: Record<string, Partial<AccountUsage>>, selectedId: s
   return selected
 }
 
+/** A host for someone who already pressed Got it on the welcome card (most cases). */
+function seenHost(options: Parameters<typeof mockHost>[0] = {}) {
+  return mockHost({ ...options, storage: { welcome: 'done', ...(options.storage ?? {}) } })
+}
+
 let worker: TestWorker | undefined
 afterEach(async () => {
   await worker?.deactivate()
@@ -51,7 +56,7 @@ test('refresh auto-selects a clearly better account and paints the status bar', 
     { a: { fiveHour: 90, sevenDay: 50 }, b: { fiveHour: 5, sevenDay: 30, sevenDayResetsAt: Date.now() + 5 * H } },
     'a'
   )
-  worker = await mountWorker(main, { host: mockHost() })
+  worker = await mountWorker(main, { host: seenHost() })
   const snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, ['b'])
   assert.equal(snapshot.currentId, 'b')
@@ -65,7 +70,7 @@ test('refresh auto-selects a clearly better account and paints the status bar', 
 
 test('auto-select off keeps the current account', async () => {
   const selected = fakeBackend({ a: { fiveHour: 90 }, b: {} }, 'a')
-  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
   const snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, [])
   assert.equal(snapshot.currentId, 'a')
@@ -73,7 +78,7 @@ test('auto-select off keeps the current account', async () => {
 
 test('switchAndResume explains when the focused workspace has no Claude terminal', async () => {
   fakeBackend({ a: {}, b: {} }, 'a')
-  const host = mockHost({
+  const host = seenHost({
     results: {
       'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] },
       'agents.list': { agents: [] }
@@ -88,7 +93,7 @@ test('switchAndResume explains when the focused workspace has no Claude terminal
 
 test('switchAndResume closes a limited terminal and resumes on the freest account', async () => {
   const selected = fakeBackend({ a: { fiveHour: 100 }, b: { sevenDay: 20 } }, 'a')
-  const host = mockHost({
+  const host = seenHost({
     results: {
       'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] },
       'agents.list': {
@@ -115,7 +120,7 @@ test('switchAndResume closes a limited terminal and resumes on the freest accoun
 
 test('a waiting Claude on a full account gets a notification, once', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
-  const host = mockHost({
+  const host = seenHost({
     // With failover on the default would already have moved; this covers the case it is off.
     settings: { autoSelect: false, autoFailover: false },
     results: {
@@ -138,7 +143,7 @@ test('a waiting Claude on a full account gets a notification, once', async () =>
 test('a rate-limited read keeps the last good numbers, marked stale', async () => {
   const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 10, sevenDay: 20 }, b: {} }
   fakeBackend(usage, 'a')
-  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
   await worker.request('usage.refresh')
   usage.a = { fiveHour: null, sevenDay: null, error: '用量接口限流（429）' }
   const snapshot = await worker.request('usage.refresh')
@@ -150,7 +155,7 @@ test('a rate-limited read keeps the last good numbers, marked stale', async () =
 
 test('switchAndResume keeps the account when the old terminal cannot be stopped', async () => {
   const selected = fakeBackend({ a: {}, b: { sevenDay: 20 } }, 'a')
-  const host = mockHost({
+  const host = seenHost({
     results: {
       'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] },
       'agents.list': {
@@ -169,7 +174,7 @@ test('switchAndResume keeps the account when the old terminal cannot be stopped'
 
 test('fails over at once when the current default runs out, even with auto-select off', async () => {
   const selected = fakeBackend({ a: { fiveHour: 99, sevenDay: 10 }, b: { fiveHour: 40, sevenDay: 60 } }, 'a')
-  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
   const snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected.slice(0, 1), ['b'])
   assert.equal(snapshot.currentId, 'b')
@@ -182,7 +187,7 @@ test('fails over at once when the current default runs out, even with auto-selec
 
 test('auto failover can be turned off', async () => {
   const selected = fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
-  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false, autoFailover: false } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false, autoFailover: false } }) })
   const snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, [])
   assert.equal(snapshot.lastFailover ?? null, null)
@@ -198,7 +203,7 @@ test('near the limit it polls only the current account, then fails over with fre
     reads.push(account.id)
     return inner(account)
   }
-  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
   const first = await worker.request('usage.refresh')
   assert.equal(first.fastPolling, true)
   reads.length = 0
@@ -214,7 +219,7 @@ test('near the limit it polls only the current account, then fails over with fre
 
 test('the current default over the candidate limit stays until its leave threshold', async () => {
   const selected = fakeBackend({ a: { fiveHour: 88, sevenDay: 40 }, b: { fiveHour: 0, sevenDay: 40 } }, 'a')
-  worker = await mountWorker(main, { host: mockHost() })
+  worker = await mountWorker(main, { host: seenHost() })
   const kept = await worker.request('usage.refresh')
   assert.deepEqual(selected, [], 'auto-select does not leave at 88% when the score gap is small')
   assert.equal(kept.currentId, 'a')
@@ -223,7 +228,7 @@ test('the current default over the candidate limit stays until its leave thresho
 
 test('a lower leave threshold set in settings triggers failover there', async () => {
   const selected = fakeBackend({ a: { fiveHour: 91 }, b: {} }, 'a')
-  worker = await mountWorker(main, { host: mockHost({ settings: { leaveFiveHour: 90 } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { leaveFiveHour: 90 } }) })
   const snapshot = await worker.request('usage.refresh')
   assert.equal(selected[0], 'b')
   assert.equal(snapshot.lastFailover?.reason, '5h 已用 91%（切走阈值 90%）')
@@ -231,7 +236,7 @@ test('a lower leave threshold set in settings triggers failover there', async ()
 
 test('with auto-switch off the plugin never selects, but still suggests', async () => {
   const selected = fakeBackend({ a: { fiveHour: 100, sevenDay: 10 }, b: { sevenDay: 5, sevenDayResetsAt: Date.now() + 2 * H } }, 'a')
-  worker = await mountWorker(main, { host: mockHost({ settings: { autoSwitch: false } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSwitch: false } }) })
   const snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, [], 'neither failover nor auto-select ran account select')
   assert.equal(snapshot.autoSwitch, false)
@@ -248,7 +253,7 @@ test('with auto-switch off the plugin never selects, but still suggests', async 
 
 test('the panel locale switches worker text to English', async () => {
   fakeBackend({ a: { fiveHour: 10 }, b: {} }, 'a')
-  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
   await worker.request('locale.set', { locale: 'en-US' })
   assert.equal(worker.host.data().storage.locale, 'en')
   assert.equal(await worker.command('claude-balancer.autoSwitchOn'), 'Auto-switch is on')
@@ -257,7 +262,7 @@ test('the panel locale switches worker text to English', async () => {
 
 test('style, language and refresh interval persist in settings and reach the snapshot', async () => {
   fakeBackend({ a: { fiveHour: 10 }, b: {} }, 'a')
-  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
   let snap = await worker.request('prefs.set', { style: 'race', language: 'en', refreshMinutes: 0 })
   const settings = worker.host.data().settings
   assert.equal(settings.panelStyle, 'race')
@@ -286,11 +291,63 @@ test('opening the panel refreshes only when the data is older than a minute', as
     reads.push(account.id)
     return inner(account)
   }
-  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
   await worker.request('usage.refresh')
   reads.length = 0
   await worker.request('usage.refreshIfStale', { maxAgeMs: 60_000 })
   assert.deepEqual(reads, [], 'fresh data is not read again')
   await worker.request('usage.refreshIfStale', { maxAgeMs: 0 })
   assert.deepEqual(reads, [], 'the floor of 10 seconds still applies')
+})
+
+test('a new install shows the welcome card and never switches before Got it', async () => {
+  const selected = fakeBackend(
+    { a: { fiveHour: 100, sevenDay: 50 }, b: { fiveHour: 5, sevenDay: 30, sevenDayResetsAt: Date.now() + 5 * H } },
+    'a'
+  )
+  worker = await mountWorker(main, { host: mockHost() })
+  let snapshot = await worker.request('usage.refresh')
+  assert.equal(snapshot.welcome, 'first')
+  assert.equal(worker.host.data().storage.welcome, 'pending')
+  assert.deepEqual(selected, [], 'neither failover nor auto-select moved the default')
+  assert.equal(snapshot.currentId, 'a')
+  const notes = worker.host.callsOf('notifications.show') as { body: string }[]
+  assert.ok(!notes.some((n) => /自动切换已关闭/.test(n.body)), 'no "auto-switch is off" notice either')
+  // Got it: the card is gone for good and the rules run at once.
+  snapshot = await worker.request('welcome.dismiss')
+  assert.equal(snapshot.welcome, null)
+  assert.equal(worker.host.data().storage.welcome, 'done')
+  assert.deepEqual(selected, ['b'])
+  assert.equal(snapshot.currentId, 'b')
+})
+
+test('Got it with auto-switch off changes nothing', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSwitch: false } }) })
+  await worker.request('usage.refresh')
+  const snapshot = await worker.request('welcome.dismiss')
+  assert.deepEqual(selected, [])
+  assert.equal(snapshot.welcome, null)
+})
+
+test('the welcome stays dismissed after a restart; an upgrade from 1.1 never shows it', async () => {
+  fakeBackend({ a: {}, b: {} }, 'a')
+  worker = await mountWorker(main, { host: mockHost({ storage: { welcome: 'done' } }) })
+  assert.equal((await worker.request('usage.get')).welcome, null)
+  await worker.deactivate()
+  // 1.1 left a snapshot but no welcome key: an existing user.
+  worker = await mountWorker(main, { host: mockHost({ storage: { snapshot: { rows: [], currentId: null, currentIsSystem: false, refreshedAt: Date.now(), refreshing: false, lastDecision: null, error: null } } }) })
+  assert.equal((await worker.request('usage.get')).welcome, null)
+  assert.equal(worker.host.data().storage.welcome, 'done')
+})
+
+test('Show the welcome again brings the card back without holding auto-switch', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: seenHost() })
+  const shown = await worker.request('welcome.show')
+  assert.equal(shown.welcome, 'again')
+  assert.equal(worker.host.data().storage.welcome, 'again')
+  await worker.request('usage.refresh')
+  assert.deepEqual(selected, ['b'], 'auto-switch still acts')
+  assert.equal((await worker.request('welcome.dismiss')).welcome, null)
 })

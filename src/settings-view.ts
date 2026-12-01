@@ -83,6 +83,7 @@ export function renderSettings(values: Record<string, unknown>, minis?: Miniatur
     ${numberRow('sevenDaySkip', tr('Candidate limit · 7d', '候选上限 · 7d'), tr('Same, for the 7-day window', '7 天窗口同理'), n(values.sevenDaySkip, DEFAULT_RULES.sevenDaySkip), 1, 100)}
     ${numberRow('switchMarginPercent', tr('Switch gap', '切换门槛'), tr('How much better another account must score', '别的账号评分要高出多少'), n(values.switchMarginPercent, DEFAULT_RULES.switchMarginPercent), 0, 1000)}
   </div><p class="hint">${tr('The same settings as Orca → Settings → Plugins → Claude Balancer.', '与 Orca 设置 → 插件 → Claude Balancer 中的设置相同。')}</p></section>
+  <p class="again"><button class="lnk" data-action="welcome-show">${tr('Show the welcome again', '重新显示欢迎页')}</button></p>
 </div>`
 }
 
@@ -146,6 +147,9 @@ body { margin:0; padding:0; background:var(--orca-background); color:var(--orca-
 .settings .tg.on i { transform:translateX(14px); }
 .settings .num { flex:none; display:inline-flex; align-items:center; gap:4px; height:30px; padding:0 8px; border:var(--bw) solid var(--line); border-radius:var(--r); background:var(--card); color:var(--sub); box-shadow:var(--sh); }
 .settings .num:focus-within { border-color:var(--acc); }
+.settings .again { margin:4px 0 0; padding-top:12px; border-top:var(--bw) solid var(--line); }
+.settings .lnk { border:0; background:transparent; padding:0; font-size:12px; color:var(--sub); text-decoration:underline; text-underline-offset:3px; }
+.settings .lnk:hover { color:var(--acc); }
 .settings .num input { width:44px; border:0; background:transparent; color:var(--ink); font:inherit; font-variant-numeric:tabular-nums; text-align:right; outline:none; }
 html.dark .settings.st-classic { --acc:#4f8dff; }
 
