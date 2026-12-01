@@ -33,7 +33,7 @@ export function styleInfo(key: StyleKey): { name: string; swatch: [string, strin
     case 'party':
       return { name: tr('The Party · RPG', '冒险小队 · RPG'), swatch: ['#d23b3b', '#3b6fd2'] }
     case 'bit':
-      return { name: tr('8-Bit', '8-Bit 像素'), swatch: ['#9bbc0f', '#0f380f'] }
+      return { name: tr('8-Bit', '8-Bit 像素'), swatch: ['#e9e4d8', '#d8282c'] }
     case 'cockpit':
       return { name: tr('Cockpit · sci-fi', '驾驶舱 · 科幻'), swatch: ['#05080f', '#22e3ff'] }
     case 'race':

@@ -5,7 +5,8 @@ import { setLang, type Lang } from '../src/i18n'
 import type { Snapshot } from '../src/protocol'
 import { rank, DEFAULT_RULES, type AccountUsage } from '../src/scoring'
 import { STYLE_KEYS } from '../src/prefs'
-import { renderSettings, SETTINGS_CSS } from '../src/settings-view'
+import { settingsPage } from '../src/preview'
+import { SETTINGS_CSS } from '../src/settings-view'
 import { panelCss, renderPanel } from '../src/view'
 
 const H = 3_600_000
@@ -80,7 +81,21 @@ for (const theme of ['light', 'dark'] as const) {
 :root{${THEMES[theme]}--orca-font-sans:"Avenir Next","PingFang SC",system-ui,sans-serif;--orca-font-mono:Menlo,monospace}
 ${SETTINGS_CSS}
 body{width:${width}px}
-</style></head><body><main>${renderSettings({ panelStyle: 'classic', language: 'auto', refreshMinutes: 10 })}</main></body></html>`
+</style></head><body><main>${settingsPage({ panelStyle: 'classic', language: 'auto', refreshMinutes: 10 }, sample(lang))}</main></body></html>`
     writeFileSync(new URL(`../assets/src/settings-${lang}-${width}-${theme}.html`, import.meta.url), html)
+  }
+}
+
+// The settings page wearing each style, with its live preview and miniatures (sample data).
+for (const style of STYLE_KEYS) {
+  for (const theme of ['light', 'dark'] as const) {
+    setLang('en')
+    const data = { ...sample('en'), prefs: { style, language: 'en' as const, refreshMinutes: 10 } }
+    const html = `<!doctype html><html lang="en" class="${theme}"><head><meta charset="utf-8"><style>
+:root{${THEMES[theme]}--orca-font-sans:"Avenir Next","PingFang SC",system-ui,sans-serif;--orca-font-mono:Menlo,monospace}
+${SETTINGS_CSS}
+body{width:380px}
+</style></head><body><main>${settingsPage({ panelStyle: style, language: 'en', refreshMinutes: 10 }, data)}</main></body></html>`
+    writeFileSync(new URL(`../assets/src/settings-${style}-${theme}.html`, import.meta.url), html)
   }
 }

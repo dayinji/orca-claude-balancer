@@ -4,7 +4,8 @@
 import { setLang } from './i18n'
 import { effectiveLang, normalizePrefs } from './prefs'
 import type { Snapshot } from './protocol'
-import { NUMBER_SETTINGS, renderSettings, SETTINGS_CSS } from './settings-view'
+import { hydrateShadowRoots, settingsPage } from './preview'
+import { NUMBER_SETTINGS, SETTINGS_CSS } from './settings-view'
 import { panelCss, panelPrefs, renderPanel, type ViewState } from './view'
 
 /** Data younger than this is not re-read when the panel is opened again (avoids 429s). */
@@ -29,7 +30,14 @@ function draw(): void {
   if (style.textContent !== css) style.textContent = css
   // Keep the settings page where it was scrolled to while it redraws.
   const y = window.scrollY
-  root.innerHTML = settingsOpen ? renderSettings(values) : renderPanel(data, state, Date.now())
+  const html = settingsOpen ? settingsPage(values, data) : renderPanel(data, state, Date.now())
+  // Declarative shadow roots (the style miniatures) need setHTMLUnsafe; older engines get them attached by hand.
+  const target = root as HTMLElement & { setHTMLUnsafe?: (html: string) => void }
+  if (settingsOpen && target.setHTMLUnsafe) target.setHTMLUnsafe(html)
+  else {
+    root.innerHTML = html
+    if (settingsOpen) hydrateShadowRoots(root)
+  }
   if (settingsOpen) window.scrollTo(0, y)
 }
 

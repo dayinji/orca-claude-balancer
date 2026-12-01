@@ -3,6 +3,7 @@ import { assert, test } from 'orca/testing'
 import { setLang } from './i18n'
 import { effectiveLang, normalizePrefs, REFRESH_CHOICES, STYLE_KEYS, type StyleKey } from './prefs'
 import type { Snapshot } from './protocol'
+import { settingsPage, shadowCss } from './preview'
 import { renderSettings } from './settings-view'
 import { panelCss, renderPanel, usesSkin } from './view'
 import { buildVM } from './vm'
@@ -116,4 +117,28 @@ test('the settings page groups style, language, refresh and switching, with one 
   setLang('zh')
   assert.match(renderSettings({}), /<h2>外观<\/h2>[\s\S]*<h2>切换<\/h2>/)
   setLang('en')
+})
+
+test('the settings page wears the chosen style and previews it with real data', () => {
+  setLang('en')
+  for (const style of STYLE_KEYS) {
+    const html = settingsPage({ panelStyle: style }, sample(style))
+    assert.match(html, new RegExp(`<div class="settings st-${style}">`), `${style}: page class`)
+    assert.match(html, /class="pv-main"[^>]*><template shadowrootmode="open">/, `${style}: live preview`)
+    const preview = html.slice(html.indexOf('class="pv-main"'), html.indexOf('</template>'))
+    assert.ok(preview.includes(style === 'classic' ? 'class="ring' : `sk-${style}`), `${style}: preview drawn in the chosen style`)
+    assert.ok(preview.includes('Team Alpha'), `${style}: preview shows the current account`)
+    assert.equal((html.match(/class="pv-thumb"/g) ?? []).length, 7, `${style}: a real miniature per tile`)
+  }
+  // Without data (first run) the tiles fall back to swatches and there is no preview.
+  assert.ok(!settingsPage({}, null).includes('pv-main'))
+  assert.match(settingsPage({}, null), /class="thumb-fb"/)
+})
+
+test('shadow-root CSS follows the page theme and maps :root and body to the host', () => {
+  const css = shadowCss(':root { --a:1; }\nhtml.dark .sk-bit { --b:2; }\nhtml.dark { --c:3; }\nbody { margin:0; }')
+  assert.match(css, /:host \{ --a:1; \}/)
+  assert.match(css, /:host-context\(html\.dark\) \.sk-bit/)
+  assert.match(css, /:host-context\(html\.dark\) \{ --c:3; \}/)
+  assert.match(css, /\.pv \{ margin:0; \}/)
 })
