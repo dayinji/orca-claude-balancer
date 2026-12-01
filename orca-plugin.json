@@ -1,0 +1,210 @@
+{
+  "manifestVersion": 2,
+  "id": "claude-balancer",
+  "name": "Claude Balancer",
+  "version": "1.0.0",
+  "description": "Balance quota across several Claude accounts in Orca: usage in the status bar, the freest account picked automatically, one-step switch & resume. 多个 Claude 账号，额度自动均衡。",
+  "author": {
+    "name": "dayinji",
+    "url": "https://github.com/dayinji"
+  },
+  "repository": "https://github.com/dayinji/orca-claude-balancer",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Claude Balancer cover: title, tagline and account cards with ring gauges"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-1.png",
+      "alt": "The Claude Quota panel in a wide sidebar: weekly headroom, a switch suggestion and one card per sample account with ring gauges",
+      "caption": "Every account's 5h and 7d quota at a glance"
+    },
+    {
+      "path": "assets/screenshot-2.png",
+      "alt": "The panel in a narrow sidebar in Chinese, beside the three switching rules and the status bar item",
+      "caption": "Narrow sidebars and the three rules · 窄侧栏与三条换号规则"
+    },
+    {
+      "path": "assets/screenshot-3.png",
+      "alt": "The panel in the dark theme with auto-switch turned off and its hint showing",
+      "caption": "Auto-switch off: suggestions only · 自动切换可一键关闭"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "terminal:read"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "usage",
+        "title": "Claude Quota · Claude 额度",
+        "icon": "gauge",
+        "entry": "src/panel.ts",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "usage",
+        "text": "Claude quota…",
+        "icon": "gauge",
+        "tooltip": "Claude Balancer",
+        "command": "claude-balancer.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "claude-balancer.switchAndResume",
+        "title": "Claude Balancer: Switch & resume · 换号续聊",
+        "when": "workspace"
+      },
+      {
+        "id": "claude-balancer.refresh",
+        "title": "Claude Balancer: Refresh quota · 刷新额度"
+      },
+      {
+        "id": "claude-balancer.pickNow",
+        "title": "Claude Balancer: Pick the freest account now · 立即选最空闲账号"
+      },
+      {
+        "id": "claude-balancer.autoSwitchOn",
+        "title": "Claude Balancer: Turn auto-switch on · 开启自动切换"
+      },
+      {
+        "id": "claude-balancer.autoSwitchOff",
+        "title": "Claude Balancer: Turn auto-switch off · 关闭自动切换"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "claude-balancer.switchAndResume",
+        "key": "Mod+Alt+K",
+        "when": "workspace"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "autoSwitch",
+        "title": "Auto-switch · 自动切换",
+        "description": "Master switch. Off: the plugin never changes the default account on its own; it still shows suggestions and \"Set as default\". Also on the panel and in the command palette. 总开关：关闭后插件不会自己换默认账号，只给建议；面板右上角和命令面板里也能开关。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoFailover",
+        "title": "Leave at once when the current account runs out · 额度用完时立即切换",
+        "description": "Switch immediately when the current default reaches its leave threshold (5h or 7d) or is locked, regardless of the switch gap. Checked every minute from 10 points below the 5h threshold. 当前账号到切走阈值或被锁定时立即切走，不看切换门槛；离 5h 切走阈值 10 个百分点起每分钟检查。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoSelect",
+        "title": "Switch when another account is clearly better · 自动选默认账号",
+        "description": "After each refresh, make a candidate account the default when its score beats the current one by the switch gap. Being over the candidate limit alone never moves the current account. 每次刷新后，候选账号评分比当前高出「切换门槛」就设为默认；当前账号超过候选上限本身不会让它被切走。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "leaveFiveHour",
+        "title": "Leave threshold, 5h % · 当前账号切走阈值（5h %）",
+        "description": "Leave the current default when its 5-hour usage reaches this. Never below the 5h candidate limit (a lower value counts as the limit, so the account is not picked straight back). 当前账号 5 小时用量到这个值就切走；不能低于 5h 候选上限，更低时按候选上限算。",
+        "type": "number",
+        "default": 95,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "key": "leaveSevenDay",
+        "title": "Leave threshold, 7d % · 当前账号切走阈值（7d %）",
+        "description": "Leave the current default when its 7-day usage reaches this; 100 means only when used up. Never below the 7d candidate limit. 7 天用量到这个值就切走，100 即用满才切；不能低于 7d 候选上限。",
+        "type": "number",
+        "default": 100,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "key": "fiveHourSkip",
+        "title": "Candidate limit, 5h % · 候选账号上限（5h %）",
+        "type": "number",
+        "default": 80,
+        "minimum": 1,
+        "maximum": 100,
+        "description": "Accounts at or above this 5-hour usage are not picked as the new default. It decides only where to switch to. 5 小时用量达到这个值的账号不会被选成新默认；只决定能切到谁。"
+      },
+      {
+        "key": "sevenDaySkip",
+        "title": "Candidate limit, 7d % · 候选账号上限（7d %）",
+        "type": "number",
+        "default": 95,
+        "minimum": 1,
+        "maximum": 100,
+        "description": "Accounts at or above this 7-day usage are not picked as the new default. 7 天用量达到这个值的账号不会被选成新默认。"
+      },
+      {
+        "key": "switchMarginPercent",
+        "title": "Switch gap % · 切换门槛（%）",
+        "description": "With quota left, switch only when the best candidate scores this much higher (score = 7-day share left ÷ hours until reset). Avoids flip-flopping. 当前账号没到切走阈值时，最优候选评分（7d 剩余 ÷ 距重置小时数）要高出这么多才换，避免来回跳。",
+        "type": "number",
+        "default": 30,
+        "minimum": 0,
+        "maximum": 1000
+      },
+      {
+        "key": "refreshMinutes",
+        "title": "Refresh interval, minutes · 刷新间隔（分钟）",
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 120,
+        "description": "How often every account is read. 多久读一次所有账号的用量。"
+      },
+      {
+        "key": "notifyOnLimit",
+        "title": "Notify when a waiting Claude session is out of quota · 额度满时提醒换号续聊",
+        "description": "When a Claude terminal session stops for you and its account is out of 5-hour quota, suggest Switch & resume (never runs it). Claude 终端会话停下等你且额度满时，提示可以换号续聊（不会自动执行）。",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "homepage": "https://github.com/dayinji/orca-claude-balancer",
+  "license": "MIT"
+}

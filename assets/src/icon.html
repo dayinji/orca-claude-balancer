@@ -1,0 +1,21 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;width:512px;height:512px;background:transparent}
+.tile{position:absolute;inset:0;border-radius:112px;background:
+ radial-gradient(120% 90% at 20% 10%, #f3a27f 0%, transparent 55%),
+ linear-gradient(150deg,#e2785a 0%,#c4553a 60%,#9e3f2b 100%);
+ box-shadow:inset 0 2px 0 rgba(255,255,255,.35), inset 0 -10px 30px rgba(80,20,10,.25)}
+svg{position:absolute;inset:0}
+</style></head><body><div class="tile"></div>
+<svg viewBox="0 0 512 512">
+ <defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#fff4ea"/></linearGradient></defs>
+ <!-- gauge track: 240° arc -->
+ <path d="M 152 360 A 140 140 0 1 1 360 360" fill="none" stroke="rgba(255,255,255,.28)" stroke-width="46" stroke-linecap="round"/>
+ <!-- filled part -->
+ <path d="M 152 360 A 140 140 0 0 1 207 134" fill="none" stroke="url(#g)" stroke-width="46" stroke-linecap="round"/>
+ <!-- balance beam / needle -->
+ <g transform="rotate(-28 256 300)">
+  <rect x="246" y="168" width="20" height="134" rx="10" fill="#fff"/>
+ </g>
+ <circle cx="256" cy="300" r="34" fill="#fff"/>
+ <circle cx="256" cy="300" r="13" fill="#c4553a"/>
+</svg></body></html>

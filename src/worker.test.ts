@@ -1,0 +1,256 @@
+// Runs src/worker.ts's activate(orca) over a mock host with a fake keychain/CLI/network.
+import { afterEach, assert, hostError, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import type { Backend } from './backend'
+import type { AccountUsage } from './scoring'
+import * as main from './worker'
+import { setLang } from './i18n'
+
+// These cases read the Chinese UI; the English one is covered in view.test.ts.
+setLang('zh')
+
+const H = 3_600_000
+
+function fakeBackend(usage: Record<string, Partial<AccountUsage>>, selectedId: string | null) {
+  const selected: string[] = []
+  const backend: Backend = {
+    async listAccounts() {
+      return {
+        accounts: Object.keys(usage).map((id) => ({ id, team: `Team ${id}`, home: `/h/${id}`, organizationUuid: id })),
+        selectedId,
+        systemTwinId: null
+      }
+    },
+    async selectAccount(id) {
+      selected.push(id)
+      selectedId = id
+    },
+    async usage(account) {
+      return {
+        id: account.id,
+        team: account.team,
+        fiveHour: 0,
+        fiveHourResetsAt: Date.now() + H,
+        sevenDay: 0,
+        sevenDayResetsAt: Date.now() + 100 * H,
+        ...usage[account.id]
+      }
+    }
+  }
+  ;(globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend = backend
+  return selected
+}
+
+let worker: TestWorker | undefined
+afterEach(async () => {
+  await worker?.deactivate()
+  worker = undefined
+})
+
+test('refresh auto-selects a clearly better account and paints the status bar', async () => {
+  const selected = fakeBackend(
+    { a: { fiveHour: 90, sevenDay: 50 }, b: { fiveHour: 5, sevenDay: 30, sevenDayResetsAt: Date.now() + 5 * H } },
+    'a'
+  )
+  worker = await mountWorker(main, { host: mockHost() })
+  const snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected, ['b'])
+  assert.equal(snapshot.currentId, 'b')
+  assert.equal(snapshot.rows[0].id, 'b')
+  const bar = worker.host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+  assert.match(bar.text, /Team b · 5h 5% · 7d 30%/)
+  assert.match(bar.tooltip, /Team a/)
+  assert.ok(worker.logs.every((line) => !/Bearer|accessToken/.test(line)))
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('auto-select off keeps the current account', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 90 }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  const snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected, [])
+  assert.equal(snapshot.currentId, 'a')
+})
+
+test('switchAndResume explains when the focused workspace has no Claude terminal', async () => {
+  fakeBackend({ a: {}, b: {} }, 'a')
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] },
+      'agents.list': { agents: [] }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  const message = String(await worker.command('claude-balancer.switchAndResume'))
+  assert.match(message, /Chat 界面/)
+  assert.equal(host.callsOf('notifications.show').length, 1)
+  assert.equal(host.callsOf('agent.resume').length, 0)
+})
+
+test('switchAndResume closes a limited terminal and resumes on the freest account', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 100 }, b: { sevenDay: 20 } }, 'a')
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] },
+      'agents.list': {
+        agents: [
+          { terminalId: 't1', title: 'Claude', agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: 's1' }
+        ]
+      },
+      'terminal.read': { lines: ["You've hit your limit · resets 5pm", '? for shortcuts'], truncated: false },
+      'terminal.close': { closed: true },
+      'agent.resume': { terminalId: 't2', started: true },
+      'terminal.focus': { focused: true },
+      'terminal.sendText': { accepted: true }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  const message = String(await worker.command('claude-balancer.switchAndResume'))
+  assert.match(message, /已切到 Team b/)
+  assert.deepEqual(selected.at(-1), 'b')
+  assert.deepEqual(host.callsOf('terminal.close')[0], { terminalId: 't1' })
+  assert.deepEqual(host.callsOf('agent.resume')[0], { workspaceId: 'w1', agent: 'claude', sessionId: 's1' })
+  assert.deepEqual(host.callsOf('terminal.sendText').at(-1), { terminalId: 't2', text: '继续', enter: true })
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('a waiting Claude on a full account gets a notification, once', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  const host = mockHost({
+    // With failover on the default would already have moved; this covers the case it is off.
+    settings: { autoSelect: false, autoFailover: false },
+    results: {
+      'agents.list': {
+        agents: [{ terminalId: 't1', title: 'Claude', agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: 's1' }]
+      },
+      'terminal.read': { lines: ['> '], truncated: false }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  const event = { workspaceId: 'w1', paneKey: 'p1', terminalId: 't1', state: 'waiting' as const, receivedAt: 1, sessionId: 's1' }
+  await worker.emit('agent.status.changed', event)
+  await worker.emit('agent.status.changed', event)
+  const notes = host.callsOf('notifications.show')
+  assert.equal(notes.length, 1)
+  assert.match((notes[0] as { body: string }).body, /换号续聊/)
+  assert.equal(host.callsOf('agent.resume').length, 0)
+})
+
+test('a rate-limited read keeps the last good numbers, marked stale', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 10, sevenDay: 20 }, b: {} }
+  fakeBackend(usage, 'a')
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  await worker.request('usage.refresh')
+  usage.a = { fiveHour: null, sevenDay: null, error: '用量接口限流（429）' }
+  const snapshot = await worker.request('usage.refresh')
+  const a = snapshot.rows.find((row) => row.id === 'a')
+  assert.equal(a?.fiveHour, 10)
+  assert.equal(a?.stale, '用量接口限流（429）')
+  assert.equal(a?.error, undefined)
+})
+
+test('switchAndResume keeps the account when the old terminal cannot be stopped', async () => {
+  const selected = fakeBackend({ a: {}, b: { sevenDay: 20 } }, 'a')
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] },
+      'agents.list': {
+        agents: [{ terminalId: 't1', title: 'Claude', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: 's1' }]
+      },
+      'terminal.read': { lines: ['> '], truncated: false },
+      'terminal.sendText': hostError('action_failed', 'terminal is outside the active worktree')
+    }
+  })
+  worker = await mountWorker(main, { host })
+  const message = String(await worker.command('claude-balancer.switchAndResume'))
+  assert.match(message, /账号没有切换/)
+  assert.deepEqual(selected, [])
+  assert.equal(host.callsOf('agent.resume').length, 0)
+})
+
+test('fails over at once when the current default runs out, even with auto-select off', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 99, sevenDay: 10 }, b: { fiveHour: 40, sevenDay: 60 } }, 'a')
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  const snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected.slice(0, 1), ['b'])
+  assert.equal(snapshot.currentId, 'b')
+  assert.equal(snapshot.lastFailover?.from, 'Team a')
+  assert.equal(snapshot.lastFailover?.to, 'Team b')
+  assert.equal(snapshot.lastFailover?.reason, '5h 已用 99%（切走阈值 95%）')
+  const notes = worker.host.callsOf('notifications.show') as { title: string }[]
+  assert.ok(notes.some((n) => /已切到 Team b/.test(n.title)))
+})
+
+test('auto failover can be turned off', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false, autoFailover: false } }) })
+  const snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected, [])
+  assert.equal(snapshot.lastFailover ?? null, null)
+})
+
+test('near the limit it polls only the current account, then fails over with fresh numbers', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 92 }, b: { sevenDay: 20 } }
+  const reads: string[] = []
+  const selected = fakeBackend(usage, 'a')
+  const fake = (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend!
+  const inner = fake.usage
+  fake.usage = async (account) => {
+    reads.push(account.id)
+    return inner(account)
+  }
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  const first = await worker.request('usage.refresh')
+  assert.equal(first.fastPolling, true)
+  reads.length = 0
+  await worker.request('usage.poll')
+  assert.deepEqual(reads, ['a'], 'a fast poll reads only the current account')
+  reads.length = 0
+  usage.a = { fiveHour: 99 }
+  const fast = await worker.request('usage.poll')
+  assert.ok(reads.includes('b'), 'running out re-reads everyone before choosing')
+  assert.equal(fast.currentId, 'b')
+  assert.deepEqual(selected.at(-1), 'b')
+})
+
+test('the current default over the candidate limit stays until its leave threshold', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 88, sevenDay: 40 }, b: { fiveHour: 0, sevenDay: 40 } }, 'a')
+  worker = await mountWorker(main, { host: mockHost() })
+  const kept = await worker.request('usage.refresh')
+  assert.deepEqual(selected, [], 'auto-select does not leave at 88% when the score gap is small')
+  assert.equal(kept.currentId, 'a')
+  assert.equal(kept.fastPolling, true, '88% is within 10 points of 95%')
+})
+
+test('a lower leave threshold set in settings triggers failover there', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 91 }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: mockHost({ settings: { leaveFiveHour: 90 } }) })
+  const snapshot = await worker.request('usage.refresh')
+  assert.equal(selected[0], 'b')
+  assert.equal(snapshot.lastFailover?.reason, '5h 已用 91%（切走阈值 90%）')
+})
+
+test('with auto-switch off the plugin never selects, but still suggests', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 100, sevenDay: 10 }, b: { sevenDay: 5, sevenDayResetsAt: Date.now() + 2 * H } }, 'a')
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSwitch: false } }) })
+  const snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected, [], 'neither failover nor auto-select ran account select')
+  assert.equal(snapshot.autoSwitch, false)
+  assert.equal(snapshot.rows[0].id, 'b', 'the recommendation is still there')
+  const notes = worker.host.callsOf('notifications.show') as { body: string }[]
+  assert.ok(notes.some((n) => /自动切换已关闭/.test(n.body)), 'it suggests instead')
+  // The panel toggle (and the palette commands) flip the setting.
+  const on = await worker.request('autoSwitch.set', { on: true })
+  assert.equal(on.autoSwitch, true)
+  assert.equal(worker.host.data().settings.autoSwitch, true)
+  assert.equal(await worker.command('claude-balancer.autoSwitchOff'), '自动切换已关闭：插件只给建议，不会自己切换')
+  assert.equal(worker.host.data().settings.autoSwitch, false)
+})
+
+test('the panel locale switches worker text to English', async () => {
+  fakeBackend({ a: { fiveHour: 10 }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: mockHost({ settings: { autoSelect: false } }) })
+  await worker.request('locale.set', { locale: 'en-US' })
+  assert.equal(worker.host.data().storage.locale, 'en')
+  assert.equal(await worker.command('claude-balancer.autoSwitchOn'), 'Auto-switch is on')
+  await worker.request('locale.set', { locale: 'zh-CN' })
+})

@@ -1,0 +1,69 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><style>
+:root{--ink:#1f1b16;--muted:#7a6f63;--paper:#f7f1e8;--good:#16a34a;--warn:#e09b00;--full:#d03b3b;--cur:#2f6feb;--coral:#d9714f}
+*{box-sizing:border-box}
+html,body{margin:0;width:1600px;height:1000px;overflow:hidden}
+body{position:relative;background:var(--paper);font-family:"Avenir Next","PingFang SC",sans-serif;color:var(--ink)}
+.glow{position:absolute;inset:0;background:
+ radial-gradient(900px 700px at 1250px 380px, rgba(232,131,95,.38), transparent 65%),
+ radial-gradient(700px 600px at 120px 980px, rgba(120,170,120,.22), transparent 70%),
+ radial-gradient(600px 500px at 700px -80px, rgba(255,255,255,.9), transparent 70%)}
+.grain{position:absolute;inset:0;opacity:.35;background-image:radial-gradient(rgba(60,40,20,.08) 1px,transparent 1.2px);background-size:6px 6px}
+.left{position:absolute;left:110px;top:130px;width:720px}
+.brand{display:flex;align-items:center;gap:18px;font:600 26px/1 "Avenir Next";letter-spacing:.18em;color:var(--muted);text-transform:uppercase}
+.brand img{width:64px;height:64px}
+h1{font-family:"Iowan Old Style",serif;font-weight:700;font-size:150px;line-height:.92;letter-spacing:-.025em;margin:46px 0 0}
+h1 em{font-style:italic;color:var(--coral)}
+.sub{margin-top:40px;width:640px;font:500 40px/1.25 "Avenir Next";letter-spacing:-.005em}
+.sub2{margin-top:10px;font:400 30px/1.3 "PingFang SC";color:var(--muted);letter-spacing:.04em}
+.chips{display:flex;gap:14px;margin-top:44px;flex-wrap:wrap}
+.chip{font:500 22px/1 "Avenir Next";padding:15px 20px;border-radius:999px;background:rgba(255,255,255,.75);border:1px solid rgba(31,27,22,.08);box-shadow:0 6px 20px -12px rgba(80,40,20,.4)}
+.chip i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:10px;vertical-align:2px}
+.stage{position:absolute;left:880px;top:90px;width:640px;height:820px;transform:rotate(-5deg)}
+.card{position:absolute;width:300px;padding:26px 26px 24px;border-radius:30px;background:#fff;box-shadow:0 30px 60px -28px rgba(80,40,20,.45),0 2px 0 rgba(255,255,255,.8) inset;border:1px solid rgba(31,27,22,.06)}
+.card h3{margin:0;font:700 26px/1.1 "Avenir Next";display:flex;justify-content:space-between;align-items:center;gap:8px;white-space:nowrap}
+.tag{font:600 17px/1 "Avenir Next";padding:7px 11px;border-radius:999px}
+.ring{position:relative;width:150px;height:150px;margin:22px auto 18px}
+.ring svg{width:100%;height:100%;transform:rotate(-90deg)}
+.ring circle{fill:none;stroke-width:16}
+.ring b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font:700 46px/1 "Avenir Next";letter-spacing:-.02em}
+.ring b small{font-size:20px;color:var(--muted);margin-left:2px;margin-top:10px}
+.bar{height:14px;border-radius:99px;margin-top:12px;position:relative;overflow:hidden}
+.bar i{position:absolute;left:0;top:0;bottom:0;border-radius:99px}
+.lbl{display:flex;justify-content:space-between;font:500 19px/1 "Avenir Next";color:var(--muted);margin-top:16px}
+.cur{border:3px solid var(--cur);box-shadow:0 30px 70px -26px rgba(47,111,235,.55)}
+.summary{position:absolute;left:-40px;top:640px;width:340px;padding:26px 30px;border-radius:28px;background:#1f1b16;color:#fff;box-shadow:0 30px 60px -24px rgba(20,10,0,.6)}
+.summary p{margin:0;font:500 20px/1 "Avenir Next";color:#cbbfb2;letter-spacing:.04em;text-transform:uppercase}
+.summary strong{display:block;font:700 72px/1 "Iowan Old Style";margin-top:12px}
+.summary strong span{font:500 24px "Avenir Next";color:#cbbfb2;margin-left:10px}
+.spark{display:flex;gap:6px;align-items:flex-end;height:46px;margin-top:16px}
+.spark i{flex:1;border-radius:4px}
+</style></head><body><div class="glow"></div><div class="grain"></div>
+<div class="left">
+ <div class="brand"><img src="../icon.png">Orca Plugin</div>
+ <h1>Claude<br><em>Balancer</em></h1>
+ <div class="sub">Balance quota across your Claude accounts</div>
+ <div class="sub2">多个 Claude 账号，额度自动均衡</div>
+ <div class="chips">
+  <span class="chip"><i style="background:var(--good)"></i>Picks the freest</span>
+  <span class="chip"><i style="background:var(--full)"></i>Leaves before it runs out</span>
+  <span class="chip"><i style="background:var(--cur)"></i>Switch &amp; resume</span>
+ </div>
+</div>
+<div class="stage">
+ <script>
+ const C=2*Math.PI*62;
+ const card=(x,y,rot,name,left,tone,tag,u5,u7,cls='')=>`<div class="card ${cls}" style="left:${x}px;top:${y}px;transform:rotate(${rot}deg)">
+  <h3>${name}${tag}</h3>
+  <div class="ring"><svg viewBox="0 0 150 150"><circle cx="75" cy="75" r="62" stroke="${tone}" stroke-opacity=".16"/><circle cx="75" cy="75" r="62" stroke="${tone}" stroke-linecap="round" stroke-dasharray="${left/100*C} ${C}"/></svg><b>${left}<small>%</small></b></div>
+  <div class="lbl"><span>5h</span><span>${u5}%</span></div><div class="bar" style="background:${u5>80?'#d03b3b':u5>=50?'#e09b00':'#16a34a'}22"><i style="width:${Math.max(u5,3)}%;background:${u5>80?'#d03b3b':u5>=50?'#e09b00':'#16a34a'}"></i></div>
+  <div class="lbl"><span>7d</span><span>${u7}%</span></div><div class="bar" style="background:${tone}22"><i style="width:${Math.max(u7,3)}%;background:${tone}"></i></div>
+ </div>`;
+ document.write(
+  card(320,40,6,'Personal',86,'#16a34a','<span class="tag" style="color:#16a34a;background:#16a34a1f">★ Best</span>',4,14)+
+  card(10,90,-3,'Team Alpha',68,'#16a34a','<span class="tag" style="color:#2f6feb;border:2px solid #2f6feb66">✓ Default</span>',38,32,'cur')+
+  card(340,470,4,'Extended 1',50,'#e09b00','',12,50));
+ </script>
+ <div class="summary"><p>Weekly headroom</p><strong>5.7<span>accounts</span></strong>
+  <div class="spark"><i style="height:100%;background:#16a34a"></i><i style="height:68%;background:#16a34a"></i><i style="height:86%;background:#16a34a"></i><i style="height:50%;background:#e09b00"></i><i style="height:72%;background:#16a34a"></i><i style="height:25%;background:#d03b3b"></i><i style="height:66%;background:#16a34a"></i><i style="height:51%;background:#16a34a"></i></div></div>
+</div>
+</body></html>
