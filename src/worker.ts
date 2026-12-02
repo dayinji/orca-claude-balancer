@@ -2,7 +2,7 @@
 // picks the default account for new Claude sessions, and runs 「换号续聊」. Orca keeps it running
 // while the plugin is enabled because it owns a status bar item.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { realBackend, type Backend } from './backend'
+import { realBackend, setBackendLog, type Backend } from './backend'
 import { getLang, langOf, setLang, tr, type Lang } from './i18n'
 import { effectiveLang, normalizePrefs, REFRESH_CHOICES, type Prefs } from './prefs'
 import type { Snapshot } from './protocol'
@@ -87,6 +87,7 @@ let stopTimer: (() => void) | null = null
 let generation = 0
 
 export default function activate(orca: OrcaWorkerApi): void {
+  setBackendLog((line) => orca.log(line))
   const mine = ++generation
   let snapshot = emptySnapshot()
   let inFlight: Promise<Snapshot> | null = null

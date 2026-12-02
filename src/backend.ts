@@ -106,7 +106,7 @@ export function resetRateLimits(): void {
 /** Renew an access token this close to lapsing, before reading usage with it. */
 const RENEW_BEFORE_MS = 10 * 60_000
 /** After a renewal that did not take, leave the account alone this long. */
-const RENEW_FAILED_PAUSE_MS = 30 * 60_000
+const RENEW_FAILED_PAUSE_MS = 10 * 60_000
 
 /** Whether the access token should be renewed before use: lapsed or about to, while the
  *  sign-in itself still holds (past that only a new login helps). */
@@ -128,24 +128,39 @@ function claudeCandidates(): string[] {
 }
 
 const renewFailedAt = new Map<string, number>()
+
+/** Where renewal failures are reported; the worker points it at orca.log. Never gets a token. */
+let log: (line: string) => void = () => {}
+export function setBackendLog(fn: (line: string) => void): void {
+  log = fn
+}
+
+/** First line of a failed command, without anything that looks like a credential. */
+function failureLine(error: unknown): string {
+  const e = error as { code?: unknown; signal?: unknown; killed?: unknown; message?: unknown }
+  const first = String(e?.message ?? error).split('\n')[0].replace(/sk-ant-[\w-]+/g, '[redacted]').slice(0, 200)
+  return `${e?.killed ? 'timed out; ' : ''}code ${String(e?.code ?? '?')}: ${first}`
+}
 /** Renewals run one at a time: each starts a Claude Code process. */
 let renewQueue: Promise<unknown> = Promise.resolve()
 
 /** Let Claude Code renew one account's access token: `claude auth status` with that account's
  *  config dir refreshes a lapsed token and writes it back to the keychain itself. It calls no
  *  model, so it costs no quota, and the plugin never touches the refresh token. */
-function renew(home: string): Promise<boolean> {
+function renew(home: string, team: string): Promise<boolean> {
   const job = renewQueue.then(async () => {
     const env = { ...process.env, CLAUDE_CONFIG_DIR: home }
     for (const file of claudeCandidates()) {
       try {
-        await run(file, ['auth', 'status'], 30_000, env)
+        await run(file, ['auth', 'status'], 60_000, env)
         return true
       } catch (error) {
         if ((error as { code?: unknown })?.code === 'ENOENT') continue
+        log(`renew ${team}: claude auth status failed (${failureLine(error)})`)
         return false
       }
     }
+    log(`renew ${team}: no claude command found (set CLAUDE_CLI_COMMAND)`)
     return false
   })
   renewQueue = job.catch(() => undefined)
@@ -212,9 +227,14 @@ export const realBackend: Backend = {
     if (!credential) return { ...base, errorKind: 'auth', error: tr('no sign-in found in the keychain', '钥匙串里没有找到登录凭据') }
     if (needsRenewal(credential, now) && (renewFailedAt.get(account.home) ?? 0) + RENEW_FAILED_PAUSE_MS <= now) {
       // An idle account's access token lapses after a few hours; renew it the way Claude Code would.
-      if (await renew(account.home)) credential = (await readCredential(account.home)) ?? credential
-      if (needsRenewal(credential, Date.now())) renewFailedAt.set(account.home, now)
-      else renewFailedAt.delete(account.home)
+      if (await renew(account.home, account.team)) credential = (await readCredential(account.home)) ?? credential
+      if (needsRenewal(credential, Date.now())) {
+        renewFailedAt.set(account.home, now)
+        log(`renew ${account.team}: token still lapsed after renewing; retrying in 10 min`)
+      } else {
+        renewFailedAt.delete(account.home)
+        log(`renew ${account.team}: ok`)
+      }
     }
     const signIn = credential.signInExpiresAt === null ? {} : { signInExpiresAt: credential.signInExpiresAt }
     if (credential.signInExpiresAt !== null && credential.signInExpiresAt <= now) {
