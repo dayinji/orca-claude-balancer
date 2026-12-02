@@ -3,8 +3,8 @@ declare module 'node:child_process' {
   export function execFile(
     file: string,
     args: readonly string[],
-    options: { timeout?: number; maxBuffer?: number },
-    callback: (error: Error | null, stdout: string, stderr: string) => void
+    options: { timeout?: number; maxBuffer?: number; env?: Record<string, string | undefined> },
+    callback: (error: (Error & { code?: string | number }) | null, stdout: string, stderr: string) => void
   ): unknown
 }
 

@@ -24,9 +24,9 @@ export type Backend = {
 
 const ORCA_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
 
-function run(file: string, args: string[], timeoutMs = 20_000): Promise<string> {
+function run(file: string, args: string[], timeoutMs = 20_000, env?: Record<string, string | undefined>): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+    execFile(file, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) }, (error, stdout) => {
       if (error) reject(error)
       else resolve(String(stdout))
     })
@@ -44,7 +44,13 @@ async function orcaJson(args: string[]): Promise<any> {
   return parsed.result
 }
 
-type Credential = { token: string; expiresAt: number | null }
+type Credential = {
+  token: string
+  /** When the access token lapses (a few hours after Claude Code last renewed it). */
+  expiresAt: number | null
+  /** When the sign-in itself lapses (about 30 days after logging in; renewing does not move it). */
+  signInExpiresAt: number | null
+}
 
 async function readCredential(home: string): Promise<Credential | null> {
   // Same lookup as Claude Code: the service is suffixed with sha256(config dir)[:8].
@@ -55,7 +61,11 @@ async function readCredential(home: string): Promise<Credential | null> {
       const oauth = JSON.parse(raw)?.claudeAiOauth
       const token = oauth?.accessToken
       if (typeof token === 'string' && token) {
-        return { token, expiresAt: typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null }
+        return {
+          token,
+          expiresAt: typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null,
+          signInExpiresAt: typeof oauth.refreshTokenExpiresAt === 'number' ? oauth.refreshTokenExpiresAt : null
+        }
       }
     } catch {
       // Not under this directory's name; try the next.
@@ -91,6 +101,60 @@ const rateLimitedUntil = new Map<string, number>()
 /** Test hook: forget every remembered Retry-After. */
 export function resetRateLimits(): void {
   rateLimitedUntil.clear()
+}
+
+/** Renew an access token this close to lapsing, before reading usage with it. */
+const RENEW_BEFORE_MS = 10 * 60_000
+/** After a renewal that did not take, leave the account alone this long. */
+const RENEW_FAILED_PAUSE_MS = 30 * 60_000
+
+/** Whether the access token should be renewed before use: lapsed or about to, while the
+ *  sign-in itself still holds (past that only a new login helps). */
+export function needsRenewal(credential: Pick<Credential, 'expiresAt' | 'signInExpiresAt'>, now = Date.now()): boolean {
+  if (credential.expiresAt === null || credential.expiresAt - RENEW_BEFORE_MS > now) return false
+  return credential.signInExpiresAt === null || credential.signInExpiresAt > now
+}
+
+/** Where Claude Code may be installed; the worker's PATH often lacks ~/.local/bin. */
+function claudeCandidates(): string[] {
+  const home = process.env.HOME
+  return [
+    process.env.CLAUDE_CLI_COMMAND,
+    home ? `${home}/.local/bin/claude` : undefined,
+    '/opt/homebrew/bin/claude',
+    '/usr/local/bin/claude',
+    'claude'
+  ].filter((c): c is string => !!c)
+}
+
+const renewFailedAt = new Map<string, number>()
+/** Renewals run one at a time: each starts a Claude Code process. */
+let renewQueue: Promise<unknown> = Promise.resolve()
+
+/** Let Claude Code renew one account's access token: `claude auth status` with that account's
+ *  config dir refreshes a lapsed token and writes it back to the keychain itself. It calls no
+ *  model, so it costs no quota, and the plugin never touches the refresh token. */
+function renew(home: string): Promise<boolean> {
+  const job = renewQueue.then(async () => {
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: home }
+    for (const file of claudeCandidates()) {
+      try {
+        await run(file, ['auth', 'status'], 30_000, env)
+        return true
+      } catch (error) {
+        if ((error as { code?: unknown })?.code === 'ENOENT') continue
+        return false
+      }
+    }
+    return false
+  })
+  renewQueue = job.catch(() => undefined)
+  return job
+}
+
+/** Test hook: forget remembered renewal failures. */
+export function resetRenewals(): void {
+  renewFailedAt.clear()
 }
 
 function minutesLeft(until: number, now = Date.now()): number {
@@ -144,12 +208,20 @@ export const realBackend: Backend = {
     const now = Date.now()
     const blockedUntil = rateLimitedUntil.get(account.home) ?? 0
     if (blockedUntil > now) return { ...base, errorKind: 'rate', error: rateLimitedError(blockedUntil) }
-    const credential = await readCredential(account.home)
+    let credential = await readCredential(account.home)
     if (!credential) return { ...base, errorKind: 'auth', error: tr('no sign-in found in the keychain', '钥匙串里没有找到登录凭据') }
-    // An idle account's access token lapses after a few hours and only Claude Code renews it
-    // (on its next run); asking with it just costs a request against the rate limit.
+    if (needsRenewal(credential, now) && (renewFailedAt.get(account.home) ?? 0) + RENEW_FAILED_PAUSE_MS <= now) {
+      // An idle account's access token lapses after a few hours; renew it the way Claude Code would.
+      if (await renew(account.home)) credential = (await readCredential(account.home)) ?? credential
+      if (needsRenewal(credential, Date.now())) renewFailedAt.set(account.home, now)
+      else renewFailedAt.delete(account.home)
+    }
+    const signIn = credential.signInExpiresAt === null ? {} : { signInExpiresAt: credential.signInExpiresAt }
+    if (credential.signInExpiresAt !== null && credential.signInExpiresAt <= now) {
+      return { ...base, ...signIn, errorKind: 'auth', error: tr('sign-in expired: log in again', '登录已过期：需要重新登录') }
+    }
     if (credential.expiresAt !== null && credential.expiresAt <= now) {
-      return { ...base, errorKind: 'expired', error: tr('sign-in not renewed yet: run Claude on this account once', '登录未续期：用这个账号跑一次 Claude 即可') }
+      return { ...base, ...signIn, errorKind: 'expired', error: tr('sign-in not renewed yet: run Claude on this account once', '登录未续期：用这个账号跑一次 Claude 即可') }
     }
     let response: Response | null = null
     // One retry, for network errors only: a 429 is answered by waiting out its Retry-After.
@@ -168,20 +240,21 @@ export const realBackend: Backend = {
         response = null
       }
     }
-    if (!response) return { ...base, errorKind: 'network', error: tr('network request failed', '网络请求失败') }
+    if (!response) return { ...base, ...signIn, errorKind: 'network', error: tr('network request failed', '网络请求失败') }
     if (response.status === 429) {
       const until = Date.now() + retryAfterMs(response.headers.get('retry-after'))
       rateLimitedUntil.set(account.home, until)
-      return { ...base, errorKind: 'rate', error: rateLimitedError(until) }
+      return { ...base, ...signIn, errorKind: 'rate', error: rateLimitedError(until) }
     }
     rateLimitedUntil.delete(account.home)
-    if (response.status === 401) return { ...base, errorKind: 'expired', error: tr('sign-in expired', '登录已过期') }
+    if (response.status === 401) return { ...base, ...signIn, errorKind: 'expired', error: tr('sign-in expired', '登录已过期') }
     if (!response.ok) {
-      return { ...base, errorKind: 'http', error: tr(`usage endpoint returned ${response.status}`, `用量接口返回 ${response.status}`) }
+      return { ...base, ...signIn, errorKind: 'http', error: tr(`usage endpoint returned ${response.status}`, `用量接口返回 ${response.status}`) }
     }
     const body: any = await response.json()
     return {
       ...base,
+      ...signIn,
       fiveHour: typeof body.five_hour?.utilization === 'number' ? body.five_hour.utilization : null,
       fiveHourResetsAt: time(body.five_hour?.resets_at),
       sevenDay: typeof body.seven_day?.utilization === 'number' ? body.seven_day.utilization : null,

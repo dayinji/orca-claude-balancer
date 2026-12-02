@@ -15,6 +15,8 @@ import {
   exhaustedReason,
   pct,
   rulesLines,
+  signInLeft,
+  signInsExpiringSoon,
   until,
   weekElapsed
 } from './scoring'
@@ -227,6 +229,20 @@ export function guides(data: Snapshot | null, working: boolean): { blocking: str
     notes.push(`<section class="guide warn note"><h2>${tr('Sign in again', '需要重新登录')}: ${names}</h2>
 <ol><li>${tr('Make it the default (Set as default below, or the Claude account switcher in the status bar) and start one Claude session; Claude Code renews the sign-in by itself.', '把它设为默认（下面的「设为默认」或状态栏里的 Claude 账号切换器），开一个 Claude 会话，Claude Code 会自动续上登录。')}</li>
 <li>${tr('If that does not help, sign in again with', '还不行的话，重新登录：')} <code>orca account add --agent claude</code> ${tr('and remove the old entry.', '并删掉旧的那条。')}</li></ol></section>`)
+  }
+  const lapsing = signInsExpiringSoon(data.rows)
+  if (lapsing.length > 0) {
+    const names = lapsing
+      .map((row) => {
+        const left = escapeHtml(signInLeft(row.signInExpiresAt!))
+        return `<b>${escapeHtml(displayTeam(row.team))}</b>${tr(` (${left})`, `（${left}）`)}`
+      })
+      .join(', ')
+    notes.push(`<section class="guide warn note"><h2>${tr('Sign-in expiring soon', '登录即将到期')}: ${names}</h2>
+<p>${tr(
+      'Claude sign-ins last about 30 days; renewing does not extend them. Before they lapse, log in again with',
+      'Claude 登录大约 30 天到期，自动续期不会延长它。到期前重新登录：'
+    )} <code>orca account add --agent claude</code> ${tr('and remove the old entry.', '并删掉旧的那条。')}</p></section>`)
   }
   const other = data.rows.filter((row) => row.errorKind === 'rate' || row.errorKind === 'network' || row.errorKind === 'http')
   if (other.length > 0 && other.length === data.rows.filter((row) => row.error).length) {

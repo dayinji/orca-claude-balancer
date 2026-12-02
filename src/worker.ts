@@ -20,6 +20,8 @@ import {
   pickBest,
   compactTooltip,
   rank,
+  signInLeft,
+  signInsExpiringSoon,
   type AccountUsage,
   type Rules
 } from './scoring'
@@ -35,6 +37,8 @@ type WelcomeState = 'pending' | 'again' | 'done'
 const LIMIT_CHECK_MS = 2 * 60_000
 /** How long an account's last good numbers stand in when a refresh fails (e.g. 429). */
 const STALE_MS = 60 * 60_000
+/** Remind about one account's coming sign-in expiry at most this often. */
+const SIGN_IN_NOTICE_MS = 24 * 60 * 60_000
 /** A stored snapshot younger than this is shown at startup without refreshing. */
 const STARTUP_FRESH_MS = 3 * 60_000
 /** Tell the person about one session's limit at most this often. */
@@ -267,6 +271,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
           .join('; ')}`
       )
+      warnSignIns(usages, now)
       return await publish({
         rows: rank(usages, rules, now),
         currentId,
@@ -291,6 +296,25 @@ export default function activate(orca: OrcaWorkerApi): void {
       const message = error instanceof Error ? error.message.split('\n')[0] : String(error)
       orca.log(`refresh failed: ${message}`)
       return await publish({ ...snapshot, refreshing: false, error: message })
+    }
+  }
+
+  /** A sign-in lapses about 30 days after login and renewing does not move it: say so a few days
+   *  ahead, once a day per account, so nobody finds an account logged out mid-task. */
+  function warnSignIns(usages: AccountUsage[], now: number): void {
+    for (const row of signInsExpiringSoon(usages, now)) {
+      const key = `signin:${row.id}`
+      if (now - (noticeAt.get(key) ?? 0) < SIGN_IN_NOTICE_MS) continue
+      noticeAt.set(key, now)
+      const when = signInLeft(row.signInExpiresAt!, now)
+      orca.log(`sign-in of ${row.team} lapses ${when}`)
+      void notify(
+        tr(`${displayTeam(row.team)} needs a new login ${when}`, `${displayTeam(row.team)} 的登录将在${when}到期`),
+        tr(
+          'Claude sign-ins last about 30 days. Log in again before then: orca account add --agent claude (then remove the old entry).',
+          'Claude 登录大约 30 天到期。到期前重新登录一次：orca account add --agent claude（再删掉旧的那条）。'
+        )
+      )
     }
   }
 
@@ -320,7 +344,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       return usage
     }
     const { score: _score, skip: _skip, ...numbers } = previous
-    return { ...numbers, stale: usage.error }
+    const signIn = usage.signInExpiresAt === undefined ? {} : { signInExpiresAt: usage.signInExpiresAt }
+    return { ...numbers, ...signIn, stale: usage.error }
   }
 
   /** Re-words what the worker wrote (skip reasons, status bar) after a language or pref change. */

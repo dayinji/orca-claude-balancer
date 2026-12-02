@@ -18,6 +18,26 @@ export type AccountUsage = {
   fetchedAt?: number
   /** Set when these numbers are carried over from an earlier refresh: why the new one failed. */
   stale?: string
+  /** When the account's sign-in lapses and it must log in again (about 30 days after login). */
+  signInExpiresAt?: number
+}
+
+/** Warn this long before a sign-in lapses. */
+export const SIGN_IN_WARN_MS = 3 * 24 * 60 * 60_000
+
+/** Accounts whose sign-in lapses within SIGN_IN_WARN_MS (still valid now), soonest first. */
+export function signInsExpiringSoon<T extends Pick<AccountUsage, 'signInExpiresAt'>>(rows: readonly T[], now = Date.now()): T[] {
+  return rows
+    .filter((row) => row.signInExpiresAt !== undefined && row.signInExpiresAt > now && row.signInExpiresAt - now <= SIGN_IN_WARN_MS)
+    .sort((a, b) => a.signInExpiresAt! - b.signInExpiresAt!)
+}
+
+/** "in 2 days" / "in 5 hours" for a sign-in expiry. */
+export function signInLeft(expiresAt: number, now = Date.now()): string {
+  const hours = Math.max(1, Math.round((expiresAt - now) / 3_600_000))
+  if (hours < 48) return tr(`in ${hours} h`, `${hours} 小时后`)
+  const days = Math.round(hours / 24)
+  return tr(`in ${days} days`, `${days} 天后`)
 }
 
 export type Rules = {

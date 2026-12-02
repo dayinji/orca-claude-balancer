@@ -11,6 +11,8 @@ import {
   pickBest,
   promptState,
   score,
+  signInLeft,
+  signInsExpiringSoon,
   type AccountUsage
 } from './scoring'
 import { setLang } from './i18n'
@@ -132,4 +134,19 @@ test('the leave threshold is configurable and never below the candidate limit', 
   assert.equal(low.leaveSevenDay, 95)
   assert.equal(exhaustedReason(acct('c', 70, 0, 1), { ...DEFAULT_RULES, leaveFiveHour: 60 }), null)
   assert.equal(exhaustedReason(acct('c', 10, 97, 1), { ...DEFAULT_RULES, leaveSevenDay: 96 }), '7d 已用 97%（切走阈值 96%）')
+})
+
+test('lists sign-ins that lapse within three days, soonest first', () => {
+  const now = 1_000_000_000_000
+  const h = 3600_000
+  const rows = [
+    { id: 'a', signInExpiresAt: now + 60 * h },
+    { id: 'b', signInExpiresAt: now + 5 * h },
+    { id: 'c', signInExpiresAt: now + 10 * 24 * h },
+    { id: 'd', signInExpiresAt: now - h },
+    { id: 'e' }
+  ]
+  assert.deepEqual(signInsExpiringSoon(rows, now).map((r) => r.id), ['b', 'a'])
+  assert.equal(signInLeft(now + 5 * h, now), '5 小时后')
+  assert.equal(signInLeft(now + 60 * h, now), '3 天后')
 })
