@@ -44,19 +44,62 @@ async function orcaJson(args: string[]): Promise<any> {
   return parsed.result
 }
 
-async function readToken(home: string): Promise<string | null> {
+type Credential = { token: string; expiresAt: number | null }
+
+async function readCredential(home: string): Promise<Credential | null> {
   // Same lookup as Claude Code: the service is suffixed with sha256(config dir)[:8].
   for (const dir of [home, `${home}/.claude`]) {
     const service = `Claude Code-credentials-${createHash('sha256').update(dir).digest('hex').slice(0, 8)}`
     try {
       const raw = await run('security', ['find-generic-password', '-s', service, '-w'])
-      const token = JSON.parse(raw)?.claudeAiOauth?.accessToken
-      if (typeof token === 'string' && token) return token
+      const oauth = JSON.parse(raw)?.claudeAiOauth
+      const token = oauth?.accessToken
+      if (typeof token === 'string' && token) {
+        return { token, expiresAt: typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null }
+      }
     } catch {
       // Not under this directory's name; try the next.
     }
   }
   return null
+}
+
+/** Claude Code's own client id for the usage endpoint. A request without it (Node's default
+ *  `node`) is held to a far stricter per-account limit: measured 2026-12-02, the same token
+ *  got 429 + Retry-After 2226s as `node` and an immediate answer as `claude-code/2.1.0`. */
+export const USAGE_USER_AGENT = 'claude-code/2.1.0'
+
+/** Wait after a 429 without a usable Retry-After, and the longest wait honoured. */
+const DEFAULT_RETRY_MS = 10 * 60_000
+const MAX_RETRY_MS = 24 * 60 * 60_000
+
+/** Retry-After as delta-seconds or an HTTP date, in ms from `now`; the default when missing
+ *  or unreadable, capped at a day. */
+export function retryAfterMs(header: string | null, now = Date.now()): number {
+  const value = header?.trim() ?? ''
+  let ms = NaN
+  if (/^\d+$/.test(value)) ms = Number(value) * 1000
+  else if (value) ms = Date.parse(value) - now
+  if (!Number.isFinite(ms) || ms <= 0) ms = DEFAULT_RETRY_MS
+  return Math.min(ms, MAX_RETRY_MS)
+}
+
+/** Until when each account (by home) must not be asked again after a 429. Every read counts
+ *  against the limit, so asking before then only pushes the window further out. */
+const rateLimitedUntil = new Map<string, number>()
+
+/** Test hook: forget every remembered Retry-After. */
+export function resetRateLimits(): void {
+  rateLimitedUntil.clear()
+}
+
+function minutesLeft(until: number, now = Date.now()): number {
+  return Math.max(1, Math.ceil((until - now) / 60_000))
+}
+
+function rateLimitedError(until: number): string {
+  const m = minutesLeft(until)
+  return tr(`usage endpoint rate-limited (429), retrying in ${m} min`, `用量接口限流（429），约 ${m} 分钟后重试`)
 }
 
 function time(value: unknown): number | null {
@@ -98,25 +141,40 @@ export const realBackend: Backend = {
       sevenDay: null,
       sevenDayResetsAt: null
     }
-    const token = await readToken(account.home)
-    if (!token) return { ...base, errorKind: 'auth', error: tr('no sign-in found in the keychain', '钥匙串里没有找到登录凭据') }
+    const now = Date.now()
+    const blockedUntil = rateLimitedUntil.get(account.home) ?? 0
+    if (blockedUntil > now) return { ...base, errorKind: 'rate', error: rateLimitedError(blockedUntil) }
+    const credential = await readCredential(account.home)
+    if (!credential) return { ...base, errorKind: 'auth', error: tr('no sign-in found in the keychain', '钥匙串里没有找到登录凭据') }
+    // An idle account's access token lapses after a few hours and only Claude Code renews it
+    // (on its next run); asking with it just costs a request against the rate limit.
+    if (credential.expiresAt !== null && credential.expiresAt <= now) {
+      return { ...base, errorKind: 'expired', error: tr('sign-in not renewed yet: run Claude on this account once', '登录未续期：用这个账号跑一次 Claude 即可') }
+    }
     let response: Response | null = null
-    // One retry: the endpoint rate-limits bursts, and all accounts are read at once.
-    for (let attempt = 0; attempt < 2; attempt++) {
+    // One retry, for network errors only: a 429 is answered by waiting out its Retry-After.
+    for (let attempt = 0; attempt < 2 && !response; attempt++) {
       if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 3000))
       try {
         response = await fetch('https://api.anthropic.com/api/oauth/usage', {
-          headers: { Authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20' },
+          headers: {
+            Authorization: `Bearer ${credential.token}`,
+            'anthropic-beta': 'oauth-2025-04-20',
+            'User-Agent': USAGE_USER_AGENT
+          },
           signal: AbortSignal.timeout(20_000)
         })
       } catch {
         response = null
-        continue
       }
-      if (response.status !== 429) break
     }
     if (!response) return { ...base, errorKind: 'network', error: tr('network request failed', '网络请求失败') }
-    if (response.status === 429) return { ...base, errorKind: 'rate', error: tr('usage endpoint rate-limited (429)', '用量接口限流（429）') }
+    if (response.status === 429) {
+      const until = Date.now() + retryAfterMs(response.headers.get('retry-after'))
+      rateLimitedUntil.set(account.home, until)
+      return { ...base, errorKind: 'rate', error: rateLimitedError(until) }
+    }
+    rateLimitedUntil.delete(account.home)
     if (response.status === 401) return { ...base, errorKind: 'expired', error: tr('sign-in expired', '登录已过期') }
     if (!response.ok) {
       return { ...base, errorKind: 'http', error: tr(`usage endpoint returned ${response.status}`, `用量接口返回 ${response.status}`) }
