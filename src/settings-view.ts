@@ -67,7 +67,7 @@ export function renderSettings(values: Record<string, unknown>, minis?: Miniatur
     ? `<div class="pv-box"><span class="pv-label">${tr('Preview', '预览')} · ${esc(styleInfo(prefs.style).name)}</span>${minis.preview}</div>`
     : ''
   return `<div class="settings st-${prefs.style}">
-  <header class="sh"><button class="back" data-action="back" aria-label="${tr('Back', '返回')}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button><h1>${tr('Settings', '设置')}</h1></header>
+  <header class="sh"><button class="back" data-action="back" aria-label="${tr('Back', '返回')}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg><h1>${tr('Settings', '设置')}</h1></button></header>
   <section><h2>${tr('Appearance', '外观')}</h2>${preview}<div class="tiles" role="radiogroup" aria-label="${tr('Panel style', '面板样式')}">${tiles}</div></section>
   <section><h2>${tr('Language', '语言')}</h2>${segmented(tr('Language', '语言'), LANGUAGE_KEYS.map((k) => ({ value: k, label: langLabels[k], on: k === prefs.language, attrs: `data-action="lang" data-lang="${k}"` })))}
     <p class="hint">${tr('Panel, status bar and notifications. Command palette titles stay bilingual.', '用于面板、状态栏和通知；命令面板标题保持中英双语。')}</p></section>
@@ -112,7 +112,7 @@ body { margin:0; padding:0; background:var(--orca-background); color:var(--orca-
 .settings button { font:inherit; color:inherit; cursor:pointer; }
 .settings .sh { display:flex; align-items:center; gap:6px; margin:0 0 16px; }
 .settings .sh h1 { margin:0; font:650 15px/1.2 var(--head); }
-.settings .back { border:0; background:transparent; width:28px; height:28px; border-radius:var(--r); display:grid; place-items:center; margin-left:-6px; }
+.settings .back { border:0; background:transparent; height:36px; padding:0 12px 0 6px; border-radius:var(--r); display:inline-flex; align-items:center; gap:6px; position:relative; z-index:1; }
 .settings .back:hover { background:color-mix(in srgb, var(--ink) 8%, transparent); }
 .settings section { padding:16px 0; border-top:var(--bw) solid var(--line); }
 .settings section:first-of-type { border-top:0; padding-top:0; }

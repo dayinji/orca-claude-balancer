@@ -22,7 +22,36 @@ document.head.append(style)
 const root = document.createElement('main')
 document.body.append(root)
 
+/** A press in progress: redrawing now would swap the pressed node for a new one and the click
+ *  would never fire (a refresh posts a new snapshot several times a minute). Draw on release. */
+let pressing = false
+let drawPending = false
+let pressId = 0
+document.addEventListener('pointerdown', () => {
+  pressing = true
+  const id = ++pressId
+  // A release outside the panel never reaches it: never hold redraws for long.
+  setTimeout(() => {
+    if (id === pressId) release()
+  }, 2000)
+}, true)
+function release(): void {
+  if (!pressing) return
+  pressing = false
+  // After the click has been dispatched to the pressed node.
+  if (drawPending) setTimeout(() => {
+    if (!pressing && drawPending) draw()
+  }, 0)
+}
+document.addEventListener('pointerup', release, true)
+document.addEventListener('pointercancel', release, true)
+
 function draw(): void {
+  if (pressing) {
+    drawPending = true
+    return
+  }
+  drawPending = false
   const language = settingsOpen ? normalizePrefs(values).language : panelPrefs(data).language
   setLang(effectiveLang(language, orca.locale))
   document.documentElement.lang = language === 'auto' ? orca.locale : language
@@ -130,12 +159,21 @@ root.addEventListener('click', (event) => {
       draw()
     })
   } else if (action === 'back') {
-    settingsOpen = false
-    window.scrollTo(0, 0)
-    draw()
+    closeSettings()
   } else if (action === 'setting' && button.dataset.key) {
     void setSetting(button.dataset.key, button.dataset.value === 'true')
   }
+})
+
+function closeSettings(): void {
+  settingsOpen = false
+  window.scrollTo(0, 0)
+  draw()
+}
+
+// Esc leaves the settings page too.
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && settingsOpen) closeSettings()
 })
 
 // Number fields on the settings page: clamp to the setting's bounds, then save.
