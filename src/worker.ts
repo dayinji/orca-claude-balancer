@@ -18,6 +18,7 @@ import {
   decide,
   displayTeam,
   effectiveRules,
+  exhaustedReason,
   fableFastPollFrom,
   fableOutReason,
   fableQuota,
@@ -39,6 +40,7 @@ import {
   stageName,
   storedMode,
   isMode,
+  limitNotice,
   type AccountUsage,
   type Mode,
   type Rules,
@@ -317,8 +319,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         void notify(
           tr(`Claude default switched to ${displayTeam(to)}${pays}`, `Claude 默认账号已切到 ${displayTeam(to)}${pays}`),
           tr(
-            `${displayTeam(from)}: ${ranOut.reason}. New sessions and idle Chats now use ${displayTeam(to)}; Chats with "auto-continue after the usage limit" on continue there.`,
-            `${displayTeam(from)} ${ranOut.reason}，新会话和空闲的 Chat 会改用 ${displayTeam(to)}；开着「额度重置后自动继续」的 Chat 会在新账号上继续。`
+            `${displayTeam(from)}: ${ranOut.reason}. New sessions, and usually a chat's next message, now use ${displayTeam(to)}.`,
+            `${displayTeam(from)} ${ranOut.reason}，新会话和聊天的下一条消息一般会改用 ${displayTeam(to)}。`
           )
         )
         currentId = ranOut.switchTo.id
@@ -598,19 +600,26 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (payload.state !== 'blocked' && payload.state !== 'waiting') return
     const rules = await settings()
     if (!rules.notifyOnLimit) return
+    // A worker running a dispatched task keeps its Claude process (and account) until the task ends.
+    let worker = false
     if (payload.workspaceId) {
       try {
         const { agents } = await orca.host.call('agents.list', { workspaceId: payload.workspaceId })
-        const agent = agents.find((a) => a.terminalId === payload.terminalId)
+        const agent = agents.find(
+          (a) => (payload.terminalId && a.terminalId === payload.terminalId) || (payload.sessionId && a.sessionId === payload.sessionId)
+        )
         if (agent && agent.agent !== 'claude') return
+        worker = !!agent?.task
       } catch {
         // The workspace may be gone; fall through to the usage check.
       }
     }
+    const before = current()
     if (!snapshot.refreshedAt || Date.now() - snapshot.refreshedAt > LIMIT_CHECK_MS) {
       await refresh({ autoSelect: false })
     }
-    const row = current()
+    // The default when the session stopped: a failover in that refresh may have moved it since.
+    const row = (before && snapshot.rows.find((r) => r.id === before.id)) || current()
     const full = (row?.fiveHour ?? 0) >= 99
     const shown = payload.terminalId ? await terminalLimited(payload.terminalId) : false
     if (!full && !shown) return
@@ -618,17 +627,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     const last = noticeAt.get(key) ?? 0
     if (Date.now() - last < LIMIT_NOTICE_MS) return
     noticeAt.set(key, Date.now())
-    const team = row ? displayTeam(row.team) : tr('the current account', '当前账号')
-    const best = pickBest(snapshot.rows, activeRules(snapshot.rows, snapshot.currentId, rules), Date.now(), snapshot.currentId)
-    const title = payload.title ?? tr('Claude session', 'Claude 会话')
-    const to = best ? displayTeam(best.team) : null
-    orca.log(`limit notice: ${team} 5h ${pct(row?.fiveHour)}`)
+    const team = full && row ? displayTeam(row.team) : null
+    const active = activeRules(snapshot.rows, snapshot.currentId, rules)
+    // Where to go on: the default if it has room (the plugin may just have moved it), else the freest.
+    const now = current()
+    const moved = now && !now.error && (now.fiveHour ?? 0) < 99 && !exhaustedReason(now, active) ? now.team : null
+    const best = moved ? null : pickBest(snapshot.rows, active, Date.now(), snapshot.currentId)
+    orca.log(`limit notice: ${team ? `${team} 5h ${pct(row?.fiveHour)}` : 'terminal shows the limit'}${moved ? `, default ${moved}` : ''}`)
     await notify(
-      tr(`Claude quota full: ${team}`, `Claude 额度满了：${team}`),
-      tr(
-        `"${title}" stopped: ${full ? `${team} has used ${pct(row?.fiveHour)} of its 5h quota` : 'the terminal shows a usage-limit message'}. With auto-switch on, the plugin moves to a free account by itself; you can also set a free account as the default in the panel${to ? ` (the freest now: ${to})` : ''}. A Chat carries on with the new account on its next message; a terminal session does once Claude is restarted there.`,
-        `「${title}」停下了，${full ? `${team} 的 5 小时额度已用 ${pct(row?.fiveHour)}` : '终端里出现了额度上限提示'}。开着自动切换会自动换到空闲账号；也可以在面板里把空闲账号设为默认${to ? `（现在最空闲的是 ${to}）` : ''}。Chat 的下一条消息就会用新账号继续；终端会话要在终端里重新启动 Claude 后才会用新账号。`
-      )
+      team ? tr(`Claude quota full: ${team}`, `Claude 额度满了：${team}`) : tr('Claude hit a usage limit', 'Claude 到了额度上限'),
+      limitNotice({
+        title: payload.title ?? tr('Claude session', 'Claude 会话'),
+        out: full && row ? row : null,
+        moved,
+        freest: best?.team ?? null,
+        worker
+      })
     )
   }
 

@@ -673,6 +673,46 @@ export function looksLimited(lines: readonly string[]): boolean {
   return lines.slice(-40).some((line) => LIMIT_TEXT.test(line))
 }
 
+/** The out-of-quota reminder's body. `out` is the full account the session stopped on (null when
+ *  only the terminal's limit text says so); `moved` is the default when it has room, else `freest`
+ *  is the best other account (null when none has room). A Claude process keeps the account it
+ *  started with: Orca starts most Chat messages on the current default, but a process that stays
+ *  open keeps the full one, and only the chat's own Switch account button moves it. A `worker`
+ *  (an orchestration worker with its task still open) never moves: Orca keeps its process until
+ *  the task ends, so it can only be handed off or wait for the reset. */
+export function limitNotice(input: {
+  title: string
+  out: { team: string; fiveHour: number | null } | null
+  moved: string | null
+  freest: string | null
+  worker?: boolean
+}): string {
+  const { title, out } = input
+  const head = tr(
+    `"${title}" stopped: ${out ? `${displayTeam(out.team)} has used ${pct(out.fiveHour)} of its 5h quota` : 'the terminal shows a usage-limit message'}.`,
+    `「${title}」停下了，${out ? `${displayTeam(out.team)} 的 5 小时额度已用 ${pct(out.fiveHour)}` : '终端里出现了额度上限提示'}。`
+  )
+  const to = input.moved ?? input.freest
+  if (!to) return `${head}${tr(' Every other account is over its limit too.', '其余账号也都超过了候选上限。')}`
+  const name = displayTeam(to)
+  if (input.worker) {
+    return `${head}${tr(
+      ` ${input.moved ? `The default is now ${name}` : `The freest account is ${name}`}, but a worker running a task stays on its account: use Hand off to agent in the "limit hit" bar at the bottom of the chat, or continue after the limit resets.`,
+      `${input.moved ? `默认号已换到 ${name}` : `现在最空闲的是 ${name}`}，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。`
+    )}`
+  }
+  const where = input.moved
+    ? tr(` The default is now ${name}; the next message usually uses it.`, `默认号已换到 ${name}，一般下一条消息就会用它；`)
+    : tr(
+        ` The freest account is ${name}: set it as the default in the panel and the next message usually uses it.`,
+        `现在最空闲的是 ${name}：在面板里把它设为默认，一般下一条消息就会用它；`
+      )
+  return `${head}${where}${tr(
+    ` If the chat still says "limit hit", click ⇆ Switch account in that bar at its bottom and pick ${name}. In a terminal, restart Claude.`,
+    `如果再发消息还是显示「已达上限」，就在聊天底部那一栏点 ⇆「切换账号」，选 ${name}；终端会话要重新启动 Claude。`
+  )}`
+}
+
 /** The team name without a leading "Claude " (every account here is a Claude account):
  *  "Claude Extended 4" reads "Extended 4"; "Claude" alone stays. */
 export function displayTeam(team: string): string {

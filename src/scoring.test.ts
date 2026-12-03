@@ -13,6 +13,7 @@ import {
   fableState,
   failover,
   isFable,
+  limitNotice,
   looksLimited,
   MODES,
   modeOf,
@@ -85,6 +86,39 @@ test('recognizes Claude Code limit messages', () => {
   assert.ok(looksLimited(['', "  ⎿  You've hit your limit · resets 5pm (Asia/Shanghai)"]))
   assert.ok(looksLimited(['Claude usage limit reached. Your limit will reset at 5pm']))
   assert.ok(!looksLimited(['> 继续', 'all good']))
+})
+
+test('the limit notice says the next message usually moves, and how to move a chat that does not', () => {
+  const out = { team: 'Claude Team a', fiveHour: 100 }
+  const moved = limitNotice({ title: 'Refactor', out, moved: 'Claude Team b', freest: null })
+  assert.equal(
+    moved,
+    '「Refactor」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，一般下一条消息就会用它；如果再发消息还是显示「已达上限」，就在聊天底部那一栏点 ⇆「切换账号」，选 Team b；终端会话要重新启动 Claude。'
+  )
+  assert.match(
+    limitNotice({ title: 'Refactor', out, moved: null, freest: 'Team c' }),
+    /现在最空闲的是 Team c：在面板里把它设为默认，一般下一条消息就会用它；如果再发消息还是显示「已达上限」，就在聊天底部那一栏点 ⇆「切换账号」，选 Team c；/
+  )
+  assert.equal(limitNotice({ title: 'Refactor', out, moved: null, freest: null }), '「Refactor」停下了，Team a 的 5 小时额度已用 100%。其余账号也都超过了候选上限。')
+  assert.match(limitNotice({ title: 'T', out: null, moved: 'Team b', freest: null }), /^「T」停下了，终端里出现了额度上限提示。默认号已换到 Team b/)
+  // A worker with its task open keeps its process, so no ⇆: hand it off or wait for the reset.
+  const worker = limitNotice({ title: 'Refactor', out, moved: 'Team b', freest: null, worker: true })
+  assert.equal(
+    worker,
+    '「Refactor」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。'
+  )
+  assert.ok(!worker.includes('切换账号'))
+  setLang('en')
+  try {
+    assert.equal(
+      limitNotice({ title: 'Refactor', out, moved: 'Team b', freest: null }),
+      '"Refactor" stopped: Team a has used 100% of its 5h quota. The default is now Team b; the next message usually uses it. If the chat still says "limit hit", click ⇆ Switch account in that bar at its bottom and pick Team b. In a terminal, restart Claude.'
+    )
+    assert.match(limitNotice({ title: 'T', out, moved: null, freest: 'Team c' }), /The freest account is Team c: set it as the default in the panel/)
+    assert.match(limitNotice({ title: 'T', out, moved: 'Team b', freest: null, worker: true }), /a worker running a task stays on its account: use Hand off to agent/)
+  } finally {
+    setLang('zh')
+  }
 })
 
 test('keeps the current account while its usage is missing', () => {

@@ -95,9 +95,100 @@ test('a waiting Claude on a full account gets a notification, once', async () =>
   const notes = host.callsOf('notifications.show')
   assert.equal(notes.length, 1)
   const body = (notes[0] as { body: string }).body
+  assert.equal((notes[0] as { title: string }).title, 'Claude 额度满了：Team a')
   assert.match(body, /Team a 的 5 小时额度已用 100%/)
-  assert.match(body, /开着自动切换会自动换到空闲账号；也可以在面板里把空闲账号设为默认（现在最空闲的是 Team b）。Chat 的下一条消息就会用新账号继续/)
+  // Auto-switch could not move the default here, so it names the freest account and both ways on.
+  assert.match(body, /现在最空闲的是 Team b：在面板里把它设为默认，一般下一条消息就会用它；如果再发消息还是显示「已达上限」，就在聊天底部那一栏点 ⇆「切换账号」，选 Team b；终端会话要重新启动 Claude。/)
   assert.deepEqual(worker.refusals, [])
+})
+
+test('when the check itself moves the default, the notice names the full account and the new default', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
+  const row = (id: string, fiveHour: number) => ({
+    id,
+    team: `Team ${id}`,
+    fiveHour,
+    fiveHourResetsAt: Date.now() + H,
+    sevenDay: 20,
+    sevenDayResetsAt: Date.now() + 100 * H,
+    score: 1,
+    skip: null
+  })
+  // Read 2.5 minutes ago with Team a at 90%: shown at startup without a refresh, too old for the check.
+  const stored = {
+    rows: [row('a', 90), row('b', 10)],
+    currentId: 'a',
+    currentIsSystem: false,
+    refreshedAt: Date.now() - 150_000,
+    refreshing: false,
+    lastDecision: null,
+    lastFailover: null,
+    fastPolling: false,
+    error: null
+  }
+  const host = seenHost({
+    storage: { snapshot: stored },
+    results: {
+      'agents.list': {
+        agents: [
+          { terminalId: null, title: 'Refactor', agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: 's1' }
+        ]
+      }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', { workspaceId: 'w1', paneKey: 'p1', title: 'Refactor', state: 'waiting', receivedAt: 1, sessionId: 's1' })
+  assert.deepEqual(selected, ['b'])
+  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
+  const moved = notes.find((n) => /已切到 Team b/.test(n.title))
+  assert.equal(moved?.body, 'Team a 5h 已用 100%（切走阈值 95%），新会话和聊天的下一条消息一般会改用 Team b。')
+  const limit = notes.find((n) => n.title === 'Claude 额度满了：Team a')
+  assert.equal(
+    limit?.body,
+    '「Refactor」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，一般下一条消息就会用它；如果再发消息还是显示「已达上限」，就在聊天底部那一栏点 ⇆「切换账号」，选 Team b；终端会话要重新启动 Claude。'
+  )
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('a worker running a task is told to hand off, not to switch accounts', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  const host = seenHost({
+    settings: { autoSelect: false, autoFailover: false },
+    results: {
+      'agents.list': {
+        agents: [{ terminalId: null, title: 'Worker', agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: 's2', task: { title: 'Port the parser' } }]
+      }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  // A chat has no terminal: the agent is found by its session id.
+  await worker.emit('agent.status.changed', { workspaceId: 'w1', paneKey: 'p2', title: 'Worker', state: 'waiting', receivedAt: 1, sessionId: 's2' })
+  const notes = host.callsOf('notifications.show') as { body: string }[]
+  assert.equal(notes.length, 1)
+  assert.equal(
+    notes[0].body,
+    '「Worker」停下了，Team a 的 5 小时额度已用 100%。现在最空闲的是 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。'
+  )
+})
+
+test('a terminal that shows the limit while the default has room points at the default', async () => {
+  fakeBackend({ a: { fiveHour: 99 }, b: { fiveHour: 10 } }, 'b')
+  const host = seenHost({
+    results: {
+      'agents.list': { agents: [{ terminalId: 't1', title: 'Claude', agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: 's1' }] },
+      'terminal.read': { lines: ["  ⎿  You've hit your limit · resets 5pm"], truncated: false }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', { workspaceId: 'w1', paneKey: 'p1', terminalId: 't1', title: 'Build', state: 'waiting', receivedAt: 1, sessionId: 's1' })
+  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.equal(notes.length, 1)
+  // The default (Team b) is not the full one, so the title names no account.
+  assert.equal(notes[0].title, 'Claude 到了额度上限')
+  assert.match(notes[0].body, /^「Build」停下了，终端里出现了额度上限提示。默认号已换到 Team b，/)
 })
 
 test('a rate-limited read keeps the last good numbers, marked stale', async () => {
