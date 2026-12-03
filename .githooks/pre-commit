@@ -1,0 +1,11 @@
+#!/bin/sh
+# Refuse a commit whose author or committer is not the repository's identity.
+. "$(dirname "$0")/identity.sh"
+
+check_ident "author" "$(git var GIT_AUTHOR_IDENT | sed 's/ [0-9]* [-+][0-9]*$//')"
+check_ident "committer" "$(git var GIT_COMMITTER_IDENT | sed 's/ [0-9]* [-+][0-9]*$//')"
+
+if [ "$identity_failed" -ne 0 ]; then
+  identity_help
+  exit 1
+fi

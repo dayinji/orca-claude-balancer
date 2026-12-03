@@ -2,6 +2,18 @@
 
 Claude Balancer is an Orca plugin with no build step: Orca loads the TypeScript in `src/` as written.
 
+## Commit identity
+
+Commits and tags pushed to this repository come from one identity only: `dayinji <8064068+dayinji@users.noreply.github.com>`. A maintainer checkout turns on the hooks that enforce it, once:
+
+```sh
+git config --local core.hooksPath .githooks
+git config --local user.name dayinji
+git config --local user.email 8064068+dayinji@users.noreply.github.com
+```
+
+`.githooks/pre-commit` refuses a commit whose author or committer is anyone else, and `.githooks/pre-push` refuses a push carrying such a commit or a tag with such a tagger. The `identity` workflow checks the same on every push to this repository, branches and tags alike. Pull requests from forks are not held to it.
+
 ## Layout
 
 | File | What it holds |
