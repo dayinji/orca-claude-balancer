@@ -54,9 +54,10 @@ export function hydrateShadowRoots(root: ParentNode): void {
 /** The settings page with a live preview of the chosen style and a real miniature per tile.
  *  Without data (first run) the tiles fall back to colour swatches and there is no preview. */
 export function settingsPage(values: Record<string, unknown>, data: Snapshot | null): string {
-  if (!data || data.rows.length === 0) return renderSettings(values)
+  const needFable = data?.rules?.needFable !== false
+  if (!data || data.rows.length === 0) return renderSettings(values, undefined, needFable)
   const chosen = normalizePrefs(values).style
   const thumbs: Partial<Record<StyleKey, string>> = {}
   for (const key of STYLE_KEYS) thumbs[key] = miniature(data, key, { rows: 2, zoom: 0.42, cls: 'pv-thumb' })
-  return renderSettings(values, { preview: miniature(data, chosen, { rows: 2, zoom: 0.78, cls: 'pv-main' }), thumbs })
+  return renderSettings(values, { preview: miniature(data, chosen, { rows: 2, zoom: 0.78, cls: 'pv-main' }), thumbs }, needFable)
 }

@@ -74,6 +74,21 @@ test('every style draws every function', () => {
   }
 })
 
+test('every style draws a Fable line and marks an account that cannot use Fable', () => {
+  setLang('en')
+  for (const style of STYLE_KEYS) {
+    const data = sample(style)
+    data.rules = { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, needFable: true }
+    data.rows = data.rows.map((r) => ({ ...r, modelQuotas: [{ model: 'Fable', used: 37, resetsAt: NOW + 9 * H }] }))
+    data.rows.push(row('nofable', 'Budget Team', 0, 10, { skip: 'cannot use Fable', modelQuotas: [], credits: { enabled: false, usable: false, used: null, limit: null, currency: null } }))
+    const html = renderPanel(data, idle, NOW)
+    assert.match(html, /Fable|FABLE/, `${style}: Fable label`)
+    assert.ok(html.includes('37%'), `${style}: Fable use`)
+    assert.ok(html.includes('Cannot use Fable') || html.includes('NO FABLE'), `${style}: cannot use Fable`)
+    assert.ok(!html.includes('data-action="select" data-id="nofable"'), `${style}: never offered`)
+  }
+})
+
 test('every style shows the auto-switch-off hint and Chinese text', () => {
   setLang('zh')
   for (const style of STYLE_KEYS) {

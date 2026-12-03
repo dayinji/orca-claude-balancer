@@ -157,6 +157,13 @@ root.addEventListener('click', (event) => {
     closeSettings()
   } else if (action === 'setting' && button.dataset.key) {
     void setSetting(button.dataset.key, button.dataset.value === 'true')
+  } else if (action === 'fable') {
+    // Kept in the worker's storage (not a setting); the worker reads everyone again and re-ranks.
+    const on = button.dataset.on === 'true'
+    if (data?.rules) data = { ...data, rules: { ...data.rules, needFable: on } }
+    void busy(async () => {
+      data = await orca.plugin.request('fable.set', { on }, { timeoutMs: 60_000 })
+    })
   }
 })
 

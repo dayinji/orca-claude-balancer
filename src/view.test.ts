@@ -184,3 +184,97 @@ test('first open: the welcome card, its toggle writes the same setting, Got it h
 test('settings page offers Show the welcome again', () => {
   assert.match(renderSettings({}), /data-action="welcome-show">重新显示欢迎页/)
 })
+
+// ---- Fable ---------------------------------------------------------------------------------------
+
+const fableRow = (id: string, team: string, fable: number | null, extra: Record<string, unknown> = {}) => ({
+  ...row(id, team, 0, 40),
+  modelQuotas: fable === null ? [] : [{ model: 'Fable', used: fable, resetsAt: NOW + 30 * H }],
+  credits: { enabled: false, usable: false, used: null, limit: null, currency: null },
+  ...extra
+})
+const credits = (used: number) => ({ enabled: true, usable: used < 200, used, limit: 200, currency: 'USD' })
+const fableSnap = (rows: Snapshot['rows'], currentId: string): Snapshot => ({
+  ...snapshot,
+  rows,
+  currentId,
+  rules: { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, needFable: true }
+})
+
+test('every card has a Fable line under 7d; a plan without Fable says it cannot use it and is not recommended', () => {
+  const data = fableSnap(
+    [
+      { ...fableRow('b', 'Claude Extended 2', 57), score: 1.04 },
+      { ...fableRow('a', 'Claude Extended 5', null), score: 0, skip: '不能用 Fable' }
+    ],
+    'a'
+  )
+  const html = renderPanel(data, idle, NOW)
+  const cardB = html.slice(html.indexOf('data-id="b"'), html.indexOf('</article>', html.indexOf('data-id="b"')))
+  assert.match(cardB, /7d<\/span>[\s\S]*?<span class="meter-label">Fable<\/span>[\s\S]*?<span class="meter-value">57% · /, 'Fable comes right after 7d')
+  assert.match(cardB, /★ 推荐/)
+  const cardA = html.slice(html.indexOf('data-id="a"'))
+  assert.match(cardA, /<span class="tag full"[^>]*>不能用 Fable<\/span>/)
+  assert.ok(!/超候选上限<\/span>/.test(cardA.slice(0, cardA.indexOf('</article>'))), 'says why, not just "over limit"')
+  assert.match(cardA, /<span class="meter-value">不能用<\/span>/)
+  assert.match(cardA, /不能用 Fable：套餐不含 Fable，也没开用量额度/)
+  assert.match(html, /现在用 <b>Extended 5<\/b>[^<]*<span class="muted">[^<]*· 不能用 Fable/)
+  assert.match(html, /建议换到 <b>Extended 2<\/b><span class="muted"> · 当前账号不能用 Fable/)
+})
+
+test('usage credits show what they spent, and are offered only once no plan has Fable left', () => {
+  const rows = [
+    { ...fableRow('e', 'Platform', 100, { credits: credits(120.5) }), score: 0, skip: null, onCredits: true },
+    { ...fableRow('x', 'Claude Extended 5', null), score: 0, skip: '不能用 Fable' }
+  ]
+  const html = renderPanel(fableSnap(rows, 'x'), idle, NOW)
+  assert.match(html, /所有账号都不能用套餐额度跑 Fable 了：只剩开着用量额度的账号（花真钱/)
+  assert.match(html, /<span class="tag credits warn"[^>]*>用量额度付费 \$120\.50 \/ \$200<\/span>/)
+  assert.match(html, /建议换到 <b>Platform<\/b><span class="muted"> · 当前账号不能用 Fable；它会用用量额度跑 Fable（花真钱）/)
+  // While the current account still runs Fable on its plan, the paying one is not suggested.
+  const kept = renderPanel(
+    fableSnap([rows[0], { ...fableRow('c', 'Team C', 96), skip: 'Fable 已用 96%' }], 'c'),
+    idle,
+    NOW
+  )
+  assert.ok(!kept.includes('建议换到'))
+  assert.ok(!kept.includes('★ 推荐'))
+  assert.match(kept, /当前账号还有套餐 Fable 额度，先接着用到用完/)
+  assert.match(kept, /Fable 已超候选上限，继续用到 Fable 100% 再切走/)
+  // An account with credits on but plan quota left just shows its spend.
+  const plain = renderPanel(fableSnap([{ ...fableRow('p', 'Product', 0, { credits: credits(0) }) }], 'p'), idle, NOW)
+  assert.match(plain, /<span class="tag credits"[^>]*>用量额度 \$0 \/ \$200<\/span>/)
+})
+
+test('with no account able to run Fable the panel says why and that nothing switches', () => {
+  const rows = [
+    { ...fableRow('x', 'Claude Extended 5', null), skip: '不能用 Fable' },
+    { ...fableRow('y', 'Team Y', 100), skip: 'Fable 已用 100%' }
+  ]
+  const html = renderPanel(fableSnap(rows, 'x'), idle, NOW)
+  assert.match(html, /没有能跑 Fable 的账号：套餐不含 Fable 或 Fable 额度已满，用量额度也没开或已到上限，所以不换号；最早 [^<]*\d\d:\d\d 有 Fable 额度恢复/)
+  assert.ok(!html.includes('所有账号都满了或暂无数据'))
+  assert.match(html, /Fable 额度已满，[^<]*\d\d:\d\d 重置/)
+})
+
+test('the rules explain the Fable score and the usage-credits fallback, in English too', () => {
+  const data = fableSnap([fableRow('b', 'B', 10)], 'b')
+  let html = renderPanel(data, idle, NOW)
+  assert.match(html, /评分 = 7 天额度剩余 ÷ 距重置小时数，Fable 周额度也这样算一个，取小的那个/)
+  assert.match(html, /用量额度：只有所有账号都不能用套餐额度跑 Fable 时，才退到开着用量额度/)
+  setLang('en')
+  try {
+    html = renderPanel(fableSnap([fableRow('b', 'B', 10), { ...fableRow('a', 'A', null), skip: 'cannot use Fable' }], 'b'), idle, NOW)
+    assert.match(html, />Cannot use Fable</)
+    assert.match(html, /the smaller counts/)
+    assert.match(html, /Sessions use Fable/)
+  } finally {
+    setLang('zh')
+  }
+})
+
+test('settings page: "Sessions use Fable" is the panel own toggle, on by default', () => {
+  assert.match(renderSettings({}), /data-action="fable" data-on="false" aria-label="要用 Fable"/)
+  assert.match(renderSettings({}, undefined, false), /class="tg" role="switch" aria-checked="false" data-action="fable" data-on="true"/)
+  assert.match(renderSettings({}), /「要用 Fable」只在这里/)
+})

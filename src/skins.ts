@@ -31,6 +31,8 @@ const statusLine = (vm: ViewModel) =>
     .filter(Boolean)
     .map(esc)
     .join(' · ')
+/** The Fable value column; the tag a style shows on an account that cannot run Fable or would pay. */
+const fableTitle = (a: AccountVM) => `Fable: ${a.fable.text}${a.credits ? ` · ${tr('usage credits', '用量额度')} ${a.credits}` : ''}`
 const initials = (name: string) =>
   name
     .split(/[\s-]+/)
@@ -59,16 +61,19 @@ function party(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
           ? `<span class="flag st">${tr('Stunned', '眩晕')} · ${esc(a.locked)}</span>`
           : a.error
             ? `<span class="flag st">${esc(L.noData)}</span>`
-            : a.over
-              ? `<span class="flag ${a.keepsGoing ? 'tired' : 'ex'}">${a.keepsGoing ? tr('Tired', '疲惫') : tr('Exhausted', '力竭')} · ${esc(a.over)}</span>`
-              : ''
+            : a.noFable
+              ? `<span class="flag ex">${esc(L.noFable)}</span>`
+              : a.over
+                ? `<span class="flag ${a.keepsGoing ? 'tired' : 'ex'}">${a.keepsGoing ? tr('Tired', '疲惫') : tr('Exhausted', '力竭')} · ${esc(a.over)}</span>`
+                : ''
   const lv = (a: AccountVM) => (a.left7 === null ? '—' : Math.max(1, Math.round(a.left7 / 10)))
   const hero = (a: AccountVM) => `<div class="hero${a.current ? ' active' : ''}${a.recommended ? ' next' : ''}${(a.over && !a.keepsGoing) || a.locked || a.error ? ' down' : ''}">
     <div class="portrait" style="background:linear-gradient(160deg, ${hue(a.name)}, color-mix(in srgb, ${hue(a.name)} 55%, #000))">${esc(initials(a.name))}<span class="lv">LV ${lv(a)}</span></div>
     <div>
-      <div class="nm"><b>${esc(a.name)}</b>${flag(a)}${a.stale ? `<span class="flag old">${esc(L.old)}</span>` : ''}</div>
+      <div class="nm"><b>${esc(a.name)}</b>${flag(a)}${a.paying ? `<span class="flag tired">💰 ${esc(L.paying)}</span>` : ''}${a.stale ? `<span class="flag old">${esc(L.old)}</span>` : ''}</div>
       <div class="stat" title="5h"><span>HP</span><span class="bar hp"><i style="width:${a.left5 ?? 0}%"></i></span><span class="v">${pctOr(a.f5)}${a.back5 ? ` · ${a.back5}` : ''}</span></div>
       <div class="stat" title="7d"><span>MP</span><span class="bar mp"><i style="width:${a.left7 ?? 0}%"></i></span><span class="v">${pctOr(a.f7)} · ${esc(a.reset7Short)}</span></div>
+      <div class="stat" title="${esc(fableTitle(a))}"><span>Fable</span><span class="bar fb ${a.fable.tone}"><i style="width:${a.fable.left ?? 0}%"></i></span><span class="v">${a.fable.used === null ? esc(a.fable.text) : `${pctOr(a.fable.used)} · ${esc(a.fable.resetShort)}`}</span></div>
       <div class="stat" title="${esc(L.week)}"><span>XP</span><span class="bar xp"><i style="width:${a.cycle ?? 0}%"></i></span><span class="v">${esc(a.in7)}</span></div>
     </div>
     <div class="foot"><span title="${esc(a.detail)}">${esc(a.advice)}</span>${a.canSelect ? selectBtn(a.id, tr('Make leader ›', '设为队长 ›'), 'lnk', vm) : ''}</div>
@@ -84,7 +89,8 @@ function party(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
       <div class="phd"><b>${tr('Party MP · week', '队伍 MP · 本周')}</b><strong>${vm.headroom}<small> ${tr('heroes', '人份')} · ${vm.avgLeft}% ${tr('avg', '平均')}</small></strong></div>
       <span class="bar mp"><i style="width:${vm.avgLeft}%"></i></span>
       <div class="phd"><b>${tr('Party HP · 5h', '队伍 HP · 5h')}</b><strong style="font-size:18px">${totalHp}%<small> · ${vm.usable}/${vm.total} ${tr('can fight', '可出战')}</small></strong></div>
-      ${vm.current ? `<div class="quest">♛ <span>${tr('Leading', '队长')}: <b>${esc(vm.current.name)}</b> · HP ${pctOr(vm.current.f5 === null ? null : 100 - vm.current.f5)} · MP ${pctOr(vm.current.left7)}</span></div>` : ''}
+      ${vm.current ? `<div class="quest">♛ <span>${tr('Leading', '队长')}: <b>${esc(vm.current.name)}</b> · HP ${pctOr(vm.current.f5 === null ? null : 100 - vm.current.f5)} · MP ${pctOr(vm.current.left7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</span></div>` : ''}
+      ${vm.fableNotice && !vm.allFull ? `<div class="quest warn">${esc(vm.fableNotice.text)}</div>` : ''}
       ${vm.suggestion ? `<div class="quest">▶ <span>${tr('Next up', '下一位')}: <b>${esc(vm.suggestion.name)}</b> · ${esc(vm.suggestion.reason)}</span>${selectBtn(vm.suggestion.id, tr('Make leader', '设为队长'), 'lnk go', vm)}</div>` : vm.allFull ? `<div class="quest">☠ <span>${esc(L.allFull)}</span></div>` : ''}
       ${vm.autoSwitch ? '' : `<div class="quest warn">${esc(L.offHint)}</div>`}
     </section>
@@ -147,9 +153,10 @@ function bit(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
   }
   const card = (a: AccountVM) => `<div class="pbox card${a.current ? ' cur' : ''}${(a.over && !a.keepsGoing) || a.locked || a.error ? ' off' : ''}">
     <div class="ctop">${a.current ? sprite('crown', 'var(--gold)') : a.recommended ? sprite('star', 'var(--hi)') : a.locked ? sprite('lock', 'var(--dim)') : a.over ? sprite('bolt', 'var(--heart)') : sprite('heart', 'var(--heart)')}<b>${esc(a.name)}</b>
-      ${a.current ? '<span class="tag cur">P1</span>' : a.recommended ? `<span class="tag rec">${tr('NEXT', '下一个')}</span>` : a.locked ? `<span class="tag lock">${tr('LOCKED', '锁定')}</span>` : a.error ? `<span class="tag lock">${esc(L.noData)}</span>` : a.over ? `<span class="tag over">${a.keepsGoing ? tr('LOW', '快满') : 'K.O.'}</span>` : ''}${a.stale ? `<span class="tag lock">${esc(L.old)}</span>` : ''}</div>
+      ${a.current ? '<span class="tag cur">P1</span>' : a.recommended ? `<span class="tag rec">${tr('NEXT', '下一个')}</span>` : a.locked ? `<span class="tag lock">${tr('LOCKED', '锁定')}</span>` : a.error ? `<span class="tag lock">${esc(L.noData)}</span>` : a.noFable ? `<span class="tag over">${tr('NO FABLE', '无 FABLE')}</span>` : a.over ? `<span class="tag over">${a.keepsGoing ? tr('LOW', '快满') : 'K.O.'}</span>` : ''}${a.paying ? `<span class="tag rec">$ ${esc(L.paying)}</span>` : ''}${a.stale ? `<span class="tag lock">${esc(L.old)}</span>` : ''}</div>
     <div class="rowp"><span>5H</span>${hearts(a)}<span class="v">${pctOr(a.f5)}${a.back5 ? ' @' + a.back5 : ''}</span></div>
     <div class="rowp"><span>7D</span>${cells(a.left7, 10, a.tone7 === 'full' ? 'r' : a.tone7 === 'warn' ? 'w' : '')}<span class="v">${pctOr(a.f7)} ${esc(a.reset7Short)}</span></div>
+    <div class="rowp" title="${esc(fableTitle(a))}"><span>FABLE</span>${cells(a.fable.left, 10, a.fable.tone === 'full' ? 'r' : a.fable.tone === 'warn' ? 'w' : '')}<span class="v">${a.fable.used === null ? esc(a.fable.text) : `${pctOr(a.fable.used)} ${esc(a.fable.resetShort)}`}</span></div>
     <div class="rowp"><span>WK</span>${cells(a.cycle, 10, 't')}<span class="v">${esc(a.in7)}</span></div>
     <div class="cfoot"><span title="${esc(a.detail)}">${esc(a.advice)}</span>${a.canSelect ? selectBtn(a.id, tr('SELECT ▶', '选择 ▶'), 'lnk', vm) : ''}</div>
   </div>`
@@ -159,7 +166,8 @@ function bit(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ${notes}
     <div class="pbox score">
       <div class="line">${pixelText('1UP', 2)} <b>${vm.headroom}</b> ${tr('lives this week', '条命（本周）')} · ${vm.avgLeft}% · ${vm.usable}/${vm.total} ${tr('ready', '可用')}</div>
-      ${vm.current ? `<div class="line">${sprite('crown', 'var(--gold)')} ${tr('PLAYER', '玩家')} <b>${esc(vm.current.name)}</b> · 5H ${pctOr(vm.current.f5)} · 7D ${pctOr(vm.current.f7)}</div>` : ''}
+      ${vm.current ? `<div class="line">${sprite('crown', 'var(--gold)')} ${tr('PLAYER', '玩家')} <b>${esc(vm.current.name)}</b> · 5H ${pctOr(vm.current.f5)} · 7D ${pctOr(vm.current.f7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</div>` : ''}
+      ${vm.fableNotice && !vm.allFull ? `<div class="line warn">${esc(vm.fableNotice.text)}</div>` : ''}
       ${vm.suggestion ? `<div class="line">${sprite('star', 'var(--ink)')} ${tr('NEXT', '下一个')} <b>${esc(vm.suggestion.name)}</b> · ${esc(vm.suggestion.reason)} ${selectBtn(vm.suggestion.id, tr('SELECT', '选择'), 'sel', vm)}</div>` : vm.allFull ? `<div class="line">${esc(L.allFull)}</div>` : ''}
       ${vm.autoSwitch ? `<div class="line blink">${pixelText('AUTO SWITCH READY', 1.5)}</div>` : `<div class="line warn">${esc(L.offHint)}</div>`}
     </div>
@@ -205,9 +213,10 @@ function cockpit(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     return s + '</svg>'
   }
   const unit = (a: AccountVM) => `<div class="unit${a.current ? ' cur' : ''}${a.recommended ? ' rec' : ''}${(a.over && !a.keepsGoing) || a.locked || a.error ? ' off' : ''}">
-    <div class="uh"><b>${esc(a.name)}</b>${a.current ? `<span class="st cur">◉ ${tr('Engaged', '在用')}</span>` : a.recommended ? `<span class="st rec">▲ ${tr('Standby · best', '待命 · 最佳')}</span>` : a.locked ? `<span class="st lock">⛔ ${tr('Offline', '离线')} · ${esc(a.locked)}</span>` : a.error ? `<span class="st lock">${esc(L.noData)}</span>` : a.over ? `<span class="st over">⚠ ${tr('Overheat', '过热')} · ${esc(a.over)}</span>` : ''}${a.stale ? `<span class="st lock">${esc(L.old)}</span>` : ''}</div>
+    <div class="uh"><b>${esc(a.name)}</b>${a.current ? `<span class="st cur">◉ ${tr('Engaged', '在用')}</span>` : a.recommended ? `<span class="st rec">▲ ${tr('Standby · best', '待命 · 最佳')}</span>` : a.locked ? `<span class="st lock">⛔ ${tr('Offline', '离线')} · ${esc(a.locked)}</span>` : a.error ? `<span class="st lock">${esc(L.noData)}</span>` : a.noFable ? `<span class="st over">⛔ ${esc(L.noFable)}</span>` : a.over ? `<span class="st over">⚠ ${tr('Overheat', '过热')} · ${esc(a.over)}</span>` : ''}${a.paying ? `<span class="st over">$ ${esc(L.paying)}</span>` : ''}${a.stale ? `<span class="st lock">${esc(L.old)}</span>` : ''}</div>
     <div class="seg"><span>5H</span>${segs(a.f5, color(a.tone5))}<span class="v">${pctOr(a.f5)}${a.back5 ? ' · ' + a.back5 : ''}</span></div>
     <div class="seg"><span>7D</span>${segs(a.f7, color(a.tone7))}<span class="v">${pctOr(a.f7)} · ${esc(a.reset7Short)}</span></div>
+    <div class="seg" title="${esc(fableTitle(a))}"><span>FABLE</span>${segs(a.fable.used, color(a.fable.tone))}<span class="v">${a.fable.used === null ? esc(a.fable.text) : `${pctOr(a.fable.used)} · ${esc(a.fable.resetShort)}`}</span></div>
     <div class="seg"><span>CYC</span>${segs(a.cycle, 'var(--mg)')}<span class="v">T-${esc(a.in7)}</span></div>
     <div class="uf"><span title="${esc(a.detail)}">${esc(a.advice)}</span>${a.canSelect ? selectBtn(a.id, tr('Engage ›', '启用 ›'), 'lnk', vm) : ''}</div>
   </div>`
@@ -217,7 +226,8 @@ function cockpit(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ${notes}
     <div class="frame2"><div class="top3">${reactor()}<div class="msg">
       <span class="lab">${esc(L.headroom)} · ${vm.avgLeft}% · ${vm.usable}/${vm.total} ${tr('units ready', '台可用')}</span>
-      ${vm.current ? `<div><span>◉ ${tr('ENGAGED', '在用')}</span><b>${esc(vm.current.name)}</b><span>5H ${pctOr(vm.current.f5)} · 7D ${pctOr(vm.current.f7)}</span></div>` : ''}
+      ${vm.current ? `<div><span>◉ ${tr('ENGAGED', '在用')}</span><b>${esc(vm.current.name)}</b><span>5H ${pctOr(vm.current.f5)} · 7D ${pctOr(vm.current.f7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</span></div>` : ''}
+      ${vm.fableNotice && !vm.allFull ? `<span class="lab warn">${esc(vm.fableNotice.text)}</span>` : ''}
       ${vm.suggestion ? `<div><span>▲ ${tr('RECOMMEND', '推荐')}</span><b class="ok">${esc(vm.suggestion.name)}</b><span>${esc(vm.suggestion.reason)}</span>${selectBtn(vm.suggestion.id, tr('Engage', '启用'), 'eng', vm)}</div>` : vm.allFull ? `<div><span>${esc(L.allFull)}</span></div>` : ''}
       ${vm.autoSwitch ? '' : `<span class="lab warn">${esc(L.offHint)}</span>`}
     </div></div></div>
@@ -256,9 +266,10 @@ function race(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     <div class="pos">${pos}<small>${a.locked ? tr('black flag', '黑旗') : a.over && !a.keepsGoing ? tr('cooling', '冷却中') : `${tr('score', '评分')} ${a.score.toFixed(2)}`}</small></div>
     ${fuel(a.left7, tr('Fuel', '燃油'))}
     <div class="info">
-      <div class="nm"><b>${esc(a.name)}</b>${a.current ? `<span class="chip cur">${tr('On track', '赛道上')}</span>` : a.recommended ? `<span class="chip rec">${tr('Next in', '下一位')}</span>` : a.locked ? `<span class="chip lock">${tr('Black flag', '黑旗')} · ${esc(a.locked)}</span>` : a.error ? `<span class="chip lock">${esc(L.noData)}</span>` : a.over ? `<span class="chip over">${tr('Overheated', '过热')} · ${esc(a.over)}</span>` : ''}${a.stale ? `<span class="chip lock">${esc(L.old)}</span>` : ''}</div>
+      <div class="nm"><b>${esc(a.name)}</b>${a.current ? `<span class="chip cur">${tr('On track', '赛道上')}</span>` : a.recommended ? `<span class="chip rec">${tr('Next in', '下一位')}</span>` : a.locked ? `<span class="chip lock">${tr('Black flag', '黑旗')} · ${esc(a.locked)}</span>` : a.error ? `<span class="chip lock">${esc(L.noData)}</span>` : a.noFable ? `<span class="chip over">${esc(L.noFable)}</span>` : a.over ? `<span class="chip over">${tr('Overheated', '过热')} · ${esc(a.over)}</span>` : ''}${a.paying ? `<span class="chip over">$ ${esc(L.paying)}</span>` : ''}${a.stale ? `<span class="chip lock">${esc(L.old)}</span>` : ''}</div>
       <div class="mini"><span>${tr('Turbo 5h', '涡轮 5h')}</span><span class="t"><i style="width:${Math.max(3, a.f5 ?? 0)}%;background:${barColor(a.tone5)}"></i></span><span class="v">${pctOr(a.f5)}${a.back5 ? ' · ' + a.back5 : ''}</span></div>
       <div class="mini"><span>${tr('Fuel 7d', '燃油 7d')}</span><span class="t"><i style="width:${Math.max(3, a.f7 ?? 0)}%;background:${barColor(a.tone7)}"></i></span><span class="v">${pctOr(a.f7)} · ${esc(a.reset7Short)}</span></div>
+      <div class="mini" title="${esc(fableTitle(a))}"><span>${tr('Nitro', '氮气')} Fable</span><span class="t"><i style="width:${Math.max(3, a.fable.used ?? 0)}%;background:${barColor(a.fable.tone)}"></i></span><span class="v">${a.fable.used === null ? esc(a.fable.text) : `${pctOr(a.fable.used)} · ${esc(a.fable.resetShort)}`}</span></div>
       <div class="mini"><span>${tr('Lap', '圈')}</span><span class="t"><i style="width:${a.cycle ?? 0}%;background:var(--sub)"></i></span><span class="v">${esc(a.in7)}</span></div>
       <div class="lap"><span title="${esc(a.detail)}">${esc(a.advice)}</span>${a.canSelect ? selectBtn(a.id, tr('Send out ›', '派上场 ›'), 'lnk', vm) : ''}</div>
     </div>
@@ -271,7 +282,8 @@ function race(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ${notes}
     <div class="dash">${fuel(vm.avgLeft, L.headroom)}<div class="msg">
       <div><small>${tr('FUEL IN THE GARAGE', '车库燃油')}</small><b>${vm.headroom}</b><small>${tr('tanks', '箱')} · ${vm.usable}/${vm.total} ${tr('cars ready', '辆可用')}</small></div>
-      ${vm.current ? `<div><small>${tr('ON TRACK', '赛道上')}</small><b>${esc(vm.current.name)}</b><small>5h ${pctOr(vm.current.f5)} · ${tr('fuel', '燃油')} ${pctOr(vm.current.left7)}</small></div>` : ''}
+      ${vm.current ? `<div><small>${tr('ON TRACK', '赛道上')}</small><b>${esc(vm.current.name)}</b><small>5h ${pctOr(vm.current.f5)} · ${tr('fuel', '燃油')} ${pctOr(vm.current.left7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</small></div>` : ''}
+      ${vm.fableNotice && !vm.allFull ? `<div><small class="warn">${esc(vm.fableNotice.text)}</small></div>` : ''}
       ${vm.suggestion ? `<div><small>${tr('NEXT IN', '下一位')}</small><b>${esc(vm.suggestion.name)}</b><small>${esc(vm.suggestion.reason)}</small>${selectBtn(vm.suggestion.id, tr('Send out', '派上场'), 'go', vm)}</div>` : vm.allFull ? `<div><small>${esc(L.allFull)}</small></div>` : ''}
       ${vm.autoSwitch ? '' : `<div><small class="warn">${esc(L.offHint)}</small></div>`}
     </div></div>
@@ -285,18 +297,23 @@ function race(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
 function quiet(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
   const L = vm.labels
   const note = (a: AccountVM) =>
-    a.current ? tr('default', '默认') : a.recommended ? tr('suggested', '建议') : a.locked ? tr('locked', '已锁定') : a.error ? L.noData : a.over ? a.over : ''
+    [
+      a.current ? tr('default', '默认') : a.recommended ? tr('suggested', '建议') : a.locked ? tr('locked', '已锁定') : a.error ? L.noData : a.noFable ? L.noFable : a.over ? a.over : '',
+      a.paying ? L.paying : ''
+    ]
+      .filter(Boolean)
+      .join(' · ')
   const row = (a: AccountVM) => `<div class="acct${a.current ? ' cur' : ''}${a.locked || a.error ? ' lock' : ''}">
     <div class="nm">${esc(a.name)}${a.over ? ' <span class="red" title="' + esc(L.overLimit) + '"></span>' : ''}<span class="note">${esc(note(a))}${a.stale ? ' · ' + esc(L.old) : ''}</span></div>
     <div class="line" title="${esc(tr(`7d used ${pctOr(a.f7)}; the tick shows how far the week has run`, `7d 已用 ${pctOr(a.f7)}；刻度表示本周已过去多少`))}"><i style="width:${a.f7 ?? 0}%"></i>${a.cycle === null ? '' : `<u style="left:${a.cycle}%"></u>`}</div>
-    <div class="nums">5h <b>${pctOr(a.f5)}</b> · 7d <b>${pctOr(a.f7)}</b> · ${esc(a.reset7)}</div>
+    <div class="nums" title="${esc(fableTitle(a))}">5h <b>${pctOr(a.f5)}</b> · 7d <b>${pctOr(a.f7)}</b> · Fable <b>${a.fable.used === null ? esc(a.fable.text) : pctOr(a.fable.used)}</b> · ${esc(a.reset7)}</div>
     <div class="meta"><span>${a.back5 ? `5h ${L.back} ${a.back5} · ` : ''}${a.cycle === null ? '' : tr(`week ${a.cycle}% gone`, `本周已过 ${a.cycle}%`)}</span>${a.canSelect ? selectBtn(a.id, L.setDefault, 'lnk', vm) : ''}</div>
   </div>`
   const sentence = vm.current
     ? tr(
-        `You’re on <b class="cur">${esc(vm.current.name)}</b> with ${pctOr(vm.current.left7)} of the week left.`,
-        `现在用的是 <b class="cur">${esc(vm.current.name)}</b>，本周还剩 ${pctOr(vm.current.left7)}。`
-      )
+        `You’re on <b class="cur">${esc(vm.current.name)}</b> with ${pctOr(vm.current.left7)} of the week left${vm.current.fable ? ` (${esc(vm.current.fable)})` : ''}.`,
+        `现在用的是 <b class="cur">${esc(vm.current.name)}</b>，本周还剩 ${pctOr(vm.current.left7)}${vm.current.fable ? `（${esc(vm.current.fable)}）` : ''}。`
+      ) + (vm.fableNotice && !vm.allFull ? ' ' + esc(vm.fableNotice.text) : '')
     : ''
   const next = vm.suggestion
     ? tr(
@@ -328,12 +345,17 @@ function mono(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     })
     .join('')}<line x1="0" x2="${W}" y1="${H - 0.5}" y2="${H - 0.5}" stroke="var(--hair)"/></svg>`
   const st = (a: AccountVM) =>
-    a.current ? tr('current default', '当前默认') : a.recommended ? tr('→ next', '→ 下一个') : a.locked ? tr('locked', '已锁定') : a.error ? L.noData : a.over ? tr('over', '超限') + ' · ' + a.over : ''
+    [
+      a.current ? tr('current default', '当前默认') : a.recommended ? tr('→ next', '→ 下一个') : a.locked ? tr('locked', '已锁定') : a.error ? L.noData : a.noFable ? L.noFable : a.over ? tr('over', '超限') + ' · ' + a.over : '',
+      a.paying ? L.paying : ''
+    ]
+      .filter(Boolean)
+      .join(' · ')
   const rows = vm.accounts
     .map(
       (a) => `<tr class="${a.current ? 'cur' : ''}${(a.over && !a.keepsGoing) || a.locked || a.error ? ' dim' : ''}">
     <td><span class="nm">${esc(a.name)}</span><span class="st">${esc(st(a))}${a.stale ? ' · ' + esc(L.old) : ''}</span><span class="st narrow n">${tr('cycle', '周期')} ${a.cycle ?? '—'}% · ${esc(a.reset7)}</span></td>
-    <td class="n">${num(a.f5)}</td><td class="n">${num(a.f7)}</td>
+    <td class="n">${num(a.f5)}</td><td class="n">${num(a.f7)}</td><td class="n" title="${esc(fableTitle(a))}">${a.fable.used === null ? (a.fable.state === 'unknown' ? '—' : a.fable.state === 'credits' ? '$' : '×') : num(a.fable.used)}</td>
     <td class="n hidew">${a.cycle ?? '—'}%</td><td class="n hidew">${a.back5 || '—'}</td><td class="n hidew">${esc(a.reset7)}</td>
     <td>${a.canSelect ? selectBtn(a.id, tr('set', '设为默认'), 'act', vm) : ''}</td></tr>`
     )
@@ -343,10 +365,11 @@ function mono(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ${message(vm, 'msg')}
     ${notes}
     <div class="spark"><div class="lab">${tr('7d left', '7d 剩余')}<b class="n">${vm.headroom}</b>${esc(L.accountsWord)}</div>${spark}</div>
-    <div class="sum">${vm.current ? `<div><span class="k">${esc(L.using)}</span><span>${esc(vm.current.name)}</span><span class="n">5h ${num(vm.current.f5)} · 7d ${num(vm.current.f7)}</span></div>` : ''}
+    <div class="sum">${vm.current ? `<div><span class="k">${esc(L.using)}</span><span>${esc(vm.current.name)}</span><span class="n">5h ${num(vm.current.f5)} · 7d ${num(vm.current.f7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</span></div>` : ''}
+      ${vm.fableNotice && !vm.allFull ? `<div class="offhint">${esc(vm.fableNotice.text)}</div>` : ''}
       ${vm.suggestion ? `<div><span class="k">${esc(L.next)}</span><span>${esc(vm.suggestion.name)}</span><span class="n">${vm.suggestion.left7}% · ${esc(vm.suggestion.in7)}</span>${selectBtn(vm.suggestion.id, L.setDefault.toLowerCase(), 'acc', vm)}</div>` : vm.allFull ? `<div>${esc(L.allFull)}</div>` : ''}
       ${vm.autoSwitch ? '' : `<div class="offhint">${esc(L.offHint)}</div>`}</div>
-    <table><thead><tr><th>${tr('Account', '账号')}</th><th>5h %</th><th>7d %</th><th class="hidew">${tr('Cycle', '周期')}</th><th class="hidew">${tr('5h back', '5h 恢复')}</th><th class="hidew">${tr('7d resets', '7d 重置')}</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+    <table><thead><tr><th>${tr('Account', '账号')}</th><th>5h %</th><th>7d %</th><th>Fable %</th><th class="hidew">${tr('Cycle', '周期')}</th><th class="hidew">${tr('5h back', '5h 恢复')}</th><th class="hidew">${tr('7d resets', '7d 重置')}</th><th></th></tr></thead><tbody>${rows}</tbody></table>
     <details class="how"><summary>${esc(L.how)}</summary><ol>${rulesList(vm)}</ol></details>
     <p class="status n">${statusLine(vm)}</p>
   </div>`
@@ -392,6 +415,7 @@ html.dark .sk-party .lnk { color:var(--gold); }
 .sk-party .bar.hp i { background:linear-gradient(180deg, var(--hp2), var(--hp)); }
 .sk-party .bar.mp i { background:linear-gradient(180deg, var(--mp2), var(--mp)); }
 .sk-party .bar.xp { height:7px; } .sk-party .bar.xp i { background:var(--xp); }
+.sk-party .bar.fb i { background:linear-gradient(180deg, #c9a2ff, #8b4fd8); } .sk-party .bar.fb.full i { background:var(--hp); }
 .sk-party .grid { margin-top:12px; display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap:10px; }
 .sk-party .hero { border:2px solid var(--edge); background:var(--panel); border-radius:12px; padding:10px; display:grid; grid-template-columns:54px 1fr; gap:10px; }
 .sk-party .hero.active { border-color:var(--gold); box-shadow:0 0 0 2px var(--gold), 0 6px 18px -8px var(--gold); }
@@ -407,7 +431,7 @@ html.dark .sk-party .lnk { color:var(--gold); }
 .sk-party .flag.ex { background:var(--hp); color:#fff; }
 .sk-party .flag.tired { background:#e8a92a; color:#3b2500; }
 .sk-party .flag.st, .sk-party .flag.old { background:#6b7280; color:#fff; }
-.sk-party .stat { display:grid; grid-template-columns:26px 1fr 102px; gap:6px; align-items:center; margin-top:5px; font-size:11.5px; }
+.sk-party .stat { display:grid; grid-template-columns:34px 1fr 102px; gap:6px; align-items:center; margin-top:5px; font-size:11.5px; }
 .sk-party .stat span:first-child { font-weight:800; color:var(--sub); letter-spacing:.04em; }
 .sk-party .stat .v { text-align:right; font-variant-numeric:tabular-nums; font-weight:600; white-space:nowrap; }
 .sk-party .foot { grid-column:1 / -1; display:flex; justify-content:space-between; gap:8px; font-size:11.5px; color:var(--sub); border-top:1px dashed color-mix(in srgb, var(--edge) 50%, transparent); padding-top:6px; }
@@ -444,7 +468,7 @@ html.dark .sk-bit { --bg:#0b0d1e; --panel:#151a3a; --ink:#e8f0ff; --mid:#3a4a9a;
 .sk-bit .tag.rec { background:var(--hi); color:var(--ink); }
 .sk-bit .tag.over { background:var(--heart); color:#fff; }
 .sk-bit .tag.lock { background:var(--dim); color:#fff; }
-.sk-bit .rowp { display:grid; grid-template-columns:28px 1fr 112px; gap:6px; align-items:center; margin-top:6px; }
+.sk-bit .rowp { display:grid; grid-template-columns:38px 1fr 112px; gap:6px; align-items:center; margin-top:6px; }
 .sk-bit .rowp > span:first-child { font:700 11px/1 Silom, monospace; }
 .sk-bit .rowp .v { text-align:right; white-space:nowrap; font-weight:700; }
 .sk-bit .cells { display:flex; gap:2px; }
@@ -487,7 +511,7 @@ html.dark .sk-cockpit::after { background:repeating-linear-gradient(0deg, rgba(2
 .sk-cockpit .uh b { font:700 13px/1 "Avenir Next Condensed", "PingFang SC", sans-serif; letter-spacing:.08em; text-transform:uppercase; }
 .sk-cockpit .st { font-size:9.5px; letter-spacing:.14em; text-transform:uppercase; padding:1px 5px; border:1px solid currentColor; }
 .sk-cockpit .st.cur { color:var(--cy); } .sk-cockpit .st.rec { color:var(--ok); } .sk-cockpit .st.over { color:var(--bad); } .sk-cockpit .st.lock { color:var(--sub); }
-.sk-cockpit .seg { display:grid; grid-template-columns:30px 1fr 112px; gap:6px; align-items:center; margin-top:6px; font-size:11px; }
+.sk-cockpit .seg { display:grid; grid-template-columns:44px 1fr 112px; gap:6px; align-items:center; margin-top:6px; font-size:11px; }
 .sk-cockpit .seg > span:first-child { color:var(--sub); letter-spacing:.1em; }
 .sk-cockpit .segs { display:grid; grid-template-columns:repeat(20, 1fr); gap:2px; height:10px; }
 .sk-cockpit .segs i { background:color-mix(in srgb, var(--sub) 22%, transparent); transform:skewX(-20deg); }
@@ -531,7 +555,7 @@ html.dark .sk-race { --bg:#0c0c12; --panel:#17171f; --ink:#f4f4f6; --sub:#a0a0ad
 .sk-race .nm b { font:800 italic 14px/1 "Avenir Next Condensed", "PingFang SC", sans-serif; text-transform:uppercase; }
 .sk-race .chip { font:800 9.5px/1 "Avenir Next", "PingFang SC", sans-serif; text-transform:uppercase; padding:3px 5px; }
 .sk-race .chip.cur { background:var(--blue); color:#fff; } .sk-race .chip.rec { background:var(--grn); color:#fff; } .sk-race .chip.over { background:var(--red); color:#fff; } .sk-race .chip.lock { background:var(--ink); color:var(--bg); }
-.sk-race .mini { display:grid; grid-template-columns:56px 1fr 96px; gap:6px; align-items:center; margin-top:5px; font-size:11px; }
+.sk-race .mini { display:grid; grid-template-columns:72px 1fr 96px; gap:6px; align-items:center; margin-top:5px; font-size:11px; }
 .sk-race .mini > span:first-child { color:var(--sub); font-weight:700; white-space:nowrap; }
 .sk-race .mini .t { height:7px; background:var(--line); border-radius:2px; overflow:hidden; display:block; }
 .sk-race .mini .t i { display:block; height:100%; }

@@ -12,9 +12,10 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
 
 - **Quota panel and status bar.** One card per account, with a ring for the share of the week left and coloured 5h / 7d bars: green under 50% used, amber 50–80%, red above 80%. The status bar shows the current default; hover it for every account.
 - **Picks the freest account.** Score = share of the 7-day quota left ÷ hours until it resets, so quota that is about to reset gets used first.
+- **Knows about Fable.** Plans differ: some have their own Fable weekly quota, some have none and can run Fable only with usage credits (real money). With **Sessions use Fable** on (the default, on the settings page), every card has a Fable line under 7d, an account whose plan has no Fable is marked *Cannot use Fable* and is never picked, the Fable quota uses the 7d candidate limit and leave threshold, and the score takes the smaller of the 7d rate and the same rate for Fable. Only when no account can run Fable on its plan quota does it fall back to an account with usage credits on and under its monthly limit (most credits left first, marked on the panel); if no account can run Fable at all, nothing switches and the panel says why.
 - **Switches by three plain rules** (all adjustable in Settings):
   - **Candidate limit** (default 5h 80%, 7d 95%): accounts at or above it are never picked as the new default.
-  - **Leave threshold** (default 5h 95%, 7d 100%): when the current default reaches it, or the account is locked, the plugin switches at once, whatever the score gap. From 10 points below the 5h threshold it checks the current account every minute.
+  - **Leave threshold** (default 5h 95%, 7d 100%): when the current default reaches it, or the account is locked, the plugin switches at once, whatever the score gap. With Fable, also when its Fable quota reaches the 7d threshold or its plan has no Fable. From 10 points below the 5h threshold (5 below the Fable one) it checks the current account every minute.
   - **Switch gap** (default 30%): otherwise it switches only when another account scores at least that much higher. Going over the candidate limit alone never moves the current account.
 - **Auto-switch master toggle.** One switch at the top of the panel (also in Settings and the command palette) turns all automatic switching off. The plugin then only suggests, and **Set as default** is one click away.
 - **Notifications** when it switches, and when a waiting Claude session's account is out of 5-hour quota (with how to carry on with another account).
@@ -40,7 +41,7 @@ Orca then asks you to approve what the plugin may do. Here is why it needs each 
 | Run its own code (trusted worker) | To run `orca account list` / `orca account select` (the plugin API has no account methods), to read each account's Claude sign-in from the macOS keychain with `security`, to call Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`), and to run your own `claude` once for an idle account whose sign-in needs renewing (see Limits). |
 | Notifications | To tell you when it switched, or suggests switching. |
 | Agent status and terminal output (read only) | For the out-of-quota notification: to hear when a Claude session stops for you, and to see whether its terminal shows a usage-limit message. The plugin never types into a terminal and never starts or stops a session. |
-| Storage and settings | Its last usage snapshot, the panel language, and your settings. |
+| Storage and settings | Its last usage snapshot, the panel language, the “Sessions use Fable” choice, and your settings. |
 
 Sign-in tokens are used only in memory, only to call Anthropic's usage endpoint. They are never logged, stored or shown.
 
@@ -83,6 +84,9 @@ The gear in the panel header opens a settings page with four sections. They are 
 | Candidate limit, 5h % / 7d % | 80 / 95 |
 | Switch gap % | 30 |
 | Notify when a waiting Claude session is out of quota (Orca Settings only) | on |
+| Sessions use Fable (this settings page only) | on |
+
+The plugin cannot see which model a session runs (Orca's plugin API does not say, and each Chat or agent picks its own), so **Sessions use Fable** is yours to set. It is kept in the plugin's own storage rather than in Orca's settings.
 
 A leave threshold set below the candidate limit counts as the candidate limit, so an account you just left is not picked straight back.
 

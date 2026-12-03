@@ -5,16 +5,23 @@ import { DEFAULT_PREFS, type MenuPrefs } from './prefs'
 import { GEAR_CSS, gearButton } from './settings-view'
 import type { Snapshot, UsageRow } from './protocol'
 import { SKIN_CSS, SKINS } from './skins'
-import { buildVM } from './vm'
+import { buildVM, currentFable, fableCell, fableNotice, recommendedRow, suggestionReason } from './vm'
 import {
   advice,
   clock,
+  creditsSpent,
   DEFAULT_RULES,
   displayTeam,
   effectiveRules,
   exhaustedReason,
+  fableState,
+  needsFable,
   pct,
+  quotaSkip,
   rulesLines,
+  runsOnCredits,
+  scoreDetail,
+  scoreLine,
   signInLeft,
   signInsExpiringSoon,
   until,
@@ -78,22 +85,32 @@ function card(row: UsageRow, data: Snapshot, recommendedId: string | null, now: 
   // Over the candidate limit but still under the leave threshold: the current default keeps going.
   const keepsGoing = current && skipped && !row.locked && !exhaustedReason(row, rules)
   const leave = effectiveRules(rules).leaveFiveHour
-  const overTitle = `${row.skip}: ${tr('over the candidate limit, so it will not be picked as the new default', '超过候选上限，不会被选成新默认')}${keepsGoing ? tr(`; the current default keeps going until 5h reaches ${leave}%`, `；当前账号继续用到切走阈值 5h ${leave}%`) : ''}`
+  const fableLeave = effectiveRules(rules).leaveSevenDay
+  const fableOnly = skipped && !quotaSkip(row, rules)
+  const overTitle = `${row.skip}: ${tr('over the candidate limit, so it will not be picked as the new default', '超过候选上限，不会被选成新默认')}${keepsGoing ? (fableOnly ? tr(`; the current default keeps going until Fable reaches ${fableLeave}%`, `；当前账号继续用到切走阈值 Fable ${fableLeave}%`) : tr(`; the current default keeps going until 5h reaches ${leave}%`, `；当前账号继续用到切走阈值 5h ${leave}%`)) : ''}`
+  // Sessions need Fable and this account cannot run it at all: say that rather than "over limit".
+  const state = row.error ? 'unknown' : fableState(row)
+  const noFable = needsFable(rules) && state === 'none'
+  const paying = !row.error && (row.onCredits === true || (current && runsOnCredits(row, rules)))
+  const creditsTitle = tr(
+    'Usage credits: real money that pays once plan quota runs out. For Fable the plugin uses them only when no account can run Fable on its plan quota.',
+    '用量额度：套餐额度用完后花真钱继续用。插件只在所有账号都不能用套餐额度跑 Fable 时才会用它。'
+  )
   const tags = [
     current ? `<span class="tag current">✓ ${tr('Current default', '当前默认')}</span>` : '',
     recommended ? `<span class="tag recommended">★ ${tr('Recommended', '推荐')}</span>` : '',
-    skipped
+    noFable ? `<span class="tag full" title="${escapeHtml(row.skip ?? '')}">${tr('Cannot use Fable', '不能用 Fable')}</span>` : '',
+    skipped && !(fableOnly && state !== 'plan')
       ? `<span class="tag ${keepsGoing ? 'warn' : 'full'}" title="${escapeHtml(overTitle)}">${tr('Over limit', '超候选上限')}</span>`
+      : '',
+    !row.error && row.credits?.enabled
+      ? `<span class="tag credits${paying ? ' warn' : ''}" title="${escapeHtml(creditsTitle)}">${paying ? tr('Pays with usage credits', '用量额度付费') : tr('Usage credits', '用量额度')} ${escapeHtml(creditsSpent(row.credits))}</span>`
       : '',
     row.stale ? `<span class="tag stale">${tr('Old data', '旧数据')}</span>` : ''
   ].join('')
   const inTime = until(row.sevenDayResetsAt, now)
-  const detail = row.error
-    ? tr(`No data: ${row.error}`, `暂无数据：${row.error}`)
-    : tr(
-        `Score ${row.score.toFixed(2)} = ${pct(100 - (row.sevenDay ?? 0))} of 7d left ÷ ${inTime} to reset${row.stale ? `; latest read failed (${row.stale}), showing the previous one` : ''}`,
-        `评分 ${row.score.toFixed(2)} = 7d 剩余 ${pct(100 - (row.sevenDay ?? 0))} ÷ ${inTime}${row.stale ? `；本次刷新失败（${row.stale}），沿用上次数据` : ''}`
-      )
+  const detail = scoreDetail(row, now, rules)
+  const fable = fableCell(row, rules, now)
   const elapsed = weekElapsed(row, now)
   const meters = row.error
     ? ''
@@ -105,10 +122,11 @@ function card(row: UsageRow, data: Snapshot, recommendedId: string | null, now: 
           row.fiveHour && row.fiveHourResetsAt ? `${pct(row.fiveHour)} · ${clock(row.fiveHourResetsAt, now)}` : pct(row.fiveHour)
         ),
         meter('7d', row.sevenDay ?? 0, level(row.sevenDay, (row.sevenDay ?? 0) >= rules.sevenDaySkip), `${pct(row.sevenDay)} · ${clock(row.sevenDayResetsAt, now)}`),
+        meter('Fable', fable.used ?? 0, fable.tone, fable.text),
         elapsed === null ? '' : meter(tr('Week', '周期'), elapsed, 'time', tr(`${inTime} left`, `还有 ${inTime}`))
       ].join('')
   const action = current || skipped || row.error ? '' : selectButton(row.id, data)
-  const verdictTone = row.error || keepsGoing ? 'warn' : skipped ? 'full' : recommended ? 'good' : ''
+  const verdictTone = row.error || keepsGoing || paying ? 'warn' : skipped ? 'full' : recommended ? 'good' : ''
   return `<article class="card${current ? ' is-current' : ''}${recommended ? ' is-recommended' : ''}${skipped && !keepsGoing ? ' is-skipped' : ''}" data-id="${escapeHtml(row.id)}">
   <header>
     <h3>${escapeHtml(displayTeam(row.team))}</h3>
@@ -138,19 +156,18 @@ function summary(data: Snapshot, recommended: UsageRow | null, now: number): str
     })
     .join('')
   const current = data.rows.find((row) => row.id === data.currentId) ?? null
+  const rules = data.rules ?? DEFAULT_RULES
+  const fableNow = current ? currentFable(current, rules) : ''
   const currentLine = current
-    ? `<p class="pick"><span class="dot ${level(current.sevenDay, current.skip !== null && !current.error)}"></span>${tr('Using', '现在用')} <b>${escapeHtml(displayTeam(current.team))}</b>${data.currentIsSystem ? tr(' (system sign-in)', '（系统登录）') : ''}<span class="muted"> · ${current.error ? escapeHtml(tr(`no data: ${current.error}`, `暂无数据：${current.error}`)) : tr(`5h ${pct(current.fiveHour)} · ${pct(100 - (current.sevenDay ?? 0))} of the week left`, `5h ${pct(current.fiveHour)} · 本周还剩 ${pct(100 - (current.sevenDay ?? 0))}`)}</span></p>`
+    ? `<p class="pick"><span class="dot ${level(current.sevenDay, current.skip !== null && !current.error)}"></span>${tr('Using', '现在用')} <b>${escapeHtml(displayTeam(current.team))}</b>${data.currentIsSystem ? tr(' (system sign-in)', '（系统登录）') : ''}<span class="muted"> · ${current.error ? escapeHtml(tr(`no data: ${current.error}`, `暂无数据：${current.error}`)) : `${tr(`5h ${pct(current.fiveHour)} · ${pct(100 - (current.sevenDay ?? 0))} of the week left`, `5h ${pct(current.fiveHour)} · 本周还剩 ${pct(100 - (current.sevenDay ?? 0))}`)}${fableNow ? ` · ${escapeHtml(fableNow)}` : ''}`}</span></p>`
     : `<p class="pick"><span class="dot none"></span>${tr('Using', '现在用')} <b>${tr('system sign-in', '系统登录')}</b><span class="muted"> · ${tr('not one of the managed accounts', '不在托管账号列表里')}</span></p>`
-  let suggestion = ''
+  const notice = fableNotice(data, now)
+  let suggestion = notice ? `<p class="suggest fable ${notice.tone}"><span class="dot ${notice.tone}"></span><span>${escapeHtml(notice.text)}</span></p>` : ''
   if (!recommended) {
-    suggestion = `<p class="suggest full"><span class="dot full"></span>${tr('Every account is over its limit or has no data', '所有账号都满了或暂无数据')}</p>`
+    if (!notice) suggestion = `<p class="suggest full"><span class="dot full"></span>${tr('Every account is over its limit or has no data', '所有账号都满了或暂无数据')}</p>`
   } else if (recommended.id !== data.currentId) {
-    const inTime = until(recommended.sevenDayResetsAt, now)
-    const leftPct = pct(100 - (recommended.sevenDay ?? 0))
-    const reason = current?.skip
-      ? tr(`current account: ${current.skip}`, `当前账号${current.skip}`)
-      : tr(`resets in ${inTime} with ${leftPct} left; use it before it resets`, `${inTime}后重置、还剩 ${leftPct}，先用掉不浪费`)
-    suggestion = `<p class="suggest"><span class="dot good"></span>${tr('Suggest switching to', '建议换到')} <b>${escapeHtml(displayTeam(recommended.team))}</b><span class="muted"> · ${escapeHtml(reason)}</span>${selectButton(recommended.id, data)}</p>`
+    const reason = suggestionReason(data, recommended, now)
+    suggestion += `<p class="suggest"><span class="dot ${recommended.onCredits ? 'warn' : 'good'}"></span>${tr('Suggest switching to', '建议换到')} <b>${escapeHtml(displayTeam(recommended.team))}</b><span class="muted"> · ${escapeHtml(reason)}</span>${selectButton(recommended.id, data)}</p>`
   }
   return `<section class="hero">
   <div class="hero-main">
@@ -252,15 +269,16 @@ export function guides(data: Snapshot | null, working: boolean): { blocking: str
   return { blocking: '', notes: notes.join('') }
 }
 
-/** The "how it works" section: the three rules in plain words. */
+/** The "how it works" section: the rules in plain words. */
 export function howItWorks(data: Snapshot): string {
-  const lines = rulesLines(data.rules ?? DEFAULT_RULES)
+  const rules = data.rules ?? DEFAULT_RULES
+  const lines = rulesLines(rules)
   return `<details class="how"><summary>${tr('How switching works', '换号规则')}</summary><ul>
-<li>${escapeHtml(lines[0])}</li><li>${escapeHtml(lines[1])}</li><li>${escapeHtml(lines[2])}</li>
-<li>${escapeHtml(tr(
-    'Score = share of the 7-day quota left ÷ hours until it resets: quota that is about to reset is used first. Colours: green under 50% used, amber 50–80%, red above 80% or over the candidate limit.',
-    '评分 = 7 天额度剩余 ÷ 距重置的小时数：快重置的额度先用。颜色：绿 <50%、黄 50–80%、红 >80% 或超候选上限。'
-  ))}</li>
+${lines.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}
+<li>${escapeHtml(`${scoreLine(rules)} ${tr(
+    'Colours: green under 50% used, amber 50–80%, red above 80% or over the candidate limit.',
+    '颜色：绿 <50%、黄 50–80%、红 >80% 或超候选上限。'
+  )}`)}</li>
 <li>${escapeHtml(tr(
     'A switch runs `orca account select`: new sessions use the new account, and idle Chats move to it on their next message. Change the numbers in Settings → Plugins → Claude Balancer.',
     '切换就是执行 `orca account select`：之后新开的会话用新账号，空闲的 Chat 在下一条消息时改用新账号。数字可在 设置 → 插件 → Claude Balancer 里改。'
@@ -387,7 +405,7 @@ function renderClassic(data: Snapshot | null, state: ViewState, now: number): st
   const { blocking, notes } = guides(data, working)
   if (blocking || !data) return `${head}${message}${blocking}`
   const error = data.error ? `<div class="banner full"><b>${tr('Refresh failed', '刷新失败')}</b> ${escapeHtml(data.error)}</div>` : ''
-  const recommended = data.rows.find((row) => !row.skip) ?? null
+  const recommended = recommendedRow(data)
   const failover = data.lastFailover
     ? `<p class="foot failover"><span class="dot full"></span>${tr('Last automatic switch', '上次自动切换')} ${clock(data.lastFailover.at, now)}: ${escapeHtml(displayTeam(data.lastFailover.from))} → <b>${escapeHtml(displayTeam(data.lastFailover.to))}</b><span class="muted"> · ${escapeHtml(data.lastFailover.reason)}</span></p>`
     : ''
@@ -434,6 +452,9 @@ h1 { font-size:16px; font-weight:650; margin:0; }
 .pick { margin:12px 0 0; padding-top:10px; border-top:1px solid var(--orca-border); }
 .suggest { margin:6px 0 0; display:flex; flex-wrap:wrap; align-items:baseline; gap:0 4px; }
 .suggest .dot { align-self:center; }
+.suggest.fable { flex-wrap:nowrap; align-items:flex-start; font-size:12px; }
+.suggest.fable .dot { align-self:auto; flex:none; margin-top:5px; }
+.suggest.fable.warn { color:var(--warn); } .suggest.fable.full { color:var(--full); }
 .suggest .link { margin-left:auto; color:var(--good); }
 .suggest .link:hover { text-decoration:underline; text-underline-offset:3px; }
 .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--c); margin-right:6px; vertical-align:1px; }
@@ -450,6 +471,7 @@ h3 { margin:0; font-size:14px; font-weight:650; overflow:hidden; text-overflow:e
 .tag.recommended { border-color:transparent; color:var(--good); background:color-mix(in srgb, var(--good) 13%, transparent); font-weight:600; }
 .tag.warn { border-color:transparent; color:var(--warn); background:color-mix(in srgb, var(--warn) 14%, transparent); }
 .tag.full { border-color:transparent; color:var(--full); background:color-mix(in srgb, var(--full) 12%, transparent); }
+.tag.credits { font-variant-numeric:tabular-nums; }
 .body { display:flex; align-items:center; gap:14px; }
 .ring { position:relative; width:68px; height:68px; flex:none; }
 .ring svg { width:100%; height:100%; transform:rotate(-90deg); }
@@ -460,7 +482,7 @@ h3 { margin:0; font-size:14px; font-weight:650; overflow:hidden; text-overflow:e
 .ring-value b { font-size:18px; font-weight:700; letter-spacing:-.02em; }
 .ring-value small { font-size:10px; color:var(--orca-muted-foreground); margin-left:1px; }
 .meters { flex:1; min-width:0; display:flex; flex-direction:column; gap:7px; }
-.meter { display:grid; grid-template-columns:28px minmax(40px, 1fr) auto; align-items:center; gap:8px; }
+.meter { display:grid; grid-template-columns:32px minmax(40px, 1fr) auto; align-items:center; gap:8px; }
 .meter-label { font-size:11px; color:var(--orca-muted-foreground); }
 .bar { height:8px; border-radius:999px; background:color-mix(in srgb, var(--c) 15%, transparent); overflow:hidden; }
 .bar i { display:block; height:100%; min-width:3px; border-radius:999px; background:var(--c); }

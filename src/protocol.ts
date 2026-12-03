@@ -1,8 +1,9 @@
 // The panel <-> worker contract, declared once: src/panel.ts, src/view.ts and src/worker.ts read it.
 import type { LanguageSetting, StyleKey } from './prefs'
-import type { AccountUsage, Rules } from './scoring'
+import type { Ranked, Rules } from './scoring'
 
-export type UsageRow = AccountUsage & { score: number; skip: string | null }
+/** An account as ranked: its numbers, score, skip reason, and whether it would pay for Fable. */
+export type UsageRow = Ranked
 
 export type Failover = { at: number; from: string; to: string; reason: string }
 
@@ -19,7 +20,7 @@ export type Snapshot = {
   error: string | null
   /** The last automatic failover: the default ran out and was moved at once. */
   lastFailover?: Failover | null
-  /** True while the current account is polled every minute (5h within 10 points of the leave threshold). */
+  /** True while the current account is polled every minute (5h within 10 points of its leave threshold, or Fable within 5). */
   fastPolling?: boolean
   /** The master switch: false means the plugin never switches accounts on its own. */
   autoSwitch?: boolean
@@ -30,7 +31,8 @@ export type Snapshot = {
   /** The welcome card to show: 'first' for a new install (automatic switching waits for Got it),
    *  'again' when reopened from Settings, null once dismissed. */
   welcome?: 'first' | 'again' | null
-  /** The skip thresholds the rows were judged by, for the panel's wording. */
+  /** The thresholds the rows were judged by, for the panel's wording, with `needFable` (the panel's
+   *  "Sessions use Fable" preference, kept in the plugin's storage). */
   rules?: Rules
 }
 
@@ -56,6 +58,9 @@ declare module 'orca' {
     'welcome.show': { output: Snapshot }
     /** Makes `id` the account new Claude sessions use. */
     'account.select': { input: { id: string }; output: Snapshot }
+    /** "Sessions use Fable" on the settings page: kept in the plugin's storage (not a setting), then
+     *  every account is read again and the rules run. */
+    'fable.set': { input: { on: boolean }; output: Snapshot }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel after a refresh or a selection. */

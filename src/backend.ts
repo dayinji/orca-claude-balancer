@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { tr } from './i18n'
 import { needsRenewal, realRenewer, type Expiry, type RenewRecord } from './renew'
-import type { AccountUsage } from './scoring'
+import type { AccountUsage, Credits, ModelQuota } from './scoring'
 
 export type Account = { id: string; team: string; home: string; organizationUuid: string | null }
 
@@ -144,6 +144,63 @@ function lockedReason(body: any): { locked?: string } {
   return typeof reason === 'string' && reason ? { locked: reason } : {}
 }
 
+/** Per-model weekly quotas: the `limits[]` entries of kind `weekly_scoped` that name a model
+ *  (`scope.model.display_name`, e.g. "Fable"). Undefined when the answer has no `limits` list, so
+ *  "no Fable on this plan" is never guessed from a missing field. */
+export function modelQuotas(body: any): ModelQuota[] | undefined {
+  if (!Array.isArray(body?.limits)) return undefined
+  const quotas: ModelQuota[] = []
+  for (const limit of body.limits) {
+    if (limit?.kind !== 'weekly_scoped') continue
+    const model = limit.scope?.model
+    const name = [model?.display_name, model?.id].find((v) => typeof v === 'string' && v.trim())
+    if (!name) continue
+    const used = typeof limit.percent === 'number' ? limit.percent : typeof limit.percent_precise === 'number' ? limit.percent_precise : null
+    quotas.push({ model: name.trim(), used, resetsAt: time(limit.resets_at) })
+  }
+  return quotas
+}
+
+/** Usage credits from `extra_usage` (amounts in minor units), or `spend` when that is missing.
+ *  Usable means on, under the monthly limit, and not marked unable to pay. */
+export function credits(body: any): Credits | undefined {
+  const extra = body?.extra_usage
+  if (extra && typeof extra === 'object' && typeof extra.is_enabled === 'boolean') {
+    const scale = 10 ** (typeof extra.decimal_places === 'number' ? extra.decimal_places : 2)
+    const used = typeof extra.used_credits === 'number' ? extra.used_credits / scale : null
+    const limit = typeof extra.monthly_limit === 'number' ? extra.monthly_limit / scale : null
+    const reached = extra.spend_limit_reached === true || (limit !== null && used !== null && used >= limit)
+    const blocked = extra.credits_can_pay === 'no' || extra.user_disabled === true || !!extra.disabled_reason
+    const currency = typeof extra.currency === 'string' ? extra.currency : null
+    return { enabled: extra.is_enabled, usable: extra.is_enabled && !reached && !blocked, used, limit, currency }
+  }
+  const spend = body?.spend
+  if (spend && typeof spend === 'object' && typeof spend.enabled === 'boolean') {
+    const amount = (v: any) => (typeof v?.amount_minor === 'number' ? v.amount_minor / 10 ** (typeof v.exponent === 'number' ? v.exponent : 2) : null)
+    const used = amount(spend.used)
+    const limit = amount(spend.limit)
+    const reached = limit !== null && used !== null && used >= limit
+    const currency = typeof spend.used?.currency === 'string' ? spend.used.currency : null
+    return { enabled: spend.enabled, usable: spend.enabled && !reached && !spend.disabled_reason, used, limit, currency }
+  }
+  return undefined
+}
+
+/** The usage endpoint's answer as the plugin keeps it (never a token). */
+export function readUsage(body: any): Pick<AccountUsage, 'fiveHour' | 'fiveHourResetsAt' | 'sevenDay' | 'sevenDayResetsAt' | 'locked' | 'modelQuotas' | 'credits'> {
+  const quotas = modelQuotas(body)
+  const pay = credits(body)
+  return {
+    fiveHour: typeof body.five_hour?.utilization === 'number' ? body.five_hour.utilization : null,
+    fiveHourResetsAt: time(body.five_hour?.resets_at),
+    sevenDay: typeof body.seven_day?.utilization === 'number' ? body.seven_day.utilization : null,
+    sevenDayResetsAt: time(body.seven_day?.resets_at),
+    ...lockedReason(body),
+    ...(quotas ? { modelQuotas: quotas } : {}),
+    ...(pay ? { credits: pay } : {})
+  }
+}
+
 export const realBackend: Backend = {
   onRenewal(sink) {
     renewalSink = sink
@@ -221,14 +278,6 @@ export const realBackend: Backend = {
       return { ...base, ...signIn, errorKind: 'http', error: tr(`usage endpoint returned ${response.status}`, `用量接口返回 ${response.status}`) }
     }
     const body: any = await response.json()
-    return {
-      ...base,
-      ...signIn,
-      fiveHour: typeof body.five_hour?.utilization === 'number' ? body.five_hour.utilization : null,
-      fiveHourResetsAt: time(body.five_hour?.resets_at),
-      sevenDay: typeof body.seven_day?.utilization === 'number' ? body.seven_day.utilization : null,
-      sevenDayResetsAt: time(body.seven_day?.resets_at),
-      ...lockedReason(body)
-    }
+    return { ...base, ...signIn, ...readUsage(body) }
   }
 }

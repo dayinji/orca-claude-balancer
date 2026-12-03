@@ -47,13 +47,25 @@ function numberRow(key: string, label: string, hint: string, value: number, min:
   return `<div class="row"><div class="rl"><span>${esc(label)}</span><small>${esc(hint)}</small></div><label class="num"><input type="number" inputmode="numeric" data-setting="${key}" min="${min}" max="${max}" step="1" value="${value}" aria-label="${esc(label)}"><span>${suffix}</span></label></div>`
 }
 
+/** "Sessions use Fable": the plugin cannot read which model a session runs, so the person says. */
+function fableRow(on: boolean): string {
+  const label = tr('Sessions use Fable', '要用 Fable')
+  const hint = tr(
+    'Only switch to accounts that can run Fable, and count its weekly quota. Usage credits only when no plan has Fable left.',
+    '只换到还能跑 Fable 的账号，并按 Fable 周额度评分；所有账号套餐 Fable 额度都用不了时才用用量额度。'
+  )
+  return `<div class="row"><div class="rl"><span>${esc(label)}</span><small>${esc(hint)}</small></div><button class="tg${on ? ' on' : ''}" role="switch" aria-checked="${on}" data-action="fable" data-on="${on ? 'false' : 'true'}" aria-label="${esc(label)}"><i></i></button></div>`
+}
+
 const n = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
 
 /** The settings page for the given setting values (missing ones read as their defaults). */
 /** Live miniatures for the Appearance section: one of the chosen style, one per tile. */
 export type Miniatures = { preview: string; thumbs: Partial<Record<StyleKey, string>> }
 
-export function renderSettings(values: Record<string, unknown>, minis?: Miniatures): string {
+/** `needFable` is the panel's own "Sessions use Fable" preference (kept in the plugin's storage, not
+ *  in Orca's settings), as the snapshot reports it. */
+export function renderSettings(values: Record<string, unknown>, minis?: Miniatures, needFable = true): string {
   const prefs = normalizePrefs(values)
   const minutes = n(values.refreshMinutes, 10)
   const choices = PAGE_REFRESH_CHOICES.includes(minutes) ? PAGE_REFRESH_CHOICES : [...PAGE_REFRESH_CHOICES, minutes].sort((a, b) => a - b)
@@ -75,6 +87,7 @@ export function renderSettings(values: Record<string, unknown>, minis?: Miniatur
     <p class="hint">${tr('Too often may be rate-limited; near the leave threshold the current account is still checked every minute.', '太频繁可能被限流；接近切走阈值时仍每分钟检查当前账号。')}</p></section>
   <section><h2>${tr('Switching', '切换')}</h2><div class="rows">
     ${toggleRow('autoSwitch', tr('Auto-switch', '自动切换'), tr('Master switch; off = suggestions only', '总开关；关闭后只给建议'), values.autoSwitch !== false)}
+    ${fableRow(needFable)}
     ${toggleRow('autoFailover', tr('Leave at once when it runs out', '额度用完时立即切换'), tr('At the leave threshold or when locked', '到切走阈值或被锁定时'), values.autoFailover !== false)}
     ${toggleRow('autoSelect', tr('Switch when clearly better', '有明显更好的账号时切换'), tr('When another account beats the switch gap', '别的账号评分高出切换门槛时'), values.autoSelect !== false)}
     ${numberRow('leaveFiveHour', tr('Leave threshold · 5h', '切走阈值 · 5h'), tr('Leave the current account here', '当前账号用到这里就切走'), n(values.leaveFiveHour, DEFAULT_RULES.leaveFiveHour), 1, 100)}
@@ -82,7 +95,7 @@ export function renderSettings(values: Record<string, unknown>, minis?: Miniatur
     ${numberRow('fiveHourSkip', tr('Candidate limit · 5h', '候选上限 · 5h'), tr('Never switch to an account above this', '超过的账号不会被选成新默认'), n(values.fiveHourSkip, DEFAULT_RULES.fiveHourSkip), 1, 100)}
     ${numberRow('sevenDaySkip', tr('Candidate limit · 7d', '候选上限 · 7d'), tr('Same, for the 7-day window', '7 天窗口同理'), n(values.sevenDaySkip, DEFAULT_RULES.sevenDaySkip), 1, 100)}
     ${numberRow('switchMarginPercent', tr('Switch gap', '切换门槛'), tr('How much better another account must score', '别的账号评分要高出多少'), n(values.switchMarginPercent, DEFAULT_RULES.switchMarginPercent), 0, 1000)}
-  </div><p class="hint">${tr('The same settings as Orca → Settings → Plugins → Claude Balancer.', '与 Orca 设置 → 插件 → Claude Balancer 中的设置相同。')}</p></section>
+  </div><p class="hint">${tr('The same settings as Orca → Settings → Plugins → Claude Balancer (“Sessions use Fable” is only here).', '与 Orca 设置 → 插件 → Claude Balancer 中的设置相同（「要用 Fable」只在这里）。')}</p></section>
   <p class="again"><button class="lnk" data-action="welcome-show">${tr('Show the welcome again', '重新显示欢迎页')}</button></p>
 </div>`
 }
