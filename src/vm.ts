@@ -4,22 +4,23 @@
 import { tr } from './i18n'
 import type { Snapshot, UsageRow } from './protocol'
 import {
+  activeRules,
   advice,
   clock,
   creditsSpent,
-  creditsUsable,
   DEFAULT_RULES,
   displayTeam,
   effectiveRules,
   exhaustedReason,
+  fableCandidate,
+  fableComesBack,
   fableOutlook,
+  fableOutReason,
   fableQuota,
-  fableSkip,
   fableState,
-  mayLeaveForCredits,
+  keepsFable,
   needsFable,
   pct,
-  quotaSkip,
   rulesLines,
   runsOnCredits,
   scoreDetail,
@@ -52,7 +53,7 @@ export type FableCell = {
   reset: string
   resetShort: string
   tone: Level
-  /** The value column: "37% · 21:00", "not in plan", "credits only" or "—". */
+  /** The value column: "37% · 21:00", "not in plan" or "—". */
   text: string
   state: FableState
 }
@@ -63,11 +64,7 @@ export function fableCell(row: UsageRow, rules: Rules, now: number): FableCell {
   const state: FableState = row.error ? 'unknown' : fableState(row)
   const blank = { used: null, left: null, reset: '', resetShort: '' }
   if (quota === undefined) return { ...blank, tone: 'none', text: '—', state }
-  if (quota === null) {
-    return creditsUsable(row)
-      ? { ...blank, tone: 'warn', text: tr('credits only', '只能用用量额度'), state }
-      : { ...blank, tone: 'full', text: tr('not in plan', '不能用'), state }
-  }
+  if (quota === null) return { ...blank, tone: 'full', text: tr('not in plan', '不能用'), state }
   const reset = clock(quota.resetsAt, now)
   const used = quota.used
   return {
@@ -81,73 +78,86 @@ export function fableCell(row: UsageRow, rules: Rules, now: number): FableCell {
   }
 }
 
-/** The account the panel recommends: the best candidate, except one that would pay for Fable with
- *  usage credits while the current account may not be left for it (the rules would not move). */
+/** The rules the snapshot's rows were judged by: as set, or without Fable while no account can run
+ *  it on plan quota (the worker ranks the rows the same way). */
+export function snapshotActiveRules(data: Snapshot): Rules {
+  return activeRules(data.rows, data.currentId, data.rules ?? DEFAULT_RULES)
+}
+
+/** The account the panel recommends: the best candidate (the rows come ranked, best first). */
 export function recommendedRow(data: Snapshot): UsageRow | null {
-  const rules = data.rules ?? DEFAULT_RULES
-  const best = data.rows.find((row) => !row.skip) ?? null
-  if (!best?.onCredits) return best
-  const current = data.rows.find((row) => row.id === data.currentId)
-  if (current && current.id !== best.id && !current.error && !mayLeaveForCredits(current, rules)) return null
-  return best
+  return data.rows.find((row) => !row.skip) ?? null
 }
 
 /** Why to move to the recommended account, in one clause. */
 export function suggestionReason(data: Snapshot, recommended: UsageRow, now: number): string {
   const rules = data.rules ?? DEFAULT_RULES
+  const active = snapshotActiveRules(data)
   const current = data.rows.find((row) => row.id === data.currentId) ?? null
-  const paying = recommended.onCredits
-    ? tr('; it pays for Fable with usage credits (real money)', '；它会用用量额度跑 Fable（花真钱）')
+  // Picked by 5h/7d alone while no plan has Fable left: say if Fable sessions there would cost money.
+  const paying = runsOnCredits(recommended, rules)
+    ? tr('; it has usage credits on, so Fable there costs real money', '；它开着用量额度，在它上面跑 Fable 会花真钱')
     : ''
   if (current?.skip) return tr(`current account: ${current.skip}${paying}`, `当前账号${current.skip}${paying}`)
-  if (recommended.onCredits) return tr('no plan Fable quota left anywhere; it pays with usage credits (real money)', '套餐 Fable 额度都用不了，它会用用量额度（花真钱）')
   const inTime = until(recommended.sevenDayResetsAt, now)
   const leftPct = pct(100 - (recommended.sevenDay ?? 0))
-  const quota = needsFable(rules) ? fableQuota(recommended) : undefined
+  const quota = needsFable(active) ? fableQuota(recommended) : undefined
   const fable = quota ? tr(`, Fable ${pct(100 - (quota.used ?? 0))} left`, `、Fable 剩 ${pct(100 - (quota.used ?? 0))}`) : ''
-  return tr(`resets in ${inTime} with ${leftPct} left${fable}; use it before it resets`, `${inTime}后重置、还剩 ${leftPct}${fable}，先用掉不浪费`)
+  return tr(`resets in ${inTime} with ${leftPct} left${fable}; use it before it resets${paying}`, `${inTime}后重置、还剩 ${leftPct}${fable}，先用掉不浪费${paying}`)
 }
 
-/** What the panel says when Fable narrows the choice: only paying accounts are left, or none can
- *  run Fable. Null otherwise (or when Fable is not needed). */
-export function fableNotice(data: Snapshot, now: number): { tone: 'warn' | 'full'; text: string } | null {
+/** What the panel says when Fable narrows the choice. 'out': no account can run Fable on its plan
+ *  quota, so switching goes by 5h/7d alone until one can (and, if the default account has usage
+ *  credits on, that Fable there costs real money). 'onlyCurrent': no other account can take Fable
+ *  sessions, so the current one keeps them up to its leave threshold. Null otherwise. */
+export type FableNotice = { kind: 'out' | 'onlyCurrent'; tone: 'warn' | 'full'; text: string }
+
+export function fableNotice(data: Snapshot, now: number): FableNotice | null {
   const rules = data.rules ?? DEFAULT_RULES
-  const outlook = fableOutlook(data.rows, rules)
+  const outlook = fableOutlook(data.rows, data.currentId, rules)
   const current = data.rows.find((row) => row.id === data.currentId)
-  if (outlook === 'credits') {
-    const stays =
-      current && !current.error && !runsOnCredits(current, rules) && !exhaustedReason(current, rules)
-        ? tr(' The current account still has plan Fable quota, so it stays until that runs out.', '当前账号还有套餐 Fable 额度，先接着用到用完。')
-        : ''
+  if (outlook === 'off') return null
+  if (outlook === 'ok') {
+    if (data.rows.some((row) => fableCandidate(row, rules)) || !current || !keepsFable(current, rules)) return null
     return {
+      kind: 'onlyCurrent',
       tone: 'warn',
       text: tr(
-        `No account can run Fable on its plan quota: only accounts with usage credits on are left (real money; most credits left first).${stays}`,
-        `所有账号都不能用套餐额度跑 Fable 了：只剩开着用量额度的账号（花真钱，本月剩得多的先用）。${stays}`
+        'No other account can run Fable right now, so the current one keeps going up to its leave threshold; after that, switching goes by 5h/7d alone until Fable comes back.',
+        '暂时没有别的账号能跑 Fable：当前账号先接着用到切走阈值，之后暂时只按 5h/7d 换号，等有账号的 Fable 恢复。'
       )
     }
   }
-  if (outlook === 'none') {
-    const resets = data.rows
-      .filter((row) => !row.error && !quotaSkip(row, rules) && fableSkip(row, rules))
-      .map((row) => fableQuota(row)?.resetsAt ?? null)
-      .filter((at): at is number => at !== null && at > now)
-    const back = resets.length ? clock(Math.min(...resets), now) : null
-    return {
-      tone: 'full',
-      text: tr(
-        `No account can run Fable: their plans have no Fable or its quota is used up, and usage credits are off or at their limit. Nothing switches${back ? `; the first Fable quota comes back ${back}` : ''}.`,
-        `没有能跑 Fable 的账号：套餐不含 Fable 或 Fable 额度已满，用量额度也没开或已到上限，所以不换号${back ? `；最早 ${back} 有 Fable 额度恢复` : ''}。`
-      )
-    }
+  const back = fableComesBack(data.rows, rules, now)
+  const when = back
+    ? tr(`; Fable comes back first on ${displayTeam(back.team)}, ${clock(back.at, now)}`, `；最早 ${clock(back.at, now)} ${displayTeam(back.team)} 恢复 Fable`)
+    : ''
+  const why = fableOutReason(data.rows, rules)
+  let text =
+    why === 'noPlan'
+      ? tr('No account’s plan has Fable, so switching goes by 5h/7d alone.', '所有账号的套餐都不含 Fable，只按 5h/7d 换号。')
+      : why === 'busy'
+        ? tr(
+            `No account can run Fable right now (used up, or over its 5h/7d candidate limit), so switching goes by 5h/7d alone for now${when}.`,
+            `暂时没有账号能跑 Fable（Fable 用完，或 5h/7d 超了候选上限），先只按 5h/7d 换号${when}。`
+          )
+        : tr(`Every account’s Fable is used up, so switching goes by 5h/7d alone for now${when}.`, `所有账号的 Fable 都用完了，暂时只按 5h/7d 换号${when}。`)
+  const pays = !!current && !current.error && runsOnCredits(current, rules)
+  if (pays) {
+    const name = displayTeam(current.team)
+    const spent = current.credits ? creditsSpent(current.credits) : '—'
+    text += tr(
+      ` Careful: the default account ${name} has usage credits on, so Fable sessions on it cost real money (${spent} this month). Anthropic charges them on its own; the plugin cannot stop it. To avoid paying, run those sessions on another model.`,
+      `注意：当前默认账号 ${name} 开着用量额度，在它上面跑 Fable 会花用量额度（真钱，本月 ${spent}）。这是 Anthropic 那边自动扣的，插件管不了；不想花钱，就先让会话换用别的模型。`
+    )
   }
-  return null
+  return { kind: 'out', tone: pays ? 'full' : 'warn', text }
 }
 
 /** The current account's Fable in a few words for summaries: "Fable 63% left", "no Fable", or ''. */
 export function currentFable(row: UsageRow, rules: Rules): string {
   if (row.error || !needsFable(rules)) return ''
-  if (runsOnCredits(row, rules)) return tr('Fable on usage credits', 'Fable 在用用量额度')
+  if (runsOnCredits(row, rules)) return tr('Fable would use usage credits', 'Fable 会花用量额度')
   const quota = fableQuota(row)
   if (quota === undefined) return ''
   if (quota === null) return tr('no Fable', '不能用 Fable')
@@ -191,9 +201,9 @@ export type AccountVM = {
   canSelect: boolean
   /** Its Fable weekly quota (the line under 7d). */
   fable: FableCell
-  /** Sessions need Fable and it cannot run it at all: shown as "Cannot use Fable", never recommended. */
+  /** The Fable rules are on and it cannot run Fable on its plan: shown as "Cannot use Fable", never recommended. */
   noFable: boolean
-  /** It would run Fable on usage credits (real money) if picked, or does now as the current default. */
+  /** The current default, and Fable sessions on it would be paid with usage credits (real money). */
   paying: boolean
   /** Usage credits spent this month ("$120.50 / $200") when they are on; null when off or unknown. */
   credits: string | null
@@ -211,8 +221,8 @@ export type ViewModel = {
   current: { name: string; f5: number | null; f7: number | null; left7: number | null; system: boolean; error: string | null; fable: string } | null
   suggestion: { id: string; name: string; in7: string; left7: number; reason: string } | null
   allFull: boolean
-  /** Fable narrows the choice (only paying accounts, or none can run it): what to say, or null. */
-  fableNotice: { tone: 'warn' | 'full'; text: string } | null
+  /** Fable narrows the choice (none can run it on plan quota, or only the current one): what to say, or null. */
+  fableNotice: FableNotice | null
   /** Whether sessions need Fable (the settings page's preference). */
   needFable: boolean
   accounts: AccountVM[]
@@ -256,17 +266,19 @@ export function labels() {
     lastSwitch: tr('Last automatic switch', '上次自动切换'),
     pollingNote: tr('near the leave threshold, checking every minute', '当前账号接近切走阈值，每分钟检查'),
     noFable: tr('Cannot use Fable', '不能用 Fable'),
-    paying: tr('Usage credits', '用量额度')
+    paying: tr('Fable on usage credits', 'Fable 花用量额度')
   }
 }
 
-function accountVM(row: UsageRow, data: Snapshot, recommendedId: string | null, now: number, state: { refreshing: boolean }): AccountVM {
+function accountVM(row: UsageRow, data: Snapshot, recommendedId: string | null, now: number, state: { refreshing: boolean; active: Rules }): AccountVM {
   const rules = data.rules ?? DEFAULT_RULES
+  const { active } = state
   const current = row.id === data.currentId
   const recommended = row.id === recommendedId
   const known = !row.error && row.sevenDay !== null
   const skipped = row.skip !== null && !row.error
-  const keepsGoing = current && skipped && !row.locked && !exhaustedReason(row, rules)
+  const keepsGoing = current && skipped && !row.locked && !exhaustedReason(row, active)
+  const paying = !row.error && current && runsOnCredits(row, rules)
   const over = skipped && !row.locked ? row.skip : null
   const locked = row.locked ?? null
   const inTime = until(row.sevenDayResetsAt, now)
@@ -294,21 +306,22 @@ function accountVM(row: UsageRow, data: Snapshot, recommendedId: string | null, 
     stale: row.stale ?? null,
     tone5: level(row.error ? null : row.fiveHour, !row.error && (row.fiveHour ?? 0) >= rules.fiveHourSkip),
     tone7: level(known ? row.sevenDay : null, !!locked || (known && (row.sevenDay ?? 0) >= rules.sevenDaySkip)),
-    advice: advice(row, recommended, now, rules, current),
-    detail: scoreDetail(row, now, rules),
+    advice: advice(row, recommended, now, active, current, paying),
+    detail: scoreDetail(row, now, active),
     canSelect: !current && !skipped && !row.error && !state.refreshing,
     fable: fableCell(row, rules, now),
-    noFable: !row.error && needsFable(rules) && fableState(row) === 'none',
-    paying: !row.error && (row.onCredits === true || (current && runsOnCredits(row, rules))),
+    noFable: !row.error && needsFable(active) && fableState(row) === 'none',
+    paying,
     credits: !row.error && row.credits?.enabled ? creditsSpent(row.credits) : null
   }
 }
 
 export function buildVM(data: Snapshot, state: { busy: boolean; message: string | null }, now: number): ViewModel {
   const rules = data.rules ?? DEFAULT_RULES
+  const active = snapshotActiveRules(data)
   const recommended = recommendedRow(data)
   const notice = fableNotice(data, now)
-  const accounts = data.rows.map((row) => accountVM(row, data, recommended?.id ?? null, now, { refreshing: data.refreshing }))
+  const accounts = data.rows.map((row) => accountVM(row, data, recommended?.id ?? null, now, { refreshing: data.refreshing, active }))
   const known = data.rows.filter((row) => !row.error && row.sevenDay !== null)
   const left = known.reduce((sum, row) => sum + Math.max(0, 100 - (row.sevenDay ?? 0)), 0)
   const currentRow = data.rows.find((row) => row.id === data.currentId) ?? null
@@ -324,7 +337,9 @@ export function buildVM(data: Snapshot, state: { busy: boolean; message: string 
   }
   const labelSet = labels()
   // The styles say allFull in one line; with Fable that line explains why nothing can take over.
-  if (notice && !recommended) labelSet.allFull = notice.text
+  if (notice && !recommended) {
+    labelSet.allFull = notice.kind === 'out' ? `${notice.text} ${tr('Every account is over its limit or has no data, too.', '另外，所有账号都满了或暂无数据。')}` : notice.text
+  }
   const leave = effectiveRules(rules)
   return {
     busy: state.busy || data.refreshing,

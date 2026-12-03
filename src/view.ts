@@ -5,7 +5,7 @@ import { DEFAULT_PREFS, type MenuPrefs } from './prefs'
 import { GEAR_CSS, gearButton } from './settings-view'
 import type { Snapshot, UsageRow } from './protocol'
 import { SKIN_CSS, SKINS } from './skins'
-import { buildVM, currentFable, fableCell, fableNotice, recommendedRow, suggestionReason } from './vm'
+import { buildVM, currentFable, fableCell, fableNotice, recommendedRow, snapshotActiveRules, suggestionReason } from './vm'
 import {
   advice,
   clock,
@@ -25,7 +25,8 @@ import {
   signInLeft,
   signInsExpiringSoon,
   until,
-  weekElapsed
+  weekElapsed,
+  type Rules
 } from './scoring'
 
 export type ViewState = { busy: boolean; message: string | null }
@@ -77,24 +78,24 @@ function selectButton(id: string, data: Snapshot): string {
   return `<button class="link" data-action="select" data-id="${escapeHtml(id)}"${data.refreshing ? ' disabled' : ''}>${tr('Set as default', '设为默认')}</button>`
 }
 
-function card(row: UsageRow, data: Snapshot, recommendedId: string | null, now: number): string {
+function card(row: UsageRow, data: Snapshot, recommendedId: string | null, now: number, active: Rules): string {
   const rules = data.rules ?? DEFAULT_RULES
   const current = row.id === data.currentId
   const recommended = row.id === recommendedId
   const skipped = row.skip !== null && !row.error
   // Over the candidate limit but still under the leave threshold: the current default keeps going.
-  const keepsGoing = current && skipped && !row.locked && !exhaustedReason(row, rules)
+  const keepsGoing = current && skipped && !row.locked && !exhaustedReason(row, active)
   const leave = effectiveRules(rules).leaveFiveHour
   const fableLeave = effectiveRules(rules).leaveSevenDay
-  const fableOnly = skipped && !quotaSkip(row, rules)
+  const fableOnly = skipped && !quotaSkip(row, active)
   const overTitle = `${row.skip}: ${tr('over the candidate limit, so it will not be picked as the new default', '超过候选上限，不会被选成新默认')}${keepsGoing ? (fableOnly ? tr(`; the current default keeps going until Fable reaches ${fableLeave}%`, `；当前账号继续用到切走阈值 Fable ${fableLeave}%`) : tr(`; the current default keeps going until 5h reaches ${leave}%`, `；当前账号继续用到切走阈值 5h ${leave}%`)) : ''}`
-  // Sessions need Fable and this account cannot run it at all: say that rather than "over limit".
+  // The Fable rules are on and this account cannot run it: say that rather than "over limit".
   const state = row.error ? 'unknown' : fableState(row)
-  const noFable = needsFable(rules) && state === 'none'
-  const paying = !row.error && (row.onCredits === true || (current && runsOnCredits(row, rules)))
+  const noFable = needsFable(active) && state === 'none'
+  const paying = !row.error && current && runsOnCredits(row, rules)
   const creditsTitle = tr(
-    'Usage credits: real money that pays once plan quota runs out. For Fable the plugin uses them only when no account can run Fable on its plan quota.',
-    '用量额度：套餐额度用完后花真钱继续用。插件只在所有账号都不能用套餐额度跑 Fable 时才会用它。'
+    'Usage credits: real money that pays once plan quota runs out. The plugin never switches to an account to use them; on the default account Anthropic charges them on its own.',
+    '用量额度：套餐额度用完后花真钱继续用。插件不会为了用它而换号；默认账号上的扣费是 Anthropic 自动进行的，插件管不了。'
   )
   const tags = [
     current ? `<span class="tag current">✓ ${tr('Current default', '当前默认')}</span>` : '',
@@ -109,7 +110,7 @@ function card(row: UsageRow, data: Snapshot, recommendedId: string | null, now: 
     row.stale ? `<span class="tag stale">${tr('Old data', '旧数据')}</span>` : ''
   ].join('')
   const inTime = until(row.sevenDayResetsAt, now)
-  const detail = scoreDetail(row, now, rules)
+  const detail = scoreDetail(row, now, active)
   const fable = fableCell(row, rules, now)
   const elapsed = weekElapsed(row, now)
   const meters = row.error
@@ -138,7 +139,7 @@ function card(row: UsageRow, data: Snapshot, recommendedId: string | null, now: 
     <div class="meters">${meters || `<p class="muted">${escapeHtml(row.error ?? '')}</p>`}</div>
   </div>
   <footer>
-    <p class="verdict ${verdictTone}">${escapeHtml(advice(row, recommended, now, rules, current))}</p>
+    <p class="verdict ${verdictTone}">${escapeHtml(advice(row, recommended, now, active, current, paying))}</p>
     ${action}
   </footer>
 </article>`
@@ -164,10 +165,11 @@ function summary(data: Snapshot, recommended: UsageRow | null, now: number): str
   const notice = fableNotice(data, now)
   let suggestion = notice ? `<p class="suggest fable ${notice.tone}"><span class="dot ${notice.tone}"></span><span>${escapeHtml(notice.text)}</span></p>` : ''
   if (!recommended) {
-    if (!notice) suggestion = `<p class="suggest full"><span class="dot full"></span>${tr('Every account is over its limit or has no data', '所有账号都满了或暂无数据')}</p>`
+    // "Only the current one runs Fable" already says why nobody is suggested; "Fable is out" does not.
+    if (notice?.kind !== 'onlyCurrent') suggestion += `<p class="suggest full"><span class="dot full"></span>${tr('Every account is over its limit or has no data', '所有账号都满了或暂无数据')}</p>`
   } else if (recommended.id !== data.currentId) {
     const reason = suggestionReason(data, recommended, now)
-    suggestion += `<p class="suggest"><span class="dot ${recommended.onCredits ? 'warn' : 'good'}"></span>${tr('Suggest switching to', '建议换到')} <b>${escapeHtml(displayTeam(recommended.team))}</b><span class="muted"> · ${escapeHtml(reason)}</span>${selectButton(recommended.id, data)}</p>`
+    suggestion += `<p class="suggest"><span class="dot good"></span>${tr('Suggest switching to', '建议换到')} <b>${escapeHtml(displayTeam(recommended.team))}</b><span class="muted"> · ${escapeHtml(reason)}</span>${selectButton(recommended.id, data)}</p>`
   }
   return `<section class="hero">
   <div class="hero-main">
@@ -414,7 +416,7 @@ function renderClassic(data: Snapshot | null, state: ViewState, now: number): st
   const footer = `${failover}<p class="foot muted">${data.lastDecision ? `${escapeHtml(data.lastDecision)} · ` : ''}${updated}${polling}</p>${howItWorks(data)}`
   const welcome = showsWelcome(data) ? welcomeCard(data, working) : ''
   return `${head}${welcome}${error}${message}${notes}${summary(data, recommended, now)}
-<div class="grid">${data.rows.map((row) => card(row, data, recommended?.id ?? null, now)).join('')}</div>
+<div class="grid">${data.rows.map((row) => card(row, data, recommended?.id ?? null, now, snapshotActiveRules(data))).join('')}</div>
 ${footer}`
 }
 

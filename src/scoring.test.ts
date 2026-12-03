@@ -1,11 +1,14 @@
 import { assert, test } from 'orca/testing'
 import {
+  activeRules,
   compactTooltip,
   DEFAULT_RULES,
   decide,
   effectiveRules,
   exhaustedReason,
+  fableComesBack,
   fableOutlook,
+  fableOutReason,
   fableQuota,
   fableState,
   failover,
@@ -167,7 +170,7 @@ test('Fable is told by its model name, and a plan without it is not a candidate'
   assert.equal(fableQuota(without), null)
   assert.equal(fableQuota({}), undefined, 'no limits listed: unknown')
   assert.equal(fableState(without), 'none')
-  assert.equal(fableState({ ...without, credits: paying(10) }), 'credits')
+  assert.equal(fableState({ ...without, credits: paying(10) } as AccountUsage), 'none', 'usage credits do not count')
   assert.equal(fableState(with57), 'plan')
   assert.equal(pickBest([without, with57], DEFAULT_RULES, NOW)?.id, 'with')
   assert.equal(rank([without, with57], DEFAULT_RULES, NOW).find((r) => r.id === 'without')?.skip, '不能用 Fable')
@@ -207,39 +210,114 @@ test('the Fable quota uses the 7d candidate limit and leave threshold', () => {
   assert.equal(failover([fab('cur', 100), fab('b', 30)], 'cur', DEFAULT_RULES, NOW)?.switchTo?.id, 'b')
 })
 
-test('usage credits only when no account can run Fable on plan quota, most credits left first', () => {
+test('usage credits never make an account a Fable candidate', () => {
   const platform = fab('platform', 100, { credits: paying(120.5) })
   const research = fab('research', 100, { credits: paying(35.2) })
   const free = fab('free', 40)
-  // While any account has plan Fable quota, credits accounts are not candidates.
+  // While an account has plan Fable quota, only it is a candidate.
   assert.equal(pickBest([platform, research, free], DEFAULT_RULES, NOW)?.id, 'free')
-  assert.equal(fableOutlook(rank([platform, research, free], DEFAULT_RULES, NOW), DEFAULT_RULES), 'ok')
-  // Every plan is out: fall back to credits, the one with more left first.
-  const noPlan = fab('ext5', null, {}, 15)
-  const ranked = rank([platform, research, noPlan], DEFAULT_RULES, NOW)
-  assert.deepEqual(ranked.filter((r) => !r.skip).map((r) => [r.id, r.onCredits]), [['research', true], ['platform', true]])
-  assert.equal(fableOutlook(ranked, DEFAULT_RULES), 'credits')
-  // An account that cannot run Fable at all moves to the paying one...
-  assert.equal(failover([platform, research, noPlan], 'ext5', DEFAULT_RULES, NOW)?.switchTo?.id, 'research')
-  // ...but a paying account is not left for another paying one.
-  const paid = failover([platform, research, noPlan], 'platform', DEFAULT_RULES, NOW)
-  assert.equal(paid?.reason, 'Fable 已用满，只能用用量额度付费')
-  assert.equal(paid?.switchTo, null)
-  // Nor is one that still runs Fable on its plan (over the candidate limit, under the leave threshold).
-  assert.equal(decide([fab('cur', 96), research], 'cur', DEFAULT_RULES, NOW).switchTo, null)
-  // A credits account at its monthly limit cannot pay.
-  const capped = fab('capped', 100, { credits: paying(200) })
-  assert.equal(pickBest([capped, noPlan], DEFAULT_RULES, NOW), null)
+  assert.equal(fableOutlook([platform, research, free], 'platform', DEFAULT_RULES), 'ok')
+  // A plan without Fable but with credits on is not a candidate either, and cannot "run Fable".
+  const paysOnly = fab('paysOnly', null, { credits: paying(10) })
+  assert.equal(rank([paysOnly, free], DEFAULT_RULES, NOW).find((r) => r.id === 'paysOnly')?.skip, '不能用 Fable')
+  assert.equal(exhaustedReason(paysOnly), '不能用 Fable（套餐不含 Fable）')
+  assert.equal(failover([paysOnly, free], 'paysOnly', DEFAULT_RULES, NOW)?.switchTo?.id, 'free')
 })
 
-test('with no account able to run Fable nothing switches, and the reason says so', () => {
-  const rows = [fab('cur', null, {}, 15), fab('a', 100), fab('b', null)]
+test('no account can run Fable and none has usage credits: 5h at 95% still moves to the best by 5h/7d', () => {
+  // The 1.3.8 hole: every account was skipped, so failover found nobody and the session stayed stuck.
+  const rows = [
+    fab('cur', null, { fiveHour: 95 }, 30, 60),
+    fab('a', 100, {}, 60, 150), // 0.27/h
+    fab('b', 100, {}, 40, 20), // 3/h: the best by 7d
+    fab('c', 100, { fiveHour: 85 }, 0, 10) // over the 5h candidate limit
+  ]
+  assert.equal(fableOutlook(rows, 'cur', DEFAULT_RULES), 'out')
+  assert.equal(activeRules(rows, 'cur', DEFAULT_RULES).needFable, false)
   const out = failover(rows, 'cur', DEFAULT_RULES, NOW)
-  assert.equal(out?.switchTo, null)
-  assert.equal(decide(rows, 'cur', DEFAULT_RULES, NOW).reason, '没有能跑 Fable 的账号')
-  assert.equal(fableOutlook(rank(rows, DEFAULT_RULES, NOW), DEFAULT_RULES), 'none')
-  // Every account over 5h is the old "all full", not a Fable problem.
-  assert.equal(fableOutlook(rank([fab('x', 10, { fiveHour: 90 })], DEFAULT_RULES, NOW), DEFAULT_RULES), 'full')
+  assert.equal(out?.reason, '5h 已用 95%（切走阈值 95%）')
+  assert.equal(out?.switchTo?.id, 'b')
+  // 7d used up moves too.
+  assert.equal(failover([fab('cur', 100, {}, 100), fab('a', 100)], 'cur', DEFAULT_RULES, NOW)?.switchTo?.id, 'a')
+})
+
+test('with no plan Fable left the rules are those of Fable off, and Fable is no reason to leave', () => {
+  const rows = [fab('cur', null, {}, 50, 50), fab('a', 100, {}, 45, 50), fab('b', 100, {}, 10, 20)]
+  // Not "cannot run Fable" (no failover), only the 5h/7d numbers and the score gap count.
+  assert.equal(failover(rows, 'cur', DEFAULT_RULES, NOW), null)
+  assert.equal(decide(rows.slice(0, 2), 'cur', DEFAULT_RULES, NOW).switchTo, null, 'a is no 30% better')
+  assert.equal(decide(rows, 'cur', DEFAULT_RULES, NOW).switchTo?.id, 'b', 'b is 4.5/h against 1/h')
+  for (const id of ['cur', 'a', 'b']) {
+    assert.equal(decide(rows, id, DEFAULT_RULES, NOW).switchTo?.id ?? id, decide(rows, id, NO_FABLE, NOW).switchTo?.id ?? id, `as with Fable off, from ${id}`)
+  }
+  assert.deepEqual(
+    rank(rows, activeRules(rows, 'cur', DEFAULT_RULES), NOW).map((r) => [r.id, r.skip, r.score.toFixed(2)]),
+    rank(rows, NO_FABLE, NOW).map((r) => [r.id, r.skip, r.score.toFixed(2)])
+  )
+  // The current account over 5h 80% but under 95% stays, as always.
+  assert.equal(decide([fab('cur', 100, { fiveHour: 88 }, 50, 50), fab('a', 100, {}, 45, 50)], 'cur', DEFAULT_RULES, NOW).switchTo, null)
+})
+
+test('every plan out of Fable and some accounts with usage credits on: picked by 5h/7d, never for the credits', () => {
+  const rows = [
+    fab('ext5', null, { fiveHour: 96 }, 15),
+    fab('platform', 100, { credits: paying(20) }, 70, 50), // credits on, 7d 0.6/h
+    fab('research', 100, { credits: paying(35.2) }, 90, 50), // credits on, 7d 0.2/h
+    fab('ext1', 100, {}, 20, 50) // no credits, 7d 1.6/h: the best
+  ]
+  assert.equal(fableOutlook(rows, 'ext5', DEFAULT_RULES), 'out')
+  assert.equal(failover(rows, 'ext5', DEFAULT_RULES, NOW)?.switchTo?.id, 'ext1')
+  // Sitting on a paying account is no reason to move either: only the score gap is.
+  const onPlatform = [fab('platform', 100, { credits: paying(20) }, 40, 50), fab('ext1', 100, {}, 35, 50)]
+  assert.equal(failover(onPlatform, 'platform', DEFAULT_RULES, NOW), null)
+  assert.equal(decide(onPlatform, 'platform', DEFAULT_RULES, NOW).switchTo, null)
+})
+
+test('once an account gets Fable back, the Fable rules return, without switching back and forth', () => {
+  const cur = fab('cur', null, {}, 50, 50)
+  const later = fab('later', 100, {}, 60, 50) // its Fable resets in 50h
+  // The best by 7d, but out of Fable until later than "later".
+  const fresh = fab('fresh', 100, { modelQuotas: [{ model: 'Fable', used: 100, resetsAt: NOW + 100 * H }] }, 10, 20)
+  const before = [cur, later, fresh]
+  assert.equal(fableOutlook(before, 'cur', DEFAULT_RULES), 'out')
+  assert.deepEqual(fableComesBack(before, DEFAULT_RULES, NOW), { at: NOW + 50 * H, team: 'later' })
+  assert.equal(fableOutReason(before, DEFAULT_RULES), 'used')
+  // Its Fable reset: the next refresh is under the Fable rules again, so the account without Fable is left.
+  const reset = { ...later, modelQuotas: [{ model: 'Fable', used: 0, resetsAt: NOW + 168 * H }] }
+  const after = [cur, reset, fresh]
+  assert.equal(fableOutlook(after, 'cur', DEFAULT_RULES), 'ok')
+  const out = failover(after, 'cur', DEFAULT_RULES, NOW)
+  assert.equal(out?.reason, '不能用 Fable（套餐不含 Fable）')
+  assert.equal(out?.switchTo?.id, 'later')
+  // On it, nothing pulls it back, though "fresh" has the better 7d score.
+  assert.equal(failover(after, 'later', DEFAULT_RULES, NOW), null)
+  assert.equal(decide(after, 'later', DEFAULT_RULES, NOW).switchTo, null)
+  // Its 5h over the candidate limit: it still runs Fable, so it keeps the Fable sessions...
+  const busy = [cur, { ...reset, fiveHour: 88 }, fresh]
+  assert.equal(fableOutlook(busy, 'later', DEFAULT_RULES), 'ok')
+  assert.equal(decide(busy, 'later', DEFAULT_RULES, NOW).switchTo, null)
+  assert.equal(decide(busy, 'later', DEFAULT_RULES, NOW).reason, '没有别的账号能跑 Fable，留在当前账号')
+  // ...up to its leave threshold; then 5h/7d alone pick the next one.
+  const spent = [cur, { ...reset, fiveHour: 95 }, fresh]
+  assert.equal(fableOutlook(spent, 'later', DEFAULT_RULES), 'out')
+  assert.equal(failover(spent, 'later', DEFAULT_RULES, NOW)?.switchTo?.id, 'fresh')
+})
+
+test('says why no account can run Fable and which comes back first', () => {
+  const now = NOW
+  // Fable left, but over the 5h candidate limit: back when its 5h resets (in 1h).
+  const busy = [fab('a', 30, { fiveHour: 85 }), fab('b', 100)]
+  assert.equal(fableOutlook(busy, 'b', DEFAULT_RULES), 'out')
+  assert.equal(fableOutReason(busy, DEFAULT_RULES), 'busy')
+  assert.deepEqual(fableComesBack(busy, DEFAULT_RULES, now), { at: NOW + H, team: 'a' })
+  // Fable and 5h both out: back when the later of the two resets.
+  assert.deepEqual(fableComesBack([fab('a', 100, { fiveHour: 85 }, 40, 30)], DEFAULT_RULES, now), { at: NOW + 30 * H, team: 'a' })
+  // No plan has Fable at all.
+  assert.equal(fableOutReason([fab('a', null), fab('b', null)], DEFAULT_RULES), 'noPlan')
+  assert.equal(fableComesBack([fab('a', null)], DEFAULT_RULES, now), null)
+  // Unknown (no limits listed) counts as able, as before.
+  assert.equal(fableOutlook([acct('old', 0, 10, 10), fab('b', 100)], 'b', DEFAULT_RULES), 'ok')
+  assert.equal(fableOutlook([fab('b', 100)], 'b', NO_FABLE), 'off')
 })
 
 test('polls every minute from 5 points below the Fable leave threshold', () => {
@@ -267,12 +345,14 @@ test('the status bar tooltip carries Fable for eight long names within 256 chara
   assert.ok(!compactTooltip(rows, 'id1', NO_FABLE, NOW, '').includes('Fable'))
 })
 
-test('the rules name Fable and usage credits when Fable is needed', () => {
+test('the rules name Fable and what happens once no plan has it left', () => {
   const lines = rulesLines(DEFAULT_RULES)
   assert.equal(lines.length, 4)
   assert.match(lines[0], /要用 Fable 时，还得有 Fable 周额度且 Fable < 95%/)
-  assert.match(lines[1], /Fable 用满、套餐不含 Fable 或被锁定时立即切走（5h 85%、Fable 95% 起每分钟检查）/)
-  assert.match(lines[3], /用量额度：只有所有账号都不能用套餐额度跑 Fable 时/)
+  assert.match(lines[1], /7d 用满或被锁定时立即切走；Fable 用满或套餐不含 Fable 时，只要还有别的账号能跑 Fable，也立即切走（5h 85%、Fable 95% 起每分钟检查）/)
+  assert.match(lines[3], /所有账号 Fable 都用完时：没有账号能用套餐 Fable 了，就暂时按「要用 Fable」关掉时的规则走，只看 5h\/7d 换号/)
+  assert.match(lines[3], /插件不会为了用它而换号/)
+  assert.ok(!/退到开着用量额度/.test(lines.join('')))
   assert.equal(rulesLines(NO_FABLE).length, 3)
   assert.ok(!rulesLines(NO_FABLE).join('').includes('Fable'))
 })

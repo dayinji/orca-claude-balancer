@@ -3,6 +3,7 @@ import type { Snapshot } from './protocol'
 import { escapeHtml, level, renderPanel } from './view'
 import { renderSettings } from './settings-view'
 import { setLang } from './i18n'
+import { activeRules, DEFAULT_RULES, rank, type AccountUsage } from './scoring'
 
 // Most cases read the Chinese UI; the English cases switch to 'en' and back.
 setLang('zh')
@@ -217,51 +218,67 @@ test('every card has a Fable line under 7d; a plan without Fable says it cannot 
   assert.match(cardA, /<span class="tag full"[^>]*>不能用 Fable<\/span>/)
   assert.ok(!/超候选上限<\/span>/.test(cardA.slice(0, cardA.indexOf('</article>'))), 'says why, not just "over limit"')
   assert.match(cardA, /<span class="meter-value">不能用<\/span>/)
-  assert.match(cardA, /不能用 Fable：套餐不含 Fable，也没开用量额度/)
+  assert.match(cardA, /不能用 Fable：套餐不含 Fable</)
   assert.match(html, /现在用 <b>Extended 5<\/b>[^<]*<span class="muted">[^<]*· 不能用 Fable/)
   assert.match(html, /建议换到 <b>Extended 2<\/b><span class="muted"> · 当前账号不能用 Fable/)
 })
 
-test('usage credits show what they spent, and are offered only once no plan has Fable left', () => {
-  const rows = [
-    { ...fableRow('e', 'Platform', 100, { credits: credits(120.5) }), score: 0, skip: null, onCredits: true },
-    { ...fableRow('x', 'Claude Extended 5', null), score: 0, skip: '不能用 Fable' }
-  ]
-  const html = renderPanel(fableSnap(rows, 'x'), idle, NOW)
-  assert.match(html, /所有账号都不能用套餐额度跑 Fable 了：只剩开着用量额度的账号（花真钱/)
-  assert.match(html, /<span class="tag credits warn"[^>]*>用量额度付费 \$120\.50 \/ \$200<\/span>/)
-  assert.match(html, /建议换到 <b>Platform<\/b><span class="muted"> · 当前账号不能用 Fable；它会用用量额度跑 Fable（花真钱）/)
-  // While the current account still runs Fable on its plan, the paying one is not suggested.
-  const kept = renderPanel(
-    fableSnap([rows[0], { ...fableRow('c', 'Team C', 96), skip: 'Fable 已用 96%' }], 'c'),
-    idle,
-    NOW
-  )
-  assert.ok(!kept.includes('建议换到'))
-  assert.ok(!kept.includes('★ 推荐'))
-  assert.match(kept, /当前账号还有套餐 Fable 额度，先接着用到用完/)
-  assert.match(kept, /Fable 已超候选上限，继续用到 Fable 100% 再切走/)
-  // An account with credits on but plan quota left just shows its spend.
-  const plain = renderPanel(fableSnap([{ ...fableRow('p', 'Product', 0, { credits: credits(0) }) }], 'p'), idle, NOW)
-  assert.match(plain, /<span class="tag credits"[^>]*>用量额度 \$0 \/ \$200<\/span>/)
-})
+/** The snapshot the worker would publish: rows ranked by the rules that apply right now. */
+const judged = (rows: AccountUsage[], currentId: string): Snapshot => fableSnap(rank(rows, activeRules(rows, currentId, DEFAULT_RULES), NOW), currentId)
 
-test('with no account able to run Fable the panel says why and that nothing switches', () => {
-  const rows = [
-    { ...fableRow('x', 'Claude Extended 5', null), skip: '不能用 Fable' },
-    { ...fableRow('y', 'Team Y', 100), skip: 'Fable 已用 100%' }
-  ]
-  const html = renderPanel(fableSnap(rows, 'x'), idle, NOW)
-  assert.match(html, /没有能跑 Fable 的账号：套餐不含 Fable 或 Fable 额度已满，用量额度也没开或已到上限，所以不换号；最早 [^<]*\d\d:\d\d 有 Fable 额度恢复/)
+test('with every plan out of Fable the panel says switching goes by 5h/7d, and when Fable comes back', () => {
+  const html = renderPanel(judged([fableRow('x', 'Claude Extended 5', null), fableRow('y', 'Team Y', 100)], 'x'), idle, NOW)
+  assert.match(html, /所有账号的 Fable 都用完了，暂时只按 5h\/7d 换号；最早 [^<；]*\d\d:\d\d Team Y 恢复 Fable。/)
   assert.ok(!html.includes('所有账号都满了或暂无数据'))
-  assert.match(html, /Fable 额度已满，[^<]*\d\d:\d\d 重置/)
+  assert.ok(!/<span class="tag full"[^>]*>不能用 Fable/.test(html), 'no account is singled out: none can run Fable')
+  assert.ok(!html.includes('超候选上限</span>'))
+  // Cards keep their Fable line; the advice and score are the 5h/7d ones.
+  assert.match(html, /<span class="meter-label">Fable<\/span>[\s\S]*?<span class="meter-value">100% · /)
+  assert.match(html, /评分 2\.00 = 7d 剩余 60% ÷ 1天6小时/)
+  assert.ok(!html.includes('注意：当前默认账号'), 'no usage credits anywhere: no money warning')
+  setLang('en')
+  try {
+    const en = renderPanel(judged([fableRow('x', 'Claude Extended 5', null), fableRow('y', 'Team Y', 100)], 'x'), idle, NOW)
+    assert.match(en, /Every account’s Fable is used up, so switching goes by 5h\/7d alone for now; Fable comes back first on Team Y, [^.<]*\d\d:\d\d\./)
+  } finally {
+    setLang('zh')
+  }
 })
 
-test('the rules explain the Fable score and the usage-credits fallback, in English too', () => {
+test('usage credits: shown with their spend, never a reason to suggest an account, and a warning when the default pays', () => {
+  // The default has usage credits on and every plan is out of Fable: Fable sessions there cost money.
+  const out = [fableRow('e', 'Platform', 100, { credits: credits(120.5) }), fableRow('x', 'Claude Extended 5', null, { sevenDay: 30 })]
+  const html = renderPanel(judged(out, 'e'), idle, NOW)
+  assert.match(html, /所有账号的 Fable 都用完了，暂时只按 5h\/7d 换号；最早 [^<；]*\d\d:\d\d Platform 恢复 Fable。注意：当前默认账号 Platform 开着用量额度，在它上面跑 Fable 会花用量额度（真钱，本月 \$120\.50 \/ \$200）。这是 Anthropic 那边自动扣的，插件管不了/)
+  assert.match(html, /<p class="suggest fable full">/, 'shown as an alert')
+  assert.match(html, /<span class="tag credits warn"[^>]*>用量额度付费 \$120\.50 \/ \$200<\/span>/)
+  assert.match(html, /在这里跑 Fable 会花用量额度（真钱）：本月 \$120\.50 \/ \$200/)
+  // From the account without credits, the one with credits is suggested only by its 5h/7d, and says what Fable would cost there.
+  const better = [fableRow('e', 'Platform', 100, { credits: credits(120.5), sevenDay: 10 }), fableRow('x', 'Claude Extended 5', null, { sevenDay: 60 })]
+  const from = renderPanel(judged(better, 'x'), idle, NOW)
+  assert.match(from, /建议换到 <b>Platform<\/b><span class="muted"> · [^<]*先用掉不浪费；它开着用量额度，在它上面跑 Fable 会花真钱/)
+  assert.ok(!from.includes('注意：当前默认账号'), 'the default itself does not pay')
+  // An account with credits on but plan Fable left just shows its spend.
+  const plain = renderPanel(judged([fableRow('p', 'Product', 0, { credits: credits(0) })], 'p'), idle, NOW)
+  assert.match(plain, /<span class="tag credits"[^>]*>用量额度 \$0 \/ \$200<\/span>/)
+  assert.ok(!plain.includes('注意：当前默认账号') && !plain.includes('tag credits warn'))
+})
+
+test('while only the current account can run Fable, it keeps going and the panel says why nothing is suggested', () => {
+  const rows = [fableRow('c', 'Team C', 96), fableRow('x', 'Claude Extended 5', null, { sevenDay: 5 })]
+  const html = renderPanel(judged(rows, 'c'), idle, NOW)
+  assert.match(html, /暂时没有别的账号能跑 Fable：当前账号先接着用到切走阈值，之后暂时只按 5h\/7d 换号/)
+  assert.ok(!html.includes('建议换到'))
+  assert.ok(!html.includes('所有账号都满了或暂无数据'))
+  assert.match(html, /Fable 已超候选上限，继续用到 Fable 100% 再切走/)
+})
+
+test('the rules explain the Fable score and the 5h/7d fallback, in English too', () => {
   const data = fableSnap([fableRow('b', 'B', 10)], 'b')
   let html = renderPanel(data, idle, NOW)
   assert.match(html, /评分 = 7 天额度剩余 ÷ 距重置小时数，Fable 周额度也这样算一个，取小的那个/)
-  assert.match(html, /用量额度：只有所有账号都不能用套餐额度跑 Fable 时，才退到开着用量额度/)
+  assert.match(html, /所有账号 Fable 都用完时：没有账号能用套餐 Fable 了，就暂时按「要用 Fable」关掉时的规则走，只看 5h\/7d 换号/)
+  assert.ok(!html.includes('退到开着用量额度'))
   setLang('en')
   try {
     html = renderPanel(fableSnap([fableRow('b', 'B', 10), { ...fableRow('a', 'A', null), skip: 'cannot use Fable' }], 'b'), idle, NOW)

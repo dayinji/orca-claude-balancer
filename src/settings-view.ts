@@ -51,8 +51,8 @@ function numberRow(key: string, label: string, hint: string, value: number, min:
 function fableRow(on: boolean): string {
   const label = tr('Sessions use Fable', '要用 Fable')
   const hint = tr(
-    'Only switch to accounts that can run Fable, and count its weekly quota. Usage credits only when no plan has Fable left.',
-    '只换到还能跑 Fable 的账号，并按 Fable 周额度评分；所有账号套餐 Fable 额度都用不了时才用用量额度。'
+    'Only switch to accounts that can run Fable, and count its weekly quota. Once no plan has Fable left, switch by 5h/7d alone; never to an account for its usage credits.',
+    '只换到还能跑 Fable 的账号，并按 Fable 周额度评分；所有账号的套餐 Fable 都用完时，暂时只按 5h/7d 换号，不会为了用量额度换号。'
   )
   return `<div class="row"><div class="rl"><span>${esc(label)}</span><small>${esc(hint)}</small></div><button class="tg${on ? ' on' : ''}" role="switch" aria-checked="${on}" data-action="fable" data-on="${on ? 'false' : 'true'}" aria-label="${esc(label)}"><i></i></button></div>`
 }

@@ -89,6 +89,24 @@ test('every style draws a Fable line and marks an account that cannot use Fable'
   }
 })
 
+test('every style says when every plan is out of Fable, and warns when the default would pay', () => {
+  setLang('en')
+  for (const style of STYLE_KEYS) {
+    const data = sample(style)
+    data.rules = { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, needFable: true }
+    const credits = { enabled: true, usable: true, used: 42, limit: 200, currency: 'USD' }
+    data.rows = data.rows.map((r) => ({
+      ...r,
+      modelQuotas: [{ model: 'Fable', used: 100, resetsAt: NOW + 9 * H }],
+      credits: r.id === data.currentId ? credits : { enabled: false, usable: false, used: null, limit: null, currency: null }
+    }))
+    const html = renderPanel(data, idle, NOW)
+    assert.ok(html.includes('Every account’s Fable is used up, so switching goes by 5h/7d alone for now'), `${style}: Fable out notice`)
+    assert.ok(html.includes('has usage credits on, so Fable sessions on it cost real money'), `${style}: credits warning`)
+    assert.ok(!html.includes('Cannot use Fable</') && !html.includes('NO FABLE'), `${style}: nobody singled out`)
+  }
+})
+
 test('every style shows the auto-switch-off hint and Chinese text', () => {
   setLang('zh')
   for (const style of STYLE_KEYS) {

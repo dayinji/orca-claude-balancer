@@ -10,12 +10,16 @@ import type { RenewRecord } from './renew'
 import { lastFailure, newUnrenewedWatch, storedRenewals, watchUnrenewed, withRenewal } from './renew-watch'
 import {
   DEFAULT_RULES,
+  activeRules,
   canRunFable,
+  clock,
   decide,
   displayTeam,
   effectiveRules,
+  fableComesBack,
   fableFastPollFrom,
   fableOutlook,
+  fableOutReason,
   fableQuota,
   fastPollFrom,
   failover,
@@ -75,6 +79,13 @@ function backend(): Backend {
   return (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend ?? realBackend
 }
 
+/** An account's numbers without what ranking adds (and without `onCredits`, which 1.3.8 snapshots
+ *  still carry). */
+function numbersOf(row: Snapshot['rows'][number]): AccountUsage {
+  const { score: _score, skip: _skip, onCredits: _credits, ...numbers } = row as Snapshot['rows'][number] & { onCredits?: boolean }
+  return numbers
+}
+
 function emptySnapshot(): Snapshot {
   return {
     rows: [],
@@ -113,6 +124,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let renewals: RenewRecord[] = []
   /** Whether new sessions use Fable (the panel's preference); on until switched off. */
   let needFable = true
+  /** Where Fable stood at the last refresh, to log when it stops or starts counting. */
+  let fableWas: ReturnType<typeof fableOutlook> | null = null
   backend().onRenewal?.((entry) => {
     if (mine !== generation) return
     renewals = withRenewal(renewals, entry)
@@ -183,7 +196,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const auto = rules.autoSwitch
       ? tr(`leave at 5h ${rules.leaveFiveHour}% · gap ${rules.switchMarginPercent}%`, `切走5h≥${rules.leaveFiveHour}% · 门槛${rules.switchMarginPercent}%`)
       : tr('Auto-switch is off', '自动切换已关闭')
-    const footer = `${auto}\n${when} · ${tr('click to refresh', '点击刷新')}`
+    const out = fableOutlook(snapshot.rows, snapshot.currentId, rules) === 'out'
+    const footer = [auto, out ? fableOutLine(rules) : '', `${when} · ${tr('click to refresh', '点击刷新')}`].filter(Boolean).join('\n')
     const tooltip = compactTooltip(snapshot.rows, snapshot.currentId, rules, Date.now(), footer)
     let text = tr('Claude quota…', 'Claude 额度…')
     let tone: 'neutral' | 'warning' | 'danger' = 'neutral'
@@ -196,9 +210,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       const system = snapshot.currentIsSystem ? tr(' (system)', '(系统)') : ''
       text = row.error
         ? `${displayTeam(row.team)}${system} ${tr('no data', '无数据')}`
-        : `${displayTeam(row.team)}${system} · 5h ${pct(row.fiveHour)} · 7d ${pct(row.sevenDay)}${fableText(row, rules)}`
-      if ((row.fiveHour ?? 0) >= 99 || (row.sevenDay ?? 0) >= 99 || (!row.error && !canRunFable(row, rules))) tone = 'danger'
-      else if (row.skip || row.error || runsOnCredits(row, rules)) tone = 'warning'
+        : `${displayTeam(row.team)}${system} · 5h ${pct(row.fiveHour)} · 7d ${pct(row.sevenDay)}${fableText(row, rules, out)}`
+      const active = activeRules(snapshot.rows, snapshot.currentId, rules)
+      if ((row.fiveHour ?? 0) >= 99 || (row.sevenDay ?? 0) >= 99 || (!row.error && !canRunFable(row, active))) tone = 'danger'
+      else if (row.skip || row.error || runsOnCredits(row, rules) || out) tone = 'warning'
     } else if (snapshot.refreshedAt && snapshot.rows.length === 0) {
       text = tr('Claude quota: add accounts', 'Claude 额度：先添加账号')
     }
@@ -209,14 +224,26 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  /** The status bar's Fable part: " · Fable 37%", or why Fable will not run there. */
-  function fableText(row: AccountUsage, rules: Rules): string {
+  /** The status bar's Fable part: " · Fable 37%", or why Fable will not run there. `out`: no
+   *  account can run Fable on plan quota, so switching goes by 5h/7d alone. */
+  function fableText(row: AccountUsage, rules: Rules, out: boolean): string {
     if (!needsFable(rules) || row.error) return ''
     const quota = fableQuota(row)
     if (quota === undefined) return ''
-    if (runsOnCredits(row, rules)) return tr(' · Fable on credits', ' · Fable 用量额度')
+    if (runsOnCredits(row, rules)) return tr(' · Fable would pay credits', ' · Fable 会花用量额度')
+    if (out) return fableOutReason(snapshot.rows, rules) === 'used' ? tr(' · Fable out everywhere', ' · Fable 都用完了') : tr(' · no account free for Fable', ' · 暂无账号能跑 Fable')
     if (quota === null) return tr(' · no Fable', ' · 不能用 Fable')
     return ` · Fable ${pct(quota.used)}`
+  }
+
+  /** The tooltip line while no account can run Fable on plan quota: 5h/7d only, and when it comes back. */
+  function fableOutLine(rules: Rules): string {
+    const now = Date.now()
+    const back = fableComesBack(snapshot.rows, rules, now)
+    const when = back ? tr(`; back ${clock(back.at, now)} on ${displayTeam(back.team)}`, `，最早 ${clock(back.at, now)} ${displayTeam(back.team)} 恢复`) : ''
+    return fableOutReason(snapshot.rows, rules) === 'used'
+      ? tr(`No Fable left: switching by 5h/7d${when}`, `Fable 都用完：只按 5h/7d 换号${when}`)
+      : tr(`No account free for Fable: switching by 5h/7d${when}`, `暂无账号能跑 Fable：只按 5h/7d 换号${when}`)
   }
 
   /** Reads usage (every account, or only the current one on a fast poll) and, when allowed, moves
@@ -245,7 +272,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const now = Date.now()
       let currentId = list.selectedId ?? list.systemTwinId
       let currentIsSystem = list.selectedId === null
-      const previous = new Map(snapshot.rows.map(({ score: _s, skip: _k, onCredits: _c, ...row }) => [row.id, row]))
+      const previous = new Map(snapshot.rows.map((row) => [row.id, numbersOf(row)]))
       const fetchNow = options.currentOnly
         ? list.accounts.filter((a) => a.id === currentId || !previous.has(a.id))
         : list.accounts
@@ -286,14 +313,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         currentIsSystem = false
       } else if (ranOut && mayAct) {
         const from = displayTeam(usages.find((u) => u.id === currentId)?.team ?? tr('The current account', '当前账号'))
-        const outlook = fableOutlook(rank(usages, rules, now), rules)
-        lastDecision =
-          outlook === 'none'
-            ? tr(`${from}: ${ranOut.reason}. No account can run Fable, so nothing switched`, `${from} ${ranOut.reason}，但没有能跑 Fable 的账号，所以没换`)
-            : outlook === 'credits'
-              ? tr(`${from}: ${ranOut.reason}. Every other account would pay with usage credits too, so it stays`, `${from} ${ranOut.reason}；其余账号也只能用用量额度，所以不换`)
-              : tr(`${from}: ${ranOut.reason}, but no account to switch to`, `${from} ${ranOut.reason}，但没有可切换的账号`)
-        orca.log(`failover: current account ${ranOut.reason}, but no candidate to switch to (${outlook})`)
+        lastDecision = tr(`${from}: ${ranOut.reason}, but no account to switch to`, `${from} ${ranOut.reason}，但没有可切换的账号`)
+        orca.log(`failover: current account ${ranOut.reason}, but no candidate to switch to`)
       } else if (!ranOut && mayAct && (options.autoSelect ?? rules.autoSelect) && !options.currentOnly && usages.length > 0) {
         const decision = decide(usages, currentId, rules, now)
         if (decision.switchTo) {
@@ -319,8 +340,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
       warnSignIns(usages, now)
       warnUnrenewed(read, list.accounts, now)
+      logFableOutlook(fableOutlook(usages, currentId, rules))
       return await publish({
-        rows: rank(usages, rules, now),
+        rows: rank(usages, activeRules(usages, currentId, rules), now),
         currentId,
         currentIsSystem,
         refreshedAt: now,
@@ -338,6 +360,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.log(`refresh failed: ${message}`)
       return await publish({ ...snapshot, refreshing: false, error: message })
     }
+  }
+
+  /** Logs when Fable stops or starts counting: no account can run it on plan quota (5h/7d alone),
+   *  or one can again. */
+  function logFableOutlook(outlook: ReturnType<typeof fableOutlook>): void {
+    if (outlook === fableWas) return
+    if (outlook === 'out') orca.log('fable: no account can run Fable on its plan quota; switching by 5h/7d alone')
+    else if (fableWas === 'out' && outlook === 'ok') orca.log('fable: an account can run Fable again; Fable rules back on')
+    fableWas = outlook
   }
 
   /** " Fable 37%" (or "no Fable") for the refresh log line, plus the usage credits state. */
@@ -406,9 +437,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             `${reason}. Auto-switch is off, so nothing changed. Suggestion: set ${displayTeam(to)} as the default in the Claude quota panel.`,
             `${reason}。自动切换已关闭，所以没有切换。建议：在「Claude 额度」面板里把 ${displayTeam(to)} 设为默认。`
           )
-        : fableOutlook(rank(usages, snapshot.rules ?? DEFAULT_RULES, Date.now()), snapshot.rules ?? DEFAULT_RULES) === 'none'
-          ? tr(`${reason}. No other account can run Fable either.`, `${reason}。也没有别的账号能跑 Fable。`)
-          : tr(`${reason}. Every other account is over its limit too.`, `${reason}。其余账号也都超过了候选上限。`)
+        : tr(`${reason}. Every other account is over its limit too.`, `${reason}。其余账号也都超过了候选上限。`)
     )
   }
 
@@ -431,7 +460,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!previous || previous.error || !previous.fetchedAt || now - previous.fetchedAt > STALE_MS) {
       return usage
     }
-    const { score: _score, skip: _skip, onCredits: _credits, ...numbers } = previous
+    const numbers = numbersOf(previous)
     const signIn = usage.signInExpiresAt === undefined ? {} : { signInExpiresAt: usage.signInExpiresAt }
     return { ...numbers, ...signIn, stale: usage.error }
   }
@@ -439,7 +468,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Re-words what the worker wrote (skip reasons, status bar) after a language or pref change. */
   async function reword(): Promise<Snapshot> {
     const rules = await settings()
-    return await publish({ ...snapshot, rows: rank(snapshot.rows, rules, Date.now()), rules: snapshotRules(rules) })
+    return await publish({ ...snapshot, rows: rerank(snapshot.rows, snapshot.currentId, rules), rules: snapshotRules(rules) })
+  }
+
+  /** The rows ranked again by the rules that apply with `currentId` as the default. */
+  function rerank(rows: Snapshot['rows'], currentId: string | null, rules: Rules): Snapshot['rows'] {
+    const numbers = rows.map(numbersOf)
+    return rank(numbers, activeRules(numbers, currentId, rules), Date.now())
   }
 
   /** "Sessions use Fable" on the settings page: stored, then everyone is read again so the rules
@@ -481,8 +516,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     await backend().selectAccount(id)
     const team = snapshot.rows.find((row) => row.id === id)?.team ?? id
     orca.log(`manual select: ${team}`)
+    // Whether Fable counts can depend on the default (it may still run Fable), so rank again.
     return await publish({
       ...snapshot,
+      rows: rerank(snapshot.rows, id, await settings()),
       currentId: id,
       currentIsSystem: false,
       lastDecision: tr(`Set ${displayTeam(team)} by hand`, `已手动切到 ${displayTeam(team)}`)
@@ -497,12 +534,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (timer) clearTimeout(timer)
     // An interval of 0 is manual only: no timed full refresh, but fast polling near the limit stays.
     const base = rules.refreshMinutes > 0 ? rules.refreshMinutes * 60_000 : Number.POSITIVE_INFINITY
-    const next = nextPoll(current(), base, fastMs, rules)
+    // While no account can run Fable on plan quota, the Fable threshold is no reason to hurry.
+    const active = activeRules(snapshot.rows, snapshot.currentId, rules)
+    const next = nextPoll(current(), base, fastMs, active)
     fastMs = next.fast ? next.delayMs : null
     if ((snapshot.fastPolling ?? false) !== next.fast) {
       snapshot = { ...snapshot, fastPolling: next.fast }
       const row = current()
-      const near = row ? nearLeave(row, rules) : null
+      const near = row ? nearLeave(row, active) : null
       orca.log(
         next.fast
           ? near === 'Fable'
@@ -566,7 +605,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (Date.now() - last < LIMIT_NOTICE_MS) return
     noticeAt.set(key, Date.now())
     const team = row ? displayTeam(row.team) : tr('the current account', '当前账号')
-    const best = pickBest(snapshot.rows, rules, Date.now(), snapshot.currentId)
+    const best = pickBest(snapshot.rows, activeRules(snapshot.rows, snapshot.currentId, rules), Date.now(), snapshot.currentId)
     const title = payload.title ?? tr('Claude session', 'Claude 会话')
     const to = best ? displayTeam(best.team) : null
     orca.log(`limit notice: ${team} 5h ${pct(row?.fiveHour)}`)

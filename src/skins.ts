@@ -31,7 +31,7 @@ const statusLine = (vm: ViewModel) =>
     .filter(Boolean)
     .map(esc)
     .join(' · ')
-/** The Fable value column; the tag a style shows on an account that cannot run Fable or would pay. */
+/** The Fable value column's tooltip, with the account's usage credits when they are on. */
 const fableTitle = (a: AccountVM) => `Fable: ${a.fable.text}${a.credits ? ` · ${tr('usage credits', '用量额度')} ${a.credits}` : ''}`
 const initials = (name: string) =>
   name
@@ -355,7 +355,7 @@ function mono(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     .map(
       (a) => `<tr class="${a.current ? 'cur' : ''}${(a.over && !a.keepsGoing) || a.locked || a.error ? ' dim' : ''}">
     <td><span class="nm">${esc(a.name)}</span><span class="st">${esc(st(a))}${a.stale ? ' · ' + esc(L.old) : ''}</span><span class="st narrow n">${tr('cycle', '周期')} ${a.cycle ?? '—'}% · ${esc(a.reset7)}</span></td>
-    <td class="n">${num(a.f5)}</td><td class="n">${num(a.f7)}</td><td class="n" title="${esc(fableTitle(a))}">${a.fable.used === null ? (a.fable.state === 'unknown' ? '—' : a.fable.state === 'credits' ? '$' : '×') : num(a.fable.used)}</td>
+    <td class="n">${num(a.f5)}</td><td class="n">${num(a.f7)}</td><td class="n" title="${esc(fableTitle(a))}">${a.fable.used === null ? (a.fable.state === 'unknown' ? '—' : '×') : num(a.fable.used)}</td>
     <td class="n hidew">${a.cycle ?? '—'}%</td><td class="n hidew">${a.back5 || '—'}</td><td class="n hidew">${esc(a.reset7)}</td>
     <td>${a.canSelect ? selectBtn(a.id, tr('set', '设为默认'), 'act', vm) : ''}</td></tr>`
     )
