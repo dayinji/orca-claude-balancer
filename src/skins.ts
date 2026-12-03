@@ -1,6 +1,6 @@
 // Six panel styles drawn from one view model (src/vm.ts), ported from the design draft options-game.html (in git history at v1.3.5).
 // Every style shows every function with the same data-action buttons src/panel.ts listens for:
-// autoswitch, resume, refresh, select (data-id), style and lang (the palette menu). Orca's light
+// autoswitch, refresh, select (data-id), style and lang (the palette menu). Orca's light
 // theme maps to each style's day look and its dark theme (html.dark) to the night look.
 import { tr } from './i18n'
 import type { MenuPrefs, StyleKey } from './prefs'
@@ -19,7 +19,7 @@ const REFRESH_SVG =
   '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>'
 const refreshBtn = (vm: ViewModel, cls: string) =>
   `<button class="${cls}" data-action="refresh" title="${esc(vm.labels.refresh)}" aria-label="${esc(vm.labels.refresh)}"${busy(vm)}><span class="${vm.busy ? 'spin' : ''}">${REFRESH_SVG}</span></button>`
-const message = (vm: ViewModel, cls: string) => (vm.message ? `<div class="${cls}"><b>${esc(vm.labels.resume)}</b> ${esc(vm.message)}</div>` : '')
+const message = (vm: ViewModel, cls: string) => (vm.message ? `<div class="${cls}"><b>${esc(vm.labels.failed)}</b> ${esc(vm.message)}</div>` : '')
 const rulesList = (vm: ViewModel) => vm.rules.map((r) => `<li>${esc(r)}</li>`).join('')
 const statusLine = (vm: ViewModel) =>
   [
@@ -77,8 +77,7 @@ function party(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
   const totalHp = hp.length ? Math.round(hp.reduce((s, a) => s + (a.left5 ?? 0), 0) / hp.length) : 0
   return `<div class="sk sk-party">
     <div class="title"><h1>⚔ ${tr('The Party', '冒险小队')}</h1><div class="cmds">
-      <button class="btn" ${toggleAttrs(vm)}><span class="dot${vm.autoSwitch ? '' : ' off'}"></span>${esc(L.autoSwitch)}: ${vm.autoSwitch ? L.on : L.off}</button>
-      <button class="btn main" data-action="resume"${busy(vm)}>⇄ ${esc(L.resume)}</button>${refreshBtn(vm, 'btn')}${gearButton()}</div></div>
+      <button class="btn" ${toggleAttrs(vm)}><span class="dot${vm.autoSwitch ? '' : ' off'}"></span>${esc(L.autoSwitch)}: ${vm.autoSwitch ? L.on : L.off}</button>${refreshBtn(vm, 'btn')}${gearButton()}</div></div>
     ${message(vm, 'banner msg')}
     ${notes}
     <section class="banner">
@@ -155,14 +154,14 @@ function bit(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     <div class="cfoot"><span title="${esc(a.detail)}">${esc(a.advice)}</span>${a.canSelect ? selectBtn(a.id, tr('SELECT ▶', '选择 ▶'), 'lnk', vm) : ''}</div>
   </div>`
   return `<div class="sk sk-bit">
-    <div class="bhud">${pixelText('CLAUDE QUOTA', 2)}<div class="bbtns"><button class="pbtn alt${vm.autoSwitch ? ' on' : ''}" ${toggleAttrs(vm)}>${tr('AUTO', '自动')} ${vm.autoSwitch ? 'ON' : 'OFF'}</button><button class="pbtn" data-action="resume"${busy(vm)}>${tr('PRESS ⇄ SWITCH', '按 ⇄ 换号')}</button>${refreshBtn(vm, 'pbtn alt')}${gearButton()}</div></div>
+    <div class="bhud">${pixelText('CLAUDE QUOTA', 2)}<div class="bbtns"><button class="pbtn alt${vm.autoSwitch ? ' on' : ''}" ${toggleAttrs(vm)}>${tr('AUTO', '自动')} ${vm.autoSwitch ? 'ON' : 'OFF'}</button>${refreshBtn(vm, 'pbtn alt')}${gearButton()}</div></div>
     ${message(vm, 'pbox msg')}
     ${notes}
     <div class="pbox score">
       <div class="line">${pixelText('1UP', 2)} <b>${vm.headroom}</b> ${tr('lives this week', '条命（本周）')} · ${vm.avgLeft}% · ${vm.usable}/${vm.total} ${tr('ready', '可用')}</div>
       ${vm.current ? `<div class="line">${sprite('crown', 'var(--gold)')} ${tr('PLAYER', '玩家')} <b>${esc(vm.current.name)}</b> · 5H ${pctOr(vm.current.f5)} · 7D ${pctOr(vm.current.f7)}</div>` : ''}
       ${vm.suggestion ? `<div class="line">${sprite('star', 'var(--ink)')} ${tr('NEXT', '下一个')} <b>${esc(vm.suggestion.name)}</b> · ${esc(vm.suggestion.reason)} ${selectBtn(vm.suggestion.id, tr('SELECT', '选择'), 'sel', vm)}</div>` : vm.allFull ? `<div class="line">${esc(L.allFull)}</div>` : ''}
-      ${vm.autoSwitch ? `<div class="line blink">${pixelText('PRESS SWITCH TO CONTINUE', 1.5)}</div>` : `<div class="line warn">${esc(L.offHint)}</div>`}
+      ${vm.autoSwitch ? `<div class="line blink">${pixelText('AUTO SWITCH READY', 1.5)}</div>` : `<div class="line warn">${esc(L.offHint)}</div>`}
     </div>
     <div class="grid">${vm.accounts.map(card).join('')}</div>
     <details class="pbox how"><summary>? ${tr('HOW TO PLAY', '玩法')} · ${esc(L.how)}</summary><ul>${rulesList(vm)}</ul></details>
@@ -213,7 +212,7 @@ function cockpit(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     <div class="uf"><span title="${esc(a.detail)}">${esc(a.advice)}</span>${a.canSelect ? selectBtn(a.id, tr('Engage ›', '启用 ›'), 'lnk', vm) : ''}</div>
   </div>`
   return `<div class="sk sk-cockpit">
-    <div class="bar"><h1>${tr('Quota // Cockpit', '额度 // 驾驶舱')}</h1><button class="sw${vm.autoSwitch ? ' on' : ''}" ${toggleAttrs(vm)}>${esc(L.autoSwitch)} <b>${vm.autoSwitch ? 'ON' : 'OFF'}</b></button><button class="sw go" data-action="resume"${busy(vm)}>⇄ ${esc(L.resume)}</button>${refreshBtn(vm, 'sw')}${gearButton()}</div>
+    <div class="bar"><h1>${tr('Quota // Cockpit', '额度 // 驾驶舱')}</h1><button class="sw${vm.autoSwitch ? ' on' : ''}" ${toggleAttrs(vm)}>${esc(L.autoSwitch)} <b>${vm.autoSwitch ? 'ON' : 'OFF'}</b></button>${refreshBtn(vm, 'sw')}${gearButton()}</div>
     ${message(vm, 'frame2 msgbox')}
     ${notes}
     <div class="frame2"><div class="top3">${reactor()}<div class="msg">
@@ -267,7 +266,7 @@ function race(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
   }
   return `<div class="sk sk-race">
     <div class="flagbar"></div>
-    <div class="top"><h1>${tr('Grand <span>Prix</span>', '大奖<span>赛</span>')}</h1><button class="b" ${toggleAttrs(vm)}><span class="lt${vm.autoSwitch ? '' : ' off'}"></span>${esc(L.autoSwitch)} ${vm.autoSwitch ? L.on : L.off}</button><button class="b pit" data-action="resume"${busy(vm)}>🛠 ${tr('Pit stop & resume', '进站换号续聊')}</button>${refreshBtn(vm, 'b')}${gearButton()}</div>
+    <div class="top"><h1>${tr('Grand <span>Prix</span>', '大奖<span>赛</span>')}</h1><button class="b" ${toggleAttrs(vm)}><span class="lt${vm.autoSwitch ? '' : ' off'}"></span>${esc(L.autoSwitch)} ${vm.autoSwitch ? L.on : L.off}</button>${refreshBtn(vm, 'b')}${gearButton()}</div>
     ${message(vm, 'dash msgbox')}
     ${notes}
     <div class="dash">${fuel(vm.avgLeft, L.headroom)}<div class="msg">
@@ -308,7 +307,7 @@ function quiet(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
       ? ' ' + esc(L.allFull) + '.'
       : ''
   return `<div class="sk sk-quiet">
-    <div class="head"><h1>${esc(L.title)}</h1><div class="ctl"><button class="${vm.autoSwitch ? 'on' : ''}" ${toggleAttrs(vm)}>${esc(L.autoSwitch)} ${vm.autoSwitch ? L.on : L.off}</button><button data-action="resume"${busy(vm)}>${esc(L.resume)}</button><button data-action="refresh"${busy(vm)}>${esc(L.refresh)}</button>${gearButton()}</div></div>
+    <div class="head"><h1>${esc(L.title)}</h1><div class="ctl"><button class="${vm.autoSwitch ? 'on' : ''}" ${toggleAttrs(vm)}>${esc(L.autoSwitch)} ${vm.autoSwitch ? L.on : L.off}</button><button data-action="refresh"${busy(vm)}>${esc(L.refresh)}</button>${gearButton()}</div></div>
     ${message(vm, 'msg')}
     ${notes}
     <p class="sentence">${sentence}${next} ${tr(`${vm.headroom} accounts’ worth of quota remain this week.`, `本周一共还剩 ${vm.headroom} 个账号的额度。`)}${vm.autoSwitch ? '' : `<span class="offhint">${esc(L.offHint)}</span>`}</p>
@@ -340,7 +339,7 @@ function mono(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     )
     .join('')
   return `<div class="sk sk-mono">
-    <div class="head"><h1>${esc(L.title)}</h1><div class="ctl"><button class="${vm.autoSwitch ? 'on' : ''}" ${toggleAttrs(vm)}>${esc(L.autoSwitch.toLowerCase())} <b>${vm.autoSwitch ? L.on : L.off}</b></button><button data-action="resume"${busy(vm)}>${esc(L.resume.toLowerCase())}</button><button data-action="refresh"${busy(vm)}>${esc(L.refresh.toLowerCase())}</button>${gearButton()}</div></div>
+    <div class="head"><h1>${esc(L.title)}</h1><div class="ctl"><button class="${vm.autoSwitch ? 'on' : ''}" ${toggleAttrs(vm)}>${esc(L.autoSwitch.toLowerCase())} <b>${vm.autoSwitch ? L.on : L.off}</b></button><button data-action="refresh"${busy(vm)}>${esc(L.refresh.toLowerCase())}</button>${gearButton()}</div></div>
     ${message(vm, 'msg')}
     ${notes}
     <div class="spark"><div class="lab">${tr('7d left', '7d 剩余')}<b class="n">${vm.headroom}</b>${esc(L.accountsWord)}</div>${spark}</div>

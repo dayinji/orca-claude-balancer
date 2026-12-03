@@ -262,23 +262,6 @@ export function looksLimited(lines: readonly string[]): boolean {
   return lines.slice(-40).some((line) => LIMIT_TEXT.test(line))
 }
 
-/** A Claude Code dialog waiting for a choice: trust, managed settings, permission prompts. */
-const DIALOG_TEXT = /(Enter to confirm|Esc to (exit|cancel)|trust (this folder|these settings)|require[s]? approval)/i
-/** Claude Code's idle input footer. */
-const READY_TEXT = /(\? for shortcuts|shift\+tab to cycle|bypass permissions on)/i
-
-/** Whether Claude Code in a terminal can take a prompt now; reads the newest output last. */
-export function promptState(lines: readonly string[]): 'ready' | 'dialog' | 'starting' {
-  let ready = -1
-  let dialog = -1
-  lines.forEach((line, index) => {
-    if (READY_TEXT.test(line)) ready = index
-    if (DIALOG_TEXT.test(line)) dialog = index
-  })
-  if (dialog > ready) return 'dialog'
-  return ready >= 0 ? 'ready' : 'starting'
-}
-
 /** The team name without a leading "Claude " (every account here is a Claude account):
  *  "Claude Extended 4" reads "Extended 4"; "Claude" alone stays. */
 export function displayTeam(team: string): string {

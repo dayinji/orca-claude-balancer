@@ -96,7 +96,7 @@ export function labels() {
     autoSwitch: tr('Auto-switch', '自动切换'),
     on: tr('on', '开'),
     off: tr('off', '关'),
-    resume: tr('Switch & resume', '换号续聊'),
+    failed: tr('Something went wrong', '出错了'),
     refresh: tr('Refresh', '刷新'),
     setDefault: tr('Set as default', '设为默认'),
     how: tr('How switching works', '换号规则'),

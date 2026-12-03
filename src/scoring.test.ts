@@ -9,7 +9,6 @@ import {
   looksLimited,
   nextPoll,
   pickBest,
-  promptState,
   score,
   signInLeft,
   signInsExpiringSoon,
@@ -84,18 +83,6 @@ test('fits eight accounts in the status bar tooltip', () => {
   const tooltip = compactTooltip(rows, 'id0', DEFAULT_RULES, NOW, '更新 12:00 · 自动选号开 · 点击刷新')
   assert.ok(tooltip.length <= 256, `${tooltip.length}`)
   assert.ok(tooltip.split('\n').length >= 10)
-})
-
-test('never treats a Claude dialog as a ready prompt', () => {
-  const managed = [
-    ' Managed settings require approval',
-    ' ❯ 1. Yes, I trust these settings',
-    '   2. No, exit Claude Code',
-    ' Enter to confirm · Esc to exit'
-  ]
-  assert.equal(promptState(managed), 'dialog')
-  assert.equal(promptState([...managed, '> ', '  ? for shortcuts']), 'ready')
-  assert.equal(promptState(['Resuming…']), 'starting')
 })
 
 test('failover fires when the current default runs out, whatever the score gap', () => {

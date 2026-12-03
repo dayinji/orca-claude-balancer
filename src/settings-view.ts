@@ -119,7 +119,7 @@ body { margin:0; padding:0; background:var(--orca-background); color:var(--orca-
 .settings h2 { margin:0 0 10px; font:600 11px/1.2 var(--head); letter-spacing:.06em; text-transform:uppercase; color:var(--sub); }
 .settings .hint { margin:8px 0 0; font-size:11.5px; color:var(--sub); }
 .settings .pv-box { margin:0 0 12px; border:var(--bw) solid var(--line); border-radius:var(--r); background:var(--card); box-shadow:var(--sh); overflow:hidden; position:relative; }
-.settings .pv-label { position:absolute; top:6px; right:8px; z-index:2; font-size:10px; letter-spacing:.04em; padding:2px 7px; border-radius:999px; background:var(--acc); color:var(--acc-ink); }
+.settings .pv-label { display:block; width:max-content; margin:6px 8px 0 auto; position:relative; z-index:2; font-size:10px; letter-spacing:.04em; padding:2px 7px; border-radius:999px; background:var(--acc); color:var(--acc-ink); }
 .settings .pv-main { display:block; max-height:240px; overflow:hidden; -webkit-mask-image:linear-gradient(#000 78%, transparent); mask-image:linear-gradient(#000 78%, transparent); }
 .settings .tiles { display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; }
 .settings .tile { position:relative; display:flex; flex-direction:column; align-items:stretch; gap:6px; padding:6px; text-align:left; border:var(--bw) solid var(--line); border-radius:var(--r); background:var(--card); box-shadow:var(--sh); }

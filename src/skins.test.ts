@@ -59,7 +59,7 @@ test('every style draws every function', () => {
     const html = renderPanel(sample(style), idle, NOW)
     const where = `style ${style}`
     assert.match(html, /data-action="autoswitch" data-on="false"/, `${where}: auto-switch toggle`)
-    assert.match(html, /data-action="resume"/, `${where}: switch & resume`)
+    assert.ok(!html.includes('data-action="resume"'), `${where}: no switch-and-resume button`)
     assert.match(html, /data-action="refresh"/, `${where}: refresh`)
     assert.match(html, /data-action="select" data-id="personal"/, `${where}: set as default`)
     assert.ok(!html.includes('data-action="select" data-id="alpha"'), `${where}: no set-as-default on the current account`)

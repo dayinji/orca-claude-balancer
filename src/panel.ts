@@ -141,11 +141,6 @@ root.addEventListener('click', (event) => {
     void busy(async () => {
       data = await orca.plugin.request('welcome.show')
     })
-  } else if (action === 'resume') {
-    void busy(async () => {
-      const { message } = await orca.plugin.request('session.switchAndResume', {}, { timeoutMs: 120_000 })
-      state.message = message
-    })
   } else if (action === 'style' && button.dataset.style) {
     void setPref({ style: button.dataset.style })
   } else if (action === 'lang' && button.dataset.lang) {

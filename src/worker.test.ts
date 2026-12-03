@@ -1,5 +1,5 @@
 // Runs src/worker.ts's activate(orca) over a mock host with a fake keychain/CLI/network.
-import { afterEach, assert, hostError, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { Backend } from './backend'
 import type { AccountUsage } from './scoring'
 import * as main from './worker'
@@ -76,48 +76,6 @@ test('auto-select off keeps the current account', async () => {
   assert.equal(snapshot.currentId, 'a')
 })
 
-test('switchAndResume explains when the focused workspace has no Claude terminal', async () => {
-  fakeBackend({ a: {}, b: {} }, 'a')
-  const host = seenHost({
-    results: {
-      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] },
-      'agents.list': { agents: [] }
-    }
-  })
-  worker = await mountWorker(main, { host })
-  const message = String(await worker.command('claude-balancer.switchAndResume'))
-  assert.match(message, /Chat 界面/)
-  assert.equal(host.callsOf('notifications.show').length, 1)
-  assert.equal(host.callsOf('agent.resume').length, 0)
-})
-
-test('switchAndResume closes a limited terminal and resumes on the freest account', async () => {
-  const selected = fakeBackend({ a: { fiveHour: 100 }, b: { sevenDay: 20 } }, 'a')
-  const host = seenHost({
-    results: {
-      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] },
-      'agents.list': {
-        agents: [
-          { terminalId: 't1', title: 'Claude', agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: 's1' }
-        ]
-      },
-      'terminal.read': { lines: ["You've hit your limit · resets 5pm", '? for shortcuts'], truncated: false },
-      'terminal.close': { closed: true },
-      'agent.resume': { terminalId: 't2', started: true },
-      'terminal.focus': { focused: true },
-      'terminal.sendText': { accepted: true }
-    }
-  })
-  worker = await mountWorker(main, { host })
-  const message = String(await worker.command('claude-balancer.switchAndResume'))
-  assert.match(message, /已切到 Team b/)
-  assert.deepEqual(selected.at(-1), 'b')
-  assert.deepEqual(host.callsOf('terminal.close')[0], { terminalId: 't1' })
-  assert.deepEqual(host.callsOf('agent.resume')[0], { workspaceId: 'w1', agent: 'claude', sessionId: 's1' })
-  assert.deepEqual(host.callsOf('terminal.sendText').at(-1), { terminalId: 't2', text: '继续', enter: true })
-  assert.deepEqual(worker.refusals, [])
-})
-
 test('a waiting Claude on a full account gets a notification, once', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
   const host = seenHost({
@@ -136,8 +94,10 @@ test('a waiting Claude on a full account gets a notification, once', async () =>
   await worker.emit('agent.status.changed', event)
   const notes = host.callsOf('notifications.show')
   assert.equal(notes.length, 1)
-  assert.match((notes[0] as { body: string }).body, /换号续聊/)
-  assert.equal(host.callsOf('agent.resume').length, 0)
+  const body = (notes[0] as { body: string }).body
+  assert.match(body, /Team a 的 5 小时额度已用 100%/)
+  assert.match(body, /开着自动切换会自动换到空闲账号；也可以在面板里把空闲账号设为默认（现在最空闲的是 Team b）。Chat 的下一条消息就会用新账号继续/)
+  assert.deepEqual(worker.refusals, [])
 })
 
 test('a rate-limited read keeps the last good numbers, marked stale', async () => {
@@ -151,25 +111,6 @@ test('a rate-limited read keeps the last good numbers, marked stale', async () =
   assert.equal(a?.fiveHour, 10)
   assert.equal(a?.stale, '用量接口限流（429）')
   assert.equal(a?.error, undefined)
-})
-
-test('switchAndResume keeps the account when the old terminal cannot be stopped', async () => {
-  const selected = fakeBackend({ a: {}, b: { sevenDay: 20 } }, 'a')
-  const host = seenHost({
-    results: {
-      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'w1', terminals: [] },
-      'agents.list': {
-        agents: [{ terminalId: 't1', title: 'Claude', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: 's1' }]
-      },
-      'terminal.read': { lines: ['> '], truncated: false },
-      'terminal.sendText': hostError('action_failed', 'terminal is outside the active worktree')
-    }
-  })
-  worker = await mountWorker(main, { host })
-  const message = String(await worker.command('claude-balancer.switchAndResume'))
-  assert.match(message, /账号没有切换/)
-  assert.deepEqual(selected, [])
-  assert.equal(host.callsOf('agent.resume').length, 0)
 })
 
 test('fails over at once when the current default runs out, even with auto-select off', async () => {

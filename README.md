@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 ![Claude Balancer](assets/cover.png)
 
-If you sign in to Claude with several accounts or teams in [Orca](https://github.com/stablyai/orca), Claude Balancer keeps their quota evenly used. It shows every account's 5-hour and 7-day usage, makes the freest account the default for new sessions, leaves an account before it runs out, and can move a stuck terminal session to another account in one step.
+If you sign in to Claude with several accounts or teams in [Orca](https://github.com/stablyai/orca), Claude Balancer keeps their quota evenly used. It shows every account's 5-hour and 7-day usage, makes the freest account the default for new sessions, and leaves an account before it runs out.
 
 ![Every account's quota at a glance](assets/screenshot-1.png)
 
@@ -17,8 +17,7 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
   - **Leave threshold** (default 5h 95%, 7d 100%): when the current default reaches it, or the account is locked, the plugin switches at once, whatever the score gap. From 10 points below the 5h threshold it checks the current account every minute.
   - **Switch gap** (default 30%): otherwise it switches only when another account scores at least that much higher. Going over the candidate limit alone never moves the current account.
 - **Auto-switch master toggle.** One switch at the top of the panel (also in Settings and the command palette) turns all automatic switching off. The plugin then only suggests, and **Set as default** is one click away.
-- **Switch & resume** (command palette, `⌘⌥K`): for a Claude **terminal** session in the focused workspace, it picks the freest account, resumes the same session in a new terminal on that account and types “continue”. It never answers a Claude dialog for you.
-- **Notifications** when it switches, and when a waiting Claude session's account is out of 5-hour quota.
+- **Notifications** when it switches, and when a waiting Claude session's account is out of 5-hour quota (with how to carry on with another account).
 - **Seven panel styles** and a **language switch** (Auto, English, 简体中文); light and dark themes.
 - **Refreshes when you open the panel** (if the data is over a minute old), and on a timer you choose: off, 1, 5, 10 or 30 minutes.
 
@@ -40,7 +39,7 @@ Orca then asks you to approve what the plugin may do. Here is why it needs each 
 | --- | --- |
 | Run its own code (trusted worker) | To run `orca account list` / `orca account select` (the plugin API has no account methods), to read each account's Claude sign-in from the macOS keychain with `security`, to call Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`), and to run your own `claude` once for an idle account whose sign-in needs renewing (see Limits). |
 | Notifications | To tell you when it switched, or suggests switching. |
-| Workspaces, agents and terminals | For **Switch & resume**: to find the Claude terminal session in the focused workspace, stop it, resume it on another account and type “continue”. |
+| Agent status and terminal output (read only) | For the out-of-quota notification: to hear when a Claude session stops for you, and to see whether its terminal shows a usage-limit message. The plugin never types into a terminal and never starts or stops a session. |
 | Storage and settings | Its last usage snapshot, the panel language, and your settings. |
 
 Sign-in tokens are used only in memory, only to call Anthropic's usage endpoint. They are never logged, stored or shown.
@@ -57,7 +56,7 @@ People updating from 1.1 or older do not see the card: their auto-switch keeps w
 
 ## Styles
 
-Pick a look from the gear in the panel header → **Settings → Appearance**. Every style shows the same data and every control (auto-switch, switch & resume, refresh, set as default, how switching works), works in narrow and wide sidebars, and follows Orca's light and dark themes. **Classic** is the default.
+Pick a look from the gear in the panel header → **Settings → Appearance**. Every style shows the same data and every control (auto-switch, refresh, set as default, how switching works), works in narrow and wide sidebars, and follows Orca's light and dark themes. **Classic** is the default.
 
 | Classic | The Party (RPG) | 8-Bit | Cockpit (sci-fi) | Grand Prix (racing) | Quiet | Mono Line |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -89,9 +88,8 @@ A leave threshold set below the candidate limit counts as the candidate limit, s
 
 ## Limits
 
-- **Chat sessions** cannot be resumed by the plugin: Orca's plugin API lists only terminal agents. You don't need to, though: after a switch, idle Chats use the new default on their next message, and Chats with Orca's “auto-continue after the usage limit” continue there.
-- **Switch & resume** works on terminal sessions in the focused workspace. If Claude is still working and shows no usage-limit message, it does nothing, so it never interrupts work.
-- A switch changes the default for **new** sessions and idle Chats. A running terminal session keeps its account until it is resumed.
+- A switch changes the default for **new** sessions and idle Chats: an idle Chat uses the new default on its next message, and Chats with Orca's “auto-continue after the usage limit” continue there. The plugin does not move a running session itself.
+- A running terminal session keeps its account until Claude is restarted in that terminal.
 - The plugin API does not say which account a running session uses, so the limit reminder looks at the current default account plus the terminal's own usage-limit text.
 - An account nobody uses stops answering after about 8 hours, until Claude Code renews its sign-in. The plugin has Claude Code do that: for an idle account whose token has lapsed or is about to (Claude Code renews only within five minutes of the expiry) it runs the newest `claude` it finds with `-p /usage` (no model call, no quota), in an empty temporary directory, without your hooks, plugins, MCP servers or a transcript. Only if that does not renew the token it makes one minimal call to the cheapest model (about 1,000 input tokens), at most once per account every 7 hours. The plugin itself never reads or sends a refresh token. Accounts with a running session are left to renew themselves.
 - If a Claude Code update stops taking one of the options the plugin passes (`--safe-mode`, `--strict-mcp-config`, `--no-session-persistence`, `--tools ""`, `--no-chrome`), the plugin leaves that option out and tries again, down to `claude -p /usage --output-format json`, and logs what it dropped. Without those options the run can load your hooks, plugins and MCP servers and can leave a transcript; it still runs in the empty temporary directory, never in a project.

@@ -295,8 +295,8 @@ export function welcomeCard(data: Snapshot, working: boolean): string {
   return `<section class="welcome${on ? ' is-on' : ''}" aria-labelledby="wl-h">
 <h2 id="wl-h">${tr('Welcome to Claude Balancer', '欢迎使用 Claude Balancer')}</h2>
 <p>${tr(
-    "It shows every Claude account's 5-hour and 7-day quota. It makes the freest account the default for new sessions, and leaves an account before it runs out. Switch & resume moves a stuck terminal session to another account in one step.",
-    '它显示每个 Claude 账号的 5 小时和 7 天额度。它把最空闲的账号设为新会话的默认账号，并在账号快用完前切走。「换号续聊」能一步把卡住的终端会话换到别的账号上接着聊。'
+    "It shows every Claude account's 5-hour and 7-day quota. It makes the freest account the default for new sessions, and leaves an account before it runs out. Idle Chats move to the new default on their next message.",
+    '它显示每个 Claude 账号的 5 小时和 7 天额度。它把最空闲的账号设为新会话的默认账号，并在账号快用完前切走。空闲的 Chat 会在下一条消息时改用新的默认账号。'
   )}</p>
 <div class="wl-auto"><p>${state}</p>${toggle}</div>${wait}${single}
 <p class="wl-where">${tr(
@@ -379,12 +379,11 @@ function renderClassic(data: Snapshot | null, state: ViewState, now: number): st
   <h1>${tr('Claude quota', 'Claude 额度')}</h1>
   <div class="actions">
     ${autoSwitchToggle(data, working)}
-    <button class="secondary" data-action="resume"${working ? ' disabled' : ''}>↻ ${tr('Switch & resume', '换号续聊')}</button>
     <button class="icon" data-action="refresh" title="${tr('Refresh every account now', '立即刷新所有账号')}" aria-label="${tr('Refresh', '刷新')}"${working ? ' disabled' : ''}><svg class="${working ? 'spin' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
     ${gearButton()}
   </div>
 </div>`
-  const message = state.message ? `<div class="banner"><b>${tr('Switch & resume', '换号续聊')}</b> ${escapeHtml(state.message)}</div>` : ''
+  const message = state.message ? `<div class="banner"><b>${tr('Something went wrong', '出错了')}</b> ${escapeHtml(state.message)}</div>` : ''
   const { blocking, notes } = guides(data, working)
   if (blocking || !data) return `${head}${message}${blocking}`
   const error = data.error ? `<div class="banner full"><b>${tr('Refresh failed', '刷新失败')}</b> ${escapeHtml(data.error)}</div>` : ''

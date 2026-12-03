@@ -1,6 +1,6 @@
 // The plugin's worker: refreshes every account's usage on a timer, keeps the status bar current,
-// picks the default account for new Claude sessions, and runs 「换号续聊」. Orca keeps it running
-// while the plugin is enabled because it owns a status bar item.
+// picks the default account for new Claude sessions, and notifies when a waiting session is out
+// of quota. Orca keeps it running while the plugin is enabled because it owns a status bar item.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { realBackend, setBackendLog, type Backend } from './backend'
 import { getLang, langOf, setLang, tr, type Lang } from './i18n'
@@ -17,7 +17,6 @@ import {
   failover,
   nextPoll,
   looksLimited,
-  promptState,
   pct,
   pickBest,
   compactTooltip,
@@ -83,8 +82,6 @@ function emptySnapshot(): Snapshot {
 function num(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 let stopTimer: (() => void) | null = null
 /** Bumped by each activate and by deactivate, so a startup that finishes late arms nothing. */
@@ -460,133 +457,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  /** 「换号续聊」: move the focused workspace's Claude session to the freest account. */
-  async function switchAndResume(only?: string): Promise<string> {
-    const context = await orca.host.call('workspace.readContext')
-    const workspaceId = only ?? context?.workspaceId
-    if (!workspaceId) return fail(tr('No workspace is focused: open the workspace whose session you want to resume, then run this again.', '没有聚焦的工作区：先点开要续聊的工作区再执行。'))
-    const { agents } = await orca.host.call('agents.list', { workspaceId })
-    const claude = agents.filter((a) => a.agent === 'claude')
-    const inTerminal = claude.filter((a) => a.terminalId && a.sessionId)
-    if (inTerminal.length === 0) {
-      const why =
-        claude.length > 0
-          ? tr("This workspace's Claude session has no terminal or session id the plugin can use, so it cannot be resumed.", '这个工作区的 Claude 会话没有可用的终端或 sessionId，插件无法续上。')
-          : tr(
-              "This workspace has no Claude terminal session the plugin can see. Chat sessions are not in the plugin API's agent list, so the plugin cannot get their session id or take them over; a Chat moves to the new default account on its next message anyway. ",
-              '这个工作区里没有插件能看到的 Claude 终端会话。Chat 界面的会话不在插件 API 的 agents.list 里，插件拿不到它的 sessionId，也无法关闭或接管它；不过 Chat 在下一条消息时本来就会改用新的默认账号。'
-            )
-      return fail(
-        `${why}${tr('You can set a free account as the default in the panel, then resume by hand from Agent Session History.', '可以先在面板里把空闲账号设为默认，再在 Agent Session History 里手动 Resume。')}`
-      )
-    }
-
-    // Prefer a session that visibly hit its limit, then one waiting for a person, newest first.
-    const candidates = await Promise.all(
-      inTerminal.map(async (agent) => ({ agent, limited: await terminalLimited(agent.terminalId!) }))
-    )
-    const waitRank = (state: string) => (state === 'working' ? 1 : 0)
-    candidates.sort(
-      (a, b) =>
-        Number(b.limited) - Number(a.limited) ||
-        waitRank(a.agent.state) - waitRank(b.agent.state) ||
-        b.agent.stateStartedAt - a.agent.stateStartedAt
-    )
-    const { agent: target, limited } = candidates[0]
-    if (target.state === 'working' && !limited) {
-      return fail(
-        tr(
-          `"${target.title ?? 'Claude'}" is still working and shows no usage-limit message; switching would interrupt it. Run this again once it stops (or press Esc).`,
-          `「${target.title ?? 'Claude'}」还在工作中，没有看到额度上限提示，换号会打断它。等它停下来（或按 Esc 中断）后再执行。`
-        )
-      )
-    }
-
-    return moveSession(workspaceId, target.sessionId!, { terminalId: target.terminalId!, limited })
-  }
-
-  /** Selects the freest other account, stops the session's old terminal (if any) and resumes the
-   *  session there in a new terminal, typing 继续 once Claude is idle. */
-  async function moveSession(
-    workspaceId: string,
-    sessionId: string,
-    original: { terminalId: string; limited: boolean } | null
-  ): Promise<string> {
-    const fresh = await refresh({ autoSelect: false })
-    const rules = await settings()
-    // Right after a failover the new default is the place to go; otherwise move off the current one.
-    const justFailedOver = fresh.lastFailover && Date.now() - fresh.lastFailover.at < 10 * 60_000
-    const best = pickBest(fresh.rows, rules, Date.now(), justFailedOver ? null : fresh.currentId)
-    if (!best) return fail(tr('No account to switch to: every other account is over its candidate limit or has no data.', '没有可换的账号：其余账号都超过了候选上限或没有数据。'))
-
-    // Orca resumes a session only when no terminal runs it, so the old Claude has to stop first;
-    // if that fails nothing has changed yet.
-    try {
-      if (original?.limited) {
-        await orca.host.call('terminal.close', { terminalId: original.terminalId })
-        orca.log('switch & resume: old terminal hit the limit, closed it')
-      } else if (original) {
-        await orca.host.call('terminal.sendText', {
-          terminalId: original.terminalId,
-          text: '/exit',
-          enter: true
-        })
-        await waitUntilStopped(workspaceId, sessionId)
-        orca.log('switch & resume: no limit message, exited Claude and kept the terminal')
-      }
-    } catch (error) {
-      return fail(tr(`Could not stop Claude in the old terminal (${describe(error)}); the account was not changed.`, `没能停下原终端里的 Claude（${describe(error)}），账号没有切换。`))
-    }
-
-    if (best.id !== fresh.currentId) await select(best.id)
-    let resumed: { terminalId: string; started: boolean }
-    try {
-      resumed = await orca.host.call('agent.resume', { workspaceId, agent: 'claude', sessionId })
-    } catch (error) {
-      return fail(tr(`Switched to ${displayTeam(best.team)}, but Orca could not resume the session (${describe(error)}).`, `已切到 ${displayTeam(best.team)}，但 Orca 没能续上会话（${describe(error)}）。`))
-    }
-    if (!resumed.started) {
-      return fail(
-        tr(
-          `Switched to ${displayTeam(best.team)}, but Orca did not resume: the session still runs in another terminal. Quit Claude there and try again.`,
-          `已切到 ${displayTeam(best.team)}，但 Orca 没有启动续聊：这个会话仍在某个终端里运行。关掉那个终端里的 Claude 后再试。`
-        )
-      )
-    }
-    void orca.host.call('terminal.focus', { terminalId: resumed.terminalId }).catch(() => undefined)
-    const sent = await sendWhenReady(resumed.terminalId, tr('continue', '继续'))
-    const tail = {
-      sent: tr(' and sent "continue"', '并发送了「继续」'),
-      dialog: tr(
-        ', but Claude in the new terminal is showing a dialog you need to answer (managed settings, folder trust, …). The plugin never answers it for you: choose there, then type "continue".',
-        '，但新终端里 Claude 弹出了需要你确认的对话框（如组织 managed settings / 信任目录），插件不会替你确认：请在新终端里选择后手动输入「继续」'
-      ),
-      timeout: tr(', but the prompt was not ready within 45 seconds; type "continue" yourself', '，但 45 秒内没等到输入框就绪，请手动输入「继续」')
-    }[sent]
-    const team = displayTeam(best.team)
-    const old = !original
-      ? ''
-      : original.limited
-        ? tr(' The old terminal had hit the limit and was closed.', '原终端停在额度上限，已关闭。')
-        : tr(' The old terminal was kept (only Claude in it was exited).', '原终端已保留（只退出了里面的 Claude）。')
-    const message = tr(
-      `Switched to ${team} (5h ${pct(best.fiveHour)} · 7d ${pct(best.sevenDay)}) and resumed the session in a new terminal${tail}.${old}`,
-      `已切到 ${team}（5h ${pct(best.fiveHour)} · 7d ${pct(best.sevenDay)}），在新终端续上会话${tail}。${old}`
-    )
-    await notify(tr('Switch & resume', '换号续聊'), message)
-    return message
-  }
-
-  function describe(error: unknown): string {
-    return error instanceof Error ? error.message.split('\n')[0] : String(error)
-  }
-
-  async function fail(message: string): Promise<string> {
-    orca.log(`switch & resume not run: ${message}`)
-    await notify(tr('Switch & resume did not run', '换号续聊未执行'), message)
-    return message
-  }
-
   async function terminalLimited(terminalId: string): Promise<boolean> {
     try {
       const { lines } = await orca.host.call('terminal.read', { terminalId, maxLines: 60 })
@@ -596,36 +466,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function waitUntilStopped(workspaceId: string, sessionId: string): Promise<void> {
-    for (let i = 0; i < 20; i++) {
-      await sleep(500)
-      const { agents } = await orca.host.call('agents.list', { workspaceId })
-      if (!agents.some((a) => a.sessionId === sessionId && a.terminalId)) return
-    }
-  }
-
-  /** Types `text` once Claude's input is idle. Never types into a dialog: Enter there would
-   *  answer it (trust, managed settings) on the person's behalf. */
-  async function sendWhenReady(terminalId: string, text: string): Promise<'sent' | 'dialog' | 'timeout'> {
-    let state: ReturnType<typeof promptState> = 'starting'
-    for (let i = 0; i < 45; i++) {
-      await sleep(1000)
-      try {
-        const { lines } = await orca.host.call('terminal.read', { terminalId, maxLines: 80 })
-        state = promptState(lines)
-      } catch {
-        continue
-      }
-      if (state === 'ready') {
-        await sleep(800)
-        await orca.host.call('terminal.sendText', { terminalId, text, enter: true })
-        return 'sent'
-      }
-    }
-    return state === 'dialog' ? 'dialog' : 'timeout'
-  }
-
-  /** An agent stopped for a person: if the account is out of 5-hour quota, suggest 换号续聊. */
+  /** An agent stopped for a person: if the account is out of 5-hour quota, say what happens next. */
   async function onAgentWaiting(payload: {
     workspaceId: string | null
     terminalId?: string
@@ -665,8 +506,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     await notify(
       tr(`Claude quota full: ${team}`, `Claude 额度满了：${team}`),
       tr(
-        `"${title}" stopped: ${full ? `${team} has used ${pct(row?.fiveHour)} of its 5h quota` : 'the terminal shows a usage-limit message'}. Suggestion: run "Switch & resume" from the command palette (⌘⌥K)${to ? `; it would move to ${to}` : ''}.`,
-        `「${title}」停下了，${full ? `${team} 的 5 小时额度已用 ${pct(row?.fiveHour)}` : '终端里出现了额度上限提示'}。建议在命令面板运行「换号续聊」（⌘⌥K）${to ? `，会换到 ${to}` : ''}。`
+        `"${title}" stopped: ${full ? `${team} has used ${pct(row?.fiveHour)} of its 5h quota` : 'the terminal shows a usage-limit message'}. With auto-switch on, the plugin moves to a free account by itself; you can also set a free account as the default in the panel${to ? ` (the freest now: ${to})` : ''}. A Chat carries on with the new account on its next message; a terminal session does once Claude is restarted there.`,
+        `「${title}」停下了，${full ? `${team} 的 5 小时额度已用 ${pct(row?.fiveHour)}` : '终端里出现了额度上限提示'}。开着自动切换会自动换到空闲账号；也可以在面板里把空闲账号设为默认${to ? `（现在最空闲的是 ${to}）` : ''}。Chat 的下一条消息就会用新账号继续；终端会话要在终端里重新启动 Claude 后才会用新账号。`
       )
     )
   }
@@ -718,12 +559,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     await applyLanguage()
     return await reword()
   })
-  orca.panels.handle('session.switchAndResume', async (input) => ({
-    message: await switchAndResume(input.workspaceId)
-  }))
-  orca.panels.handle('session.resumeById', async ({ workspaceId, sessionId }) => ({
-    message: await moveSession(workspaceId, sessionId, null)
-  }))
   orca.commands.register('claude-balancer.refresh', async () => {
     const next = await refresh()
     const row = next.rows.find((r) => r.id === next.currentId)
@@ -743,7 +578,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     await setAutoSwitch(false)
     return tr('Auto-switch is off: the plugin will only suggest switches', '自动切换已关闭：插件只给建议，不会自己切换')
   })
-  orca.commands.register('claude-balancer.switchAndResume', () => switchAndResume())
   orca.events.on('agent.status.changed', (payload) => onAgentWaiting(payload))
   orca.settings.onDidChange(({ key }) => {
     if (key === 'language' || key === 'panelStyle') {

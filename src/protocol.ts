@@ -56,11 +56,6 @@ declare module 'orca' {
     'welcome.show': { output: Snapshot }
     /** Makes `id` the account new Claude sessions use. */
     'account.select': { input: { id: string }; output: Snapshot }
-    /** 换号续聊 for the focused workspace, or the one named (for `orca plugin dev request`). */
-    'session.switchAndResume': { input: { workspaceId?: string }; output: { message: string } }
-    /** 换号续聊 for a session no terminal runs (one stopped by hand, or a Chat session whose id is
-     *  known): no original terminal to stop. */
-    'session.resumeById': { input: { workspaceId: string; sessionId: string }; output: { message: string } }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel after a refresh or a selection. */

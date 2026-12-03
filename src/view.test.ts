@@ -57,10 +57,10 @@ test('current default is a status tag; set-as-default is a separate text action'
   assert.match(html, /★ 推荐/)
 })
 
-test('empty, error and resume message states', () => {
+test('empty, error and failed-action message states', () => {
   assert.match(renderPanel(null, { busy: true, message: null }, NOW), /正在读取额度/)
   assert.match(renderPanel({ ...snapshot, error: 'orca CLI failed' }, idle, NOW), /刷新失败/)
-  assert.match(renderPanel(snapshot, { busy: false, message: '已切到 X' }, NOW), /换号续聊<\/b> 已切到 X/)
+  assert.match(renderPanel(snapshot, { busy: false, message: 'boom' }, NOW), /出错了<\/b> boom/)
   assert.equal(escapeHtml(`<a href="x">'`), '&#60;a href=&#34;x&#34;&#62;&#39;')
 })
 
