@@ -6,6 +6,8 @@ import { realBackend, setBackendLog, type Backend } from './backend'
 import { getLang, langOf, setLang, tr, type Lang } from './i18n'
 import { effectiveLang, normalizePrefs, REFRESH_CHOICES, type Prefs } from './prefs'
 import type { Snapshot } from './protocol'
+import type { RenewRecord } from './renew'
+import { lastFailure, newUnrenewedWatch, storedRenewals, watchUnrenewed, withRenewal } from './renew-watch'
 import {
   DEFAULT_RULES,
   decide,
@@ -32,6 +34,8 @@ const LOCALE_KEY = 'locale'
 /** The first-open welcome card: 'pending' until Got it (auto-switch waits), 'again' when shown
  *  again from Settings (auto-switch does not wait), 'done' once dismissed. */
 const WELCOME_KEY = 'welcome'
+/** The last 100 renewal outcomes (time, account, result, method, reason); never a token. */
+const RENEWALS_KEY = 'renewals'
 type WelcomeState = 'pending' | 'again' | 'done'
 /** Re-check the current account at most this often when an agent stops for a person. */
 const LIMIT_CHECK_MS = 2 * 60_000
@@ -96,6 +100,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   const noticeAt = new Map<string, number>()
   /** Until a new user presses Got it on the welcome card, automatic switching never moves the default. */
   let welcome: WelcomeState = 'done'
+  /** Accounts whose quota cannot be read because their sign-in is not getting renewed. */
+  const unrenewed = newUnrenewedWatch()
+  /** The renewal history, kept in storage so it outlives the log. */
+  let renewals: RenewRecord[] = []
+  backend().onRenewal?.((entry) => {
+    if (mine !== generation) return
+    renewals = withRenewal(renewals, entry)
+    void orca.storage
+      .set(RENEWALS_KEY, renewals)
+      .catch((error) => orca.log(`renewal history not saved: ${error instanceof Error ? error.message : String(error)}`))
+  })
 
   /** The person's settings, with the leave thresholds raised to the candidate limits if below. */
   async function settings(): Promise<Settings> {
@@ -214,9 +229,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const fetchNow = options.currentOnly
         ? list.accounts.filter((a) => a.id === currentId || !previous.has(a.id))
         : list.accounts
-      const fetched = new Map(
-        (await Promise.all(fetchNow.map((a) => backend().usage(a)))).map((u) => [u.id, carryOver(u, now)])
-      )
+      const read = await Promise.all(fetchNow.map((a) => backend().usage(a)))
+      const fetched = new Map(read.map((u) => [u.id, carryOver(u, now)]))
       let usages: AccountUsage[] = list.accounts.map(
         (a) => fetched.get(a.id) ?? { ...previous.get(a.id)!, team: a.team }
       )
@@ -273,6 +287,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           .join('; ')}`
       )
       warnSignIns(usages, now)
+      warnUnrenewed(read, list.accounts, now)
       return await publish({
         rows: rank(usages, rules, now),
         currentId,
@@ -317,6 +332,32 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
       )
     }
+  }
+
+  /** An account whose token lapsed and that Claude Code has not renewed shows no quota. After
+   *  half an hour of that, say so: one notification for all such accounts, again after six hours
+   *  if it lasts. (A sign-in that lapsed for good is `auth`, and warnSignIns covers it.) */
+  function warnUnrenewed(read: AccountUsage[], accounts: { id: string; team: string }[], now: number): void {
+    const due = watchUnrenewed(
+      unrenewed,
+      read.map((u) => ({ id: u.id, unrenewed: u.errorKind === 'expired' })),
+      accounts.map((a) => a.id),
+      now
+    )
+    if (due.length === 0) return
+    const teams = accounts.filter((a) => due.includes(a.id)).map((a) => a.team)
+    const names = teams.map(displayTeam).join(tr(', ', '、'))
+    const why = lastFailure(renewals, teams)
+    orca.log(`quota unreadable for 30 min, sign-in not renewed: ${teams.join(', ')}${why ? ` (${why})` : ''}`)
+    void notify(
+      tr(`No quota for ${names}: sign-in not renewed`, `${names} 读不到额度：登录没续上`),
+      tr(
+        `Claude Code has not renewed ${teams.length > 1 ? 'these sign-ins' : 'this sign-in'} for over 30 minutes${why ? ` (${why})` : ''}. ` +
+          'Start Claude once on the account to renew it, and check that the claude command is installed and up to date. The plugin keeps retrying.',
+        `Claude Code 已经超过 30 分钟没能续上${teams.length > 1 ? '这些账号' : '这个账号'}的登录${why ? `（${why}）` : ''}。` +
+          '用这个账号开一次 Claude 就能续上；另外检查本机的 claude 命令是否已安装、是否是最新版。插件会继续重试。'
+      )
+    )
   }
 
   /** Auto-switch is off but the current account ran out: say what to do instead, once a while. */
@@ -716,8 +757,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   // The last snapshot answers panels at once after a restart, before the first refresh lands.
-  const loaded = Promise.all([orca.storage.get(SNAPSHOT_KEY), orca.storage.get(LOCALE_KEY), orca.storage.get(WELCOME_KEY)]).then(
-    async ([stored, locale, seen]) => {
+  const loaded = Promise.all([
+    orca.storage.get(SNAPSHOT_KEY),
+    orca.storage.get(LOCALE_KEY),
+    orca.storage.get(WELCOME_KEY),
+    orca.storage.get(RENEWALS_KEY)
+  ]).then(
+    async ([stored, locale, seen, history]) => {
+      // Outcomes that arrived before this read come after the stored ones.
+      renewals = [...storedRenewals(history), ...renewals].slice(-100)
       if (locale === 'en' || locale === 'zh') orcaLang = locale
       await applyLanguage()
       const last = stored as Snapshot | null

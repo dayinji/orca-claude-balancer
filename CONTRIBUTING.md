@@ -22,6 +22,7 @@ git config --local user.email 8064068+dayinji@users.noreply.github.com
 | `src/worker.ts` | The worker: timer and fast polling, failover and auto-select, status bar, Switch & resume, notifications |
 | `src/backend.ts` | Everything outside the plugin API: the `orca account` CLI, the macOS keychain, Anthropic's usage endpoint. Tokens never leave this file |
 | `src/renew.ts` | Keeping idle sign-ins renewed by running Claude Code (`claude -p /usage`, then one minimal model call). Sees expiry times only, never a token |
+| `src/renew-watch.ts` | When to notify that an account's sign-in is not getting renewed, and the stored history of renewals. Pure rules |
 | `src/scoring.ts` | Pure rules: candidate limit, leave threshold, switch gap, score, wording |
 | `src/view.ts` | The panel's markup and styles as pure functions of the worker's snapshot (first-run guides and the welcome card included) |
 | `src/panel.ts` | The HTML panel: draws `view.ts`, wires buttons to worker requests |

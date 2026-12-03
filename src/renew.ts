@@ -68,13 +68,39 @@ export function claudeCandidates(env: Record<string, string | undefined>): strin
  *  - `model`: the smallest model call there is, for a Claude Code whose /usage does not renew. */
 export type Method = 'usage' | 'model'
 
-/** Nothing of the user's setup takes part: no hooks, plugins, MCP servers or CLAUDE.md
- *  (--safe-mode, --strict-mcp-config), no tools, and no transcript on disk. */
-export function renewArgs(method: Method): string[] {
-  const quiet = ['--safe-mode', '--strict-mcp-config', '--no-session-persistence', '--tools', '', '--no-chrome']
-  const out = ['--output-format', 'json']
-  if (method === 'usage') return ['-p', '/usage', ...quiet, ...out]
-  return ['-p', 'Reply with: ok', '--model', 'haiku', ...quiet, '--disable-slash-commands', '--system-prompt', 'Reply with: ok', ...out]
+/** The options a run can do without, each with its value. They keep the user's setup out of
+ *  it: no hooks, plugins, MCP servers or CLAUDE.md (--safe-mode, --strict-mcp-config), no tools,
+ *  no transcript on disk; the model call also names the cheapest model and a one-line prompt. */
+const QUIET: string[][] = [['--safe-mode'], ['--strict-mcp-config'], ['--no-session-persistence'], ['--tools', ''], ['--no-chrome']]
+const OPTIONAL: Record<Method, string[][]> = {
+  usage: QUIET,
+  model: [['--model', 'haiku'], ...QUIET, ['--disable-slash-commands'], ['--system-prompt', 'Reply with: ok']]
+}
+
+/** The names of the options a method can be run without. */
+export function optionalFlags(method: Method): string[] {
+  return OPTIONAL[method].map((option) => option[0])
+}
+
+/** The arguments of a renewal run, without the optional flags in `dropped`. With all of them
+ *  dropped it is the smallest run there is: `-p <prompt> --output-format json`. */
+export function renewArgs(method: Method, dropped: ReadonlySet<string> = new Set()): string[] {
+  const kept = OPTIONAL[method].filter((option) => !dropped.has(option[0])).flat()
+  return ['-p', method === 'usage' ? '/usage' : 'Reply with: ok', ...kept, '--output-format', 'json']
+}
+
+/** Whether a run failed at reading its arguments, and over which option: the option's name,
+ *  '' when Claude Code names none we can read, null when it failed for another reason.
+ *  Claude Code reports these before it does anything else, as `error: unknown option '--x'` or
+ *  `error: option '--x <value>' argument missing` on stderr, with exit code 1. */
+export function refusedOption(error: unknown): string | null {
+  const e = (error ?? {}) as ExecFailure
+  if (e.killed || (e.code !== 1 && e.code !== 2)) return null
+  for (const line of (e.stderr ?? '').split('\n')) {
+    if (!/^\s*error: (unknown option|unknown argument|option) /i.test(line)) continue
+    return /'(--[A-Za-z0-9-]+)/.exec(line)?.[1] ?? ''
+  }
+  return null
 }
 
 /** The environment for Claude Code: this account's config dir, and nothing that would make it
@@ -132,7 +158,27 @@ export type RenewDeps = {
   workDir(): Promise<string>
   env(): Record<string, string | undefined>
   log(line: string): void
+  /** One line of the renewal history, as it happens. */
+  record?(entry: RenewRecord): void
   now(): number
+}
+
+/** What one renewal came to. Kept by the worker so a failure can be looked up later; holds
+ *  names, times and Claude Code's first line, never a token. */
+export type RenewRecord = {
+  at: number
+  team: string
+  /** `ok`: renewed. `not-yet`: asked ahead of time and Claude Code left the valid token alone.
+   *  `failed`: the token has lapsed and is still not renewed. */
+  result: 'ok' | 'not-yet' | 'failed'
+  /** How it was renewed, when it was. */
+  method?: Method
+  /** What each method tried came to, when it was not renewed. */
+  reason?: string
+  /** The Claude Code used: path and version. */
+  claude?: string
+  /** When the token lapses now. */
+  validUntil?: number
 }
 
 export type Renewer = {
@@ -152,6 +198,9 @@ export function makeRenewer(deps: RenewDeps): Renewer {
   /** Renewals run one at a time: each starts a Claude Code process. */
   let queue: Promise<unknown> = Promise.resolve()
   let lastPick = ''
+  /** The optional flags this Claude Code refused, per file, version and method: left out from
+   *  then on. A new version has a new key, so it is tried with all of them again. */
+  const droppedFor = new Map<string, Set<string>>()
 
   /** The newest Claude Code installed: an old one may not renew at all. CLAUDE_CLI_COMMAND,
    *  when set and runnable, wins. */
@@ -186,18 +235,35 @@ export function makeRenewer(deps: RenewDeps): Renewer {
     return picked
   }
 
-  /** One go at a method; null when it ran, else why it did not. */
-  async function attempt(claude: Claude, home: string, method: Method): Promise<string | null> {
-    try {
-      const out = await deps.exec(claude.file, renewArgs(method), {
-        env: claudeEnv(deps.env(), home),
-        cwd: await deps.workDir(),
-        timeoutMs: RUN_TIMEOUT_MS
-      })
-      const said = resultLine(out)
-      return said ? `exit 0, token unchanged: ${said}` : 'exit 0, token unchanged'
-    } catch (error) {
-      return failureReason(error)
+  /** One go at a method: what it came to, for the log. An option this Claude Code does not
+   *  take is left out and the run repeated, down to the smallest run. */
+  async function attempt(claude: Claude, home: string, method: Method): Promise<string> {
+    const key = `${claude.file} ${claude.version} ${method}`
+    const all = optionalFlags(method)
+    let dropped = droppedFor.get(key) ?? new Set<string>()
+    for (;;) {
+      try {
+        const out = await deps.exec(claude.file, renewArgs(method, dropped), {
+          env: claudeEnv(deps.env(), home),
+          cwd: await deps.workDir(),
+          timeoutMs: RUN_TIMEOUT_MS
+        })
+        const said = resultLine(out)
+        return said ? `exit 0, token unchanged: ${said}` : 'exit 0, token unchanged'
+      } catch (error) {
+        const flag = refusedOption(error)
+        // Not about an option, or even the smallest run is refused: nothing left to drop.
+        if (flag === null || dropped.size === all.length) return failureReason(error)
+        // Drop the option it names; if it names none of ours, drop them all.
+        const next = flag && all.includes(flag) && !dropped.has(flag) ? new Set([...dropped, flag]) : new Set(all)
+        const what = method === 'usage' ? '/usage' : 'the model call'
+        deps.log(
+          `renew: ${claude.file} ${claude.version} refused an option (${failureReason(error)}); ` +
+            `running ${what} without ${all.filter((name) => next.has(name)).join(' ')}`
+        )
+        dropped = next
+        droppedFor.set(key, dropped)
+      }
     }
   }
 
@@ -213,20 +279,26 @@ export function makeRenewer(deps: RenewDeps): Renewer {
     if (!claude) {
       failedAt.set(home, deps.now())
       deps.log(`renew ${team}: no claude command found (set CLAUDE_CLI_COMMAND); retrying in 10 min`)
+      if (before.expiresAt !== null && before.expiresAt <= deps.now()) {
+        deps.record?.({ at: deps.now(), team, result: 'failed', reason: 'no claude command found' })
+      }
       return
     }
     // Renewed means the expiry moved, not merely that the token still has time left.
-    const ok = async (how: string): Promise<boolean> => {
+    const using = `${claude.file} ${claude.version}`
+    const ok = async (method: Method): Promise<boolean> => {
+      const how = method === 'usage' ? '/usage, no quota used' : 'minimal model call'
       const fresh = await deps.expiry(home)
       if (!fresh || needsRenewal(fresh, deps.now()) || fresh.expiresAt === before.expiresAt) return false
       failedAt.delete(home)
       const until = fresh.expiresAt === null ? '' : `, valid until ${new Date(fresh.expiresAt).toISOString()}`
       deps.log(`renew ${team}: ok (${how}${until})`)
+      deps.record?.({ at: deps.now(), team, result: 'ok', method, claude: using, ...(fresh.expiresAt === null ? {} : { validUntil: fresh.expiresAt }) })
       return true
     }
     const tried: string[] = []
     tried.push(`/usage: ${await attempt(claude, home, 'usage')}`)
-    if (await ok('/usage, no quota used')) return
+    if (await ok('usage')) return
     const now = deps.now()
     if (before.expiresAt !== null && before.expiresAt > now) {
       // Still valid: Claude Code saw no reason to renew yet, and a model call would not change
@@ -234,21 +306,23 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       earlyFor.set(home, before.expiresAt)
       deps.log(
         `renew ${team}: not renewed ahead of time, token still valid until ${new Date(before.expiresAt).toISOString()}; ` +
-          `renewing once it lapses (${claude.file} ${claude.version}; ${tried.join('; ')})`
+          `renewing once it lapses (${using}; ${tried.join('; ')})`
       )
+      deps.record?.({ at: now, team, result: 'not-yet', reason: tried.join('; '), claude: using, validUntil: before.expiresAt })
       return
     }
     if ((modelCallAt.get(home) ?? -Infinity) + MODEL_CALL_EVERY_MS <= deps.now()) {
       modelCallAt.set(home, deps.now())
       tried.push(`model call: ${await attempt(claude, home, 'model')}`)
-      if (await ok('minimal model call')) return
+      if (await ok('model')) return
     } else {
       tried.push('model call: skipped, one was made in the last 7 h')
     }
     failedAt.set(home, deps.now())
     deps.log(
-      `renew ${team}: token lapsed and not renewed; retrying in 10 min (${claude.file} ${claude.version}; ${tried.join('; ')})`
+      `renew ${team}: token lapsed and not renewed; retrying in 10 min (${using}; ${tried.join('; ')})`
     )
+    deps.record?.({ at: deps.now(), team, result: 'failed', reason: tried.join('; '), claude: using })
   }
 
   return {
@@ -270,6 +344,7 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       modelCallAt.clear()
       earlyFor.clear()
       lastPick = ''
+      droppedFor.clear()
     }
   }
 }
@@ -329,6 +404,6 @@ async function workDir(): Promise<string> {
 }
 
 /** The renewer over the real machine; `expiry` and `log` come from the backend. */
-export function realRenewer(expiry: RenewDeps['expiry'], log: RenewDeps['log']): Renewer {
-  return makeRenewer({ exec, expiry, hasLiveSession, workDir, env: () => process.env, log, now: () => Date.now() })
+export function realRenewer(expiry: RenewDeps['expiry'], log: RenewDeps['log'], record?: RenewDeps['record']): Renewer {
+  return makeRenewer({ exec, expiry, hasLiveSession, workDir, env: () => process.env, log, record, now: () => Date.now() })
 }

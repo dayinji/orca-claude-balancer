@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { tr } from './i18n'
-import { needsRenewal, realRenewer, type Expiry } from './renew'
+import { needsRenewal, realRenewer, type Expiry, type RenewRecord } from './renew'
 import type { AccountUsage } from './scoring'
 
 export type Account = { id: string; team: string; home: string; organizationUuid: string | null }
@@ -21,6 +21,8 @@ export type Backend = {
   listAccounts(): Promise<AccountList>
   selectAccount(id: string): Promise<void>
   usage(account: Account): Promise<AccountUsage>
+  /** Where each renewal's outcome goes as it happens (the worker keeps the history). */
+  onRenewal?(sink: (entry: RenewRecord) => void): void
 }
 
 const ORCA_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -104,13 +106,16 @@ export function setBackendLog(fn: (line: string) => void): void {
   log = fn
 }
 
+let renewalSink: (entry: RenewRecord) => void = () => {}
+
 /** Renews idle accounts through Claude Code (see renew.ts). It is handed expiry times only. */
 const renewer = realRenewer(
   async (home) => {
     const credential = await readCredential(home)
     return credential && { expiresAt: credential.expiresAt, signInExpiresAt: credential.signInExpiresAt }
   },
-  (line) => log(line)
+  (line) => log(line),
+  (entry) => renewalSink(entry)
 )
 
 /** Test hook: forget remembered renewal failures. */
@@ -140,6 +145,10 @@ function lockedReason(body: any): { locked?: string } {
 }
 
 export const realBackend: Backend = {
+  onRenewal(sink) {
+    renewalSink = sink
+  },
+
   async listAccounts() {
     const result = await orcaJson(['account', 'list', '--agent', 'claude'])
     const accounts: Account[] = (result.accounts ?? []).map((a: any) => ({

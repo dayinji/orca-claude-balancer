@@ -7,11 +7,14 @@ import {
   failureReason,
   makeRenewer,
   needsRenewal,
+  optionalFlags,
   parseVersion,
+  refusedOption,
   RENEW_BEFORE_MS,
   renewArgs,
   type Expiry,
-  type RenewDeps
+  type RenewDeps,
+  type RenewRecord
 } from './renew'
 
 const t0 = Date.parse('2026-12-02T00:00:00Z')
@@ -38,6 +41,7 @@ function machine(options: {
     expiry: options.expiry === undefined ? lapsed : options.expiry,
     now: t0,
     logs: [] as string[],
+    records: [] as RenewRecord[],
     runs: [] as Call[],
     versionChecks: [] as string[],
     renewer: null as unknown as ReturnType<typeof makeRenewer>
@@ -59,6 +63,7 @@ function machine(options: {
     workDir: async () => '/tmp/clean',
     env: () => options.env ?? { HOME: '/home/u', PATH: '/usr/bin:/bin' },
     log: (line) => m.logs.push(line),
+    record: (entry) => m.records.push(entry),
     now: () => m.now
   }
   m.renewer = makeRenewer(deps)
@@ -324,4 +329,142 @@ test('a run that leaves the same expiry in place does not count as renewed', asy
   await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
   assert.equal(m.runs.length, 2)
   assert.match(m.logs[m.logs.length - 1], /^renew Account A: token lapsed and not renewed; retrying in 10 min/)
+})
+
+// --- options a newer or older Claude Code does not take ---
+
+const unknown = (flag: string) => ({ code: 1, stderr: `error: unknown option '${flag}'\n` })
+
+test('tells a refused option from any other failure', () => {
+  assert.equal(refusedOption(unknown('--safe-mode')), '--safe-mode')
+  assert.equal(refusedOption({ code: 1, stderr: "error: unknown option '--no-chrome'\n(Did you mean --chrome?)" }), '--no-chrome')
+  assert.equal(refusedOption({ code: 1, stderr: "error: option '--tools <tools...>' argument missing" }), '--tools')
+  assert.equal(refusedOption({ code: 1, stderr: 'error: unknown option' }), null)
+  assert.equal(refusedOption({ code: 1, stderr: 'error: unknown option -x' }), '')
+  assert.equal(refusedOption({ code: 1, stderr: 'API Error: 500 unknown option' }), null)
+  assert.equal(refusedOption({ code: 1, stdout: '{"is_error":true,"result":"Not logged in"}' }), null)
+  assert.equal(refusedOption({ killed: true, stderr: "error: unknown option '--safe-mode'" }), null)
+})
+
+test('the smallest runs keep only the prompt and the output format', () => {
+  assert.deepEqual(renewArgs('usage', new Set(optionalFlags('usage'))), ['-p', '/usage', '--output-format', 'json'])
+  assert.deepEqual(renewArgs('model', new Set(optionalFlags('model'))), ['-p', 'Reply with: ok', '--output-format', 'json'])
+  const args = renewArgs('usage', new Set(['--tools']))
+  assert.ok(!args.includes('--tools') && !args.includes(''))
+  assert.ok(args.includes('--safe-mode'))
+})
+
+test('an option Claude Code no longer takes is left out, logged, and remembered', async () => {
+  const gone = new Set(['--safe-mode', '--no-chrome'])
+  const m = machine({
+    onRun: (call, mm) => {
+      const bad = call.args.find((a) => gone.has(a))
+      if (bad) throw unknown(bad)
+      return renewed(call, mm)
+    }
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  // Refused twice, each time over one option; the third run goes through, in the clean directory.
+  assert.equal(m.runs.length, 3)
+  assert.deepEqual(m.runs[2].args, ['-p', '/usage', '--strict-mcp-config', '--no-session-persistence', '--tools', '', '--output-format', 'json'])
+  assert.equal(m.runs[2].cwd, '/tmp/clean')
+  assert.deepEqual(m.logs.slice(1), [
+    `renew: ${NEW} 2.1.333 refused an option (exit 1: error: unknown option '--safe-mode'); running /usage without --safe-mode`,
+    `renew: ${NEW} 2.1.333 refused an option (exit 1: error: unknown option '--no-chrome'); running /usage without --safe-mode --no-chrome`,
+    `renew Account A: ok (/usage, no quota used, valid until ${new Date(fresh.expiresAt!).toISOString()})`
+  ])
+  // The next renewal starts from the arguments that worked.
+  m.expiry = lapsed
+  m.now += hour
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.length, 4)
+  assert.deepEqual(m.runs[3].args, m.runs[2].args)
+})
+
+test('a refusal that names none of our options falls back to the smallest run', async () => {
+  const m = machine({
+    onRun: (call, mm) => {
+      if (call.args.length > 4) throw { code: 1, stderr: 'error: unknown option -x' }
+      return renewed(call, mm)
+    }
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage'), ['-p', '/usage', '--output-format', 'json']])
+  assert.match(m.logs[1], /running \/usage without --safe-mode --strict-mcp-config --no-session-persistence --tools --no-chrome$/)
+})
+
+test('when even the smallest run is refused it gives up and says why', async () => {
+  const m = machine({ onRun: () => { throw unknown('--output-format') } })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  // /usage: full, then smallest; the model call the same.
+  assert.equal(m.runs.length, 4)
+  assert.match(m.logs[m.logs.length - 1], /token lapsed and not renewed; .*\/usage: exit 1: error: unknown option '--output-format'; model call: exit 1: error: unknown option '--output-format'\)$/)
+})
+
+test('a failure that is not about options is not retried with fewer of them', async () => {
+  const m = machine({ onRun: () => { throw { code: 1, stderr: 'API Error: 500' } } })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage'), renewArgs('model')])
+})
+
+test('the model call drops its own options the same way', async () => {
+  const m = machine({
+    onRun: (call, mm) => {
+      const model = call.args[1] !== '/usage'
+      if (!model) return ''
+      if (call.args.includes('--system-prompt')) throw unknown('--system-prompt')
+      return renewed(call, mm)
+    }
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  const last = m.runs[m.runs.length - 1].args
+  assert.ok(!last.includes('--system-prompt'))
+  assert.equal(last.filter((a) => a === 'Reply with: ok').length, 1)
+  assert.equal(last[last.indexOf('--model') + 1], 'haiku')
+  assert.match(m.logs[m.logs.length - 2], /running the model call without --system-prompt$/)
+})
+
+test('a new Claude Code version is tried with every option again', async () => {
+  const versions: Record<string, string> = { [NEW]: '2.1.333 (Claude Code)' }
+  const m = machine({
+    versions,
+    onRun: (call, mm) => {
+      if (versions[NEW].startsWith('2.1.333') && call.args.includes('--safe-mode')) throw unknown('--safe-mode')
+      return renewed(call, mm)
+    }
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  versions[NEW] = '2.1.400 (Claude Code)'
+  m.expiry = lapsed
+  m.now += hour
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(m.runs[m.runs.length - 1].args, renewArgs('usage'))
+})
+
+// --- the history ---
+
+test('every outcome is recorded: renewed, left alone ahead of time, failed', async () => {
+  const good = machine({ onRun: renewed })
+  await good.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(good.records, [
+    { at: t0, team: 'Account A', result: 'ok', method: 'usage', claude: `${NEW} 2.1.333`, validUntil: fresh.expiresAt! }
+  ])
+
+  const soon: Expiry = { expiresAt: t0 + 3 * 60_000, signInExpiresAt: t0 + 20 * day }
+  const early = machine({ expiry: soon, onRun: () => '' })
+  await early.renewer.renewIfDue('/acct/a', 'Account A', soon)
+  assert.deepEqual(early.records, [
+    { at: t0, team: 'Account A', result: 'not-yet', reason: '/usage: exit 0, token unchanged', claude: `${NEW} 2.1.333`, validUntil: soon.expiresAt! }
+  ])
+
+  const bad = machine({ onRun: () => { throw { code: 1, stderr: 'API Error: 500 sk-ant-oat01-abc_DEF' } } })
+  await bad.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(bad.records.length, 1)
+  assert.equal(bad.records[0].result, 'failed')
+  assert.equal(bad.records[0].reason, '/usage: exit 1: API Error: 500 [redacted]; model call: exit 1: API Error: 500 [redacted]')
+  assert.ok(!JSON.stringify(bad.records).includes('abc_DEF'))
+
+  const none = machine({ versions: {} })
+  await none.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(none.records, [{ at: t0, team: 'Account A', result: 'failed', reason: 'no claude command found' }])
 })

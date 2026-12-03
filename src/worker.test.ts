@@ -351,3 +351,76 @@ test('Show the welcome again brings the card back without holding auto-switch', 
   assert.deepEqual(selected, ['b'], 'auto-switch still acts')
   assert.equal((await worker.request('welcome.dismiss')).welcome, null)
 })
+
+/** Runs `fn` with the clock moved forward by `ms`. */
+async function later<T>(ms: number, fn: () => Promise<T>): Promise<T> {
+  const real = Date.now
+  Date.now = () => real() + ms
+  try {
+    return await fn()
+  } finally {
+    Date.now = real
+  }
+}
+
+test('accounts whose sign-in stays unrenewed for half an hour get one notification, with the reason', async () => {
+  const state: Record<string, Partial<AccountUsage>> = {
+    a: {},
+    b: { fiveHour: null, sevenDay: null, errorKind: 'expired', error: 'x' },
+    c: { fiveHour: null, sevenDay: null, errorKind: 'expired', error: 'x' },
+    // A sign-in that lapsed for good has its own notification.
+    d: { fiveHour: null, sevenDay: null, errorKind: 'auth', error: 'x' }
+  }
+  fakeBackend(state, 'a')
+  const backend = (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend!
+  let sink: Parameters<NonNullable<Backend['onRenewal']>>[0] = () => {}
+  backend.onRenewal = (fn) => {
+    sink = fn
+  }
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
+  const notes = () => worker!.host.callsOf('notifications.show') as { title: string; body: string }[]
+  await worker.request('usage.refresh')
+  sink({ at: Date.now(), team: 'Team b', result: 'failed', reason: '/usage: exit 1: API Error: 500', claude: '/bin/claude 2.1.333' })
+  await later(20 * 60_000, () => worker!.request('usage.refresh'))
+  assert.equal(notes().length, 0)
+  await later(31 * 60_000, () => worker!.request('usage.refresh'))
+  assert.equal(notes().length, 1)
+  assert.equal(notes()[0].title, 'Team b、Team c 读不到额度：登录没续上')
+  assert.match(notes()[0].body, /超过 30 分钟没能续上这些账号的登录（\/usage: exit 1: API Error: 500）。用这个账号开一次 Claude/)
+  // Still failing an hour on: no second notification within six hours.
+  await later(2 * 3_600_000, () => worker!.request('usage.refresh'))
+  assert.equal(notes().length, 1)
+  await later(7 * 3_600_000, () => worker!.request('usage.refresh'))
+  assert.equal(notes().length, 2)
+  // Both read again, then one fails anew: it starts over.
+  state.b = {}
+  state.c = {}
+  await later(8 * 3_600_000, () => worker!.request('usage.refresh'))
+  state.c = { fiveHour: null, sevenDay: null, errorKind: 'expired', error: 'x' }
+  await later(8 * 3_600_000 + 60_000, () => worker!.request('usage.refresh'))
+  assert.equal(notes().length, 2)
+  await later(8 * 3_600_000 + 32 * 60_000, () => worker!.request('usage.refresh'))
+  assert.equal(notes().length, 3)
+  assert.equal(notes()[2].title, 'Team c 读不到额度：登录没续上')
+  assert.match(notes()[2].body, /没能续上这个账号的登录。用这个账号/)
+})
+
+test('renewal outcomes are kept in storage, after the ones already there, a hundred at most', async () => {
+  fakeBackend({ a: {} }, 'a')
+  const backend = (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend!
+  let sink: Parameters<NonNullable<Backend['onRenewal']>>[0] = () => {}
+  backend.onRenewal = (fn) => {
+    sink = fn
+  }
+  const old = Array.from({ length: 99 }, (_, i) => ({ at: i, team: 'Team a', result: 'ok', method: 'usage' }))
+  const host = seenHost({ storage: { renewals: old } })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.refresh')
+  sink({ at: 1000, team: 'Team a', result: 'failed', reason: '/usage: exit 1: API Error: 500', claude: '/bin/claude 2.1.333' })
+  sink({ at: 2000, team: 'Team a', result: 'ok', method: 'model', claude: '/bin/claude 2.1.333', validUntil: 9000 })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const kept = host.data().storage.renewals as { at: number; result: string }[]
+  assert.equal(kept.length, 100)
+  assert.equal(kept[0].at, 1)
+  assert.deepEqual(kept.slice(-2).map((e) => [e.at, e.result]), [[1000, 'failed'], [2000, 'ok']])
+})
