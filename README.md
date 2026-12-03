@@ -38,7 +38,7 @@ Orca then asks you to approve what the plugin may do. Here is why it needs each 
 
 | Access | Why |
 | --- | --- |
-| Run its own code (trusted worker) | To run `orca account list` / `orca account select` (the plugin API has no account methods), to read each account's Claude sign-in from the macOS keychain with `security`, and to call Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`). |
+| Run its own code (trusted worker) | To run `orca account list` / `orca account select` (the plugin API has no account methods), to read each account's Claude sign-in from the macOS keychain with `security`, to call Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`), and to run your own `claude` once for an idle account whose sign-in needs renewing (see Limits). |
 | Notifications | To tell you when it switched, or suggests switching. |
 | Workspaces, agents and terminals | For **Switch & resume**: to find the Claude terminal session in the focused workspace, stop it, resume it on another account and type “continue”. |
 | Storage and settings | Its last usage snapshot, the panel language, and your settings. |
@@ -93,11 +93,12 @@ A leave threshold set below the candidate limit counts as the candidate limit, s
 - **Switch & resume** works on terminal sessions in the focused workspace. If Claude is still working and shows no usage-limit message, it does nothing, so it never interrupts work.
 - A switch changes the default for **new** sessions and idle Chats. A running terminal session keeps its account until it is resumed.
 - The plugin API does not say which account a running session uses, so the limit reminder looks at the current default account plus the terminal's own usage-limit text.
+- An account nobody uses stops answering after about 8 hours, until Claude Code renews its sign-in. The plugin has Claude Code do that: for an idle account whose token has lapsed it runs the newest `claude` it finds with `-p /usage` (no model call, no quota), in an empty temporary directory, without your hooks, plugins, MCP servers or a transcript. Only if that does not renew the token it makes one minimal call to the cheapest model (about 1,000 input tokens), at most once per account every 7 hours. The plugin itself never reads or sends a refresh token. Accounts with a running session are left to renew themselves.
 - Anthropic's usage endpoint rate-limits bursts (HTTP 429). The plugin retries, backs off, and keeps the last good numbers for up to an hour, marked “old data”.
 
 ## Privacy
 
-Everything runs on your Mac. The plugin talks only to the `orca` command line on your machine, the macOS keychain (read only) and `api.anthropic.com` (each account's own usage). It sends nothing anywhere else and collects no telemetry. Logs (`orca plugin logs`) contain account names and percentages only.
+Everything runs on your Mac. The plugin talks only to the `orca` command line on your machine, the macOS keychain (read only), your own `claude` (to renew an idle sign-in) and `api.anthropic.com` (each account's own usage). It sends nothing anywhere else and collects no telemetry. Logs (`orca plugin logs`) contain account names, percentages and, for renewals, the path and version of the `claude` used; never a token.
 
 ## Uninstall
 

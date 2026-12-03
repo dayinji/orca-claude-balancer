@@ -1,9 +1,10 @@
 // Everything that reaches outside Orca's plugin API: the `orca account` CLI (the API has no
-// account methods), the macOS keychain and Anthropic's usage endpoint. Tokens stay in local
+// account methods), the macOS keychain and Anthropic's usage endpoint (renew.ts runs Claude Code). Tokens stay in local
 // variables here and never leave this file: not in logs, storage, posts or notifications.
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { tr } from './i18n'
+import { needsRenewal, realRenewer, type Expiry } from './renew'
 import type { AccountUsage } from './scoring'
 
 export type Account = { id: string; team: string; home: string; organizationUuid: string | null }
@@ -44,13 +45,7 @@ async function orcaJson(args: string[]): Promise<any> {
   return parsed.result
 }
 
-type Credential = {
-  token: string
-  /** When the access token lapses (a few hours after Claude Code last renewed it). */
-  expiresAt: number | null
-  /** When the sign-in itself lapses (about 30 days after logging in; renewing does not move it). */
-  signInExpiresAt: number | null
-}
+type Credential = Expiry & { token: string }
 
 async function readCredential(home: string): Promise<Credential | null> {
   // Same lookup as Claude Code: the service is suffixed with sha256(config dir)[:8].
@@ -103,73 +98,24 @@ export function resetRateLimits(): void {
   rateLimitedUntil.clear()
 }
 
-/** Renew an access token this close to lapsing, before reading usage with it. */
-const RENEW_BEFORE_MS = 10 * 60_000
-/** After a renewal that did not take, leave the account alone this long. */
-const RENEW_FAILED_PAUSE_MS = 10 * 60_000
-
-/** Whether the access token should be renewed before use: lapsed or about to, while the
- *  sign-in itself still holds (past that only a new login helps). */
-export function needsRenewal(credential: Pick<Credential, 'expiresAt' | 'signInExpiresAt'>, now = Date.now()): boolean {
-  if (credential.expiresAt === null || credential.expiresAt - RENEW_BEFORE_MS > now) return false
-  return credential.signInExpiresAt === null || credential.signInExpiresAt > now
-}
-
-/** Where Claude Code may be installed; the worker's PATH often lacks ~/.local/bin. */
-function claudeCandidates(): string[] {
-  const home = process.env.HOME
-  return [
-    process.env.CLAUDE_CLI_COMMAND,
-    home ? `${home}/.local/bin/claude` : undefined,
-    '/opt/homebrew/bin/claude',
-    '/usr/local/bin/claude',
-    'claude'
-  ].filter((c): c is string => !!c)
-}
-
-const renewFailedAt = new Map<string, number>()
-
-/** Where renewal failures are reported; the worker points it at orca.log. Never gets a token. */
+/** Where renewals are reported; the worker points it at orca.log. Never gets a token. */
 let log: (line: string) => void = () => {}
 export function setBackendLog(fn: (line: string) => void): void {
   log = fn
 }
 
-/** First line of a failed command, without anything that looks like a credential. */
-function failureLine(error: unknown): string {
-  const e = error as { code?: unknown; signal?: unknown; killed?: unknown; message?: unknown }
-  const first = String(e?.message ?? error).split('\n')[0].replace(/sk-ant-[\w-]+/g, '[redacted]').slice(0, 200)
-  return `${e?.killed ? 'timed out; ' : ''}code ${String(e?.code ?? '?')}: ${first}`
-}
-/** Renewals run one at a time: each starts a Claude Code process. */
-let renewQueue: Promise<unknown> = Promise.resolve()
-
-/** Let Claude Code renew one account's access token: `claude auth status` with that account's
- *  config dir refreshes a lapsed token and writes it back to the keychain itself. It calls no
- *  model, so it costs no quota, and the plugin never touches the refresh token. */
-function renew(home: string, team: string): Promise<boolean> {
-  const job = renewQueue.then(async () => {
-    const env = { ...process.env, CLAUDE_CONFIG_DIR: home }
-    for (const file of claudeCandidates()) {
-      try {
-        await run(file, ['auth', 'status'], 60_000, env)
-        return true
-      } catch (error) {
-        if ((error as { code?: unknown })?.code === 'ENOENT') continue
-        log(`renew ${team}: claude auth status failed (${failureLine(error)})`)
-        return false
-      }
-    }
-    log(`renew ${team}: no claude command found (set CLAUDE_CLI_COMMAND)`)
-    return false
-  })
-  renewQueue = job.catch(() => undefined)
-  return job
-}
+/** Renews idle accounts through Claude Code (see renew.ts). It is handed expiry times only. */
+const renewer = realRenewer(
+  async (home) => {
+    const credential = await readCredential(home)
+    return credential && { expiresAt: credential.expiresAt, signInExpiresAt: credential.signInExpiresAt }
+  },
+  (line) => log(line)
+)
 
 /** Test hook: forget remembered renewal failures. */
 export function resetRenewals(): void {
-  renewFailedAt.clear()
+  renewer.reset()
 }
 
 function minutesLeft(until: number, now = Date.now()): number {
@@ -225,16 +171,10 @@ export const realBackend: Backend = {
     if (blockedUntil > now) return { ...base, errorKind: 'rate', error: rateLimitedError(blockedUntil) }
     let credential = await readCredential(account.home)
     if (!credential) return { ...base, errorKind: 'auth', error: tr('no sign-in found in the keychain', '钥匙串里没有找到登录凭据') }
-    if (needsRenewal(credential, now) && (renewFailedAt.get(account.home) ?? 0) + RENEW_FAILED_PAUSE_MS <= now) {
-      // An idle account's access token lapses after a few hours; renew it the way Claude Code would.
-      if (await renew(account.home, account.team)) credential = (await readCredential(account.home)) ?? credential
-      if (needsRenewal(credential, Date.now())) {
-        renewFailedAt.set(account.home, now)
-        log(`renew ${account.team}: token still lapsed after renewing; retrying in 10 min`)
-      } else {
-        renewFailedAt.delete(account.home)
-        log(`renew ${account.team}: ok`)
-      }
+    if (needsRenewal(credential, now)) {
+      // An idle account's access token lapses after a few hours; have Claude Code renew it.
+      await renewer.renewIfDue(account.home, account.team, credential)
+      credential = (await readCredential(account.home)) ?? credential
     }
     const signIn = credential.signInExpiresAt === null ? {} : { signInExpiresAt: credential.signInExpiresAt }
     if (credential.signInExpiresAt !== null && credential.signInExpiresAt <= now) {

@@ -1,0 +1,261 @@
+import { assert, test } from 'orca/testing'
+import {
+  claudeCandidates,
+  claudeEnv,
+  compareVersions,
+  failureReason,
+  makeRenewer,
+  needsRenewal,
+  parseVersion,
+  renewArgs,
+  type Expiry,
+  type RenewDeps
+} from './renew'
+
+const t0 = Date.parse('2026-12-02T00:00:00Z')
+const hour = 3600_000
+const day = 24 * hour
+const lapsed: Expiry = { expiresAt: t0 - hour, signInExpiresAt: t0 + 20 * day }
+const fresh: Expiry = { expiresAt: t0 + 8 * hour, signInExpiresAt: t0 + 20 * day }
+
+const NEW = '/home/u/.local/bin/claude'
+const OLD = '/opt/homebrew/bin/claude'
+
+type Call = { file: string; args: string[]; env?: Record<string, string | undefined>; cwd?: string }
+
+/** A machine with two Claude Code installs and one account, "Account A", at /acct/a. */
+function machine(options: {
+  expiry?: Expiry | null
+  /** What a renewal run does: return stdout, throw an ExecFailure, or set `m.expiry`. */
+  onRun?: (call: Call, m: ReturnType<typeof machine>) => string
+  versions?: Record<string, string>
+  live?: boolean
+  env?: Record<string, string | undefined>
+}) {
+  const m = {
+    expiry: options.expiry === undefined ? lapsed : options.expiry,
+    now: t0,
+    logs: [] as string[],
+    runs: [] as Call[],
+    versionChecks: [] as string[],
+    renewer: null as unknown as ReturnType<typeof makeRenewer>
+  }
+  const versions = options.versions ?? { [NEW]: '2.1.333 (Claude Code)', [OLD]: '2.1.193 (Claude Code)' }
+  const deps: RenewDeps = {
+    async exec(file, args, opts) {
+      if (args[0] === '--version') {
+        m.versionChecks.push(file)
+        if (!(file in versions)) throw { code: 'ENOENT' }
+        return versions[file]
+      }
+      const call = { file, args, env: opts.env, cwd: opts.cwd }
+      m.runs.push(call)
+      return options.onRun ? options.onRun(call, m) : ''
+    },
+    expiry: async () => m.expiry,
+    hasLiveSession: async () => options.live ?? false,
+    workDir: async () => '/tmp/clean',
+    env: () => options.env ?? { HOME: '/home/u', PATH: '/usr/bin:/bin' },
+    log: (line) => m.logs.push(line),
+    now: () => m.now
+  }
+  m.renewer = makeRenewer(deps)
+  return m
+}
+
+const renewed = (_call: Call, m: ReturnType<typeof machine>): string => {
+  m.expiry = fresh
+  return '{"result":"Current session: 0% used"}'
+}
+
+test('renews an access token that has lapsed or is about to', () => {
+  assert.equal(needsRenewal({ expiresAt: t0 - 1, signInExpiresAt: t0 + 20 * day }, t0), true)
+  assert.equal(needsRenewal({ expiresAt: t0 + 5 * 60_000, signInExpiresAt: t0 + 20 * day }, t0), true)
+  assert.equal(needsRenewal({ expiresAt: t0 + hour, signInExpiresAt: t0 + 20 * day }, t0), false)
+  assert.equal(needsRenewal({ expiresAt: t0 + 5 * 60_000, signInExpiresAt: t0 + 20 * day }, t0, 0), false)
+})
+
+test('does not try to renew once the sign-in itself has lapsed, or without an expiry', () => {
+  assert.equal(needsRenewal({ expiresAt: t0 - 1, signInExpiresAt: t0 - 1 }, t0), false)
+  assert.equal(needsRenewal({ expiresAt: null, signInExpiresAt: null }, t0), false)
+  assert.equal(needsRenewal({ expiresAt: t0 - 1, signInExpiresAt: null }, t0), true)
+})
+
+test('reads and orders Claude Code versions', () => {
+  assert.deepEqual(parseVersion('2.1.333 (Claude Code)'), [2, 1, 333])
+  assert.equal(parseVersion('command not found'), null)
+  assert.ok(compareVersions([2, 1, 333], [2, 1, 193]) > 0)
+  assert.ok(compareVersions([2, 2, 0], [2, 1, 999]) > 0)
+  assert.equal(compareVersions([2, 1, 5], [2, 1, 5]), 0)
+})
+
+test('looks for Claude Code in the usual places and on PATH, as full paths', () => {
+  const found = claudeCandidates({ HOME: '/home/u', PATH: '/usr/bin:relative:/opt/homebrew/bin/:' })
+  assert.deepEqual(found, ['/home/u/.local/bin/claude', '/opt/homebrew/bin/claude', '/usr/local/bin/claude', '/usr/bin/claude'])
+})
+
+test('the /usage run calls no model and leaves the user setup out', () => {
+  const args = renewArgs('usage')
+  assert.deepEqual(args.slice(0, 2), ['-p', '/usage'])
+  for (const flag of ['--safe-mode', '--strict-mcp-config', '--no-session-persistence']) assert.ok(args.includes(flag), flag)
+  assert.equal(args[args.indexOf('--tools') + 1], '')
+  assert.ok(!args.includes('--model'))
+})
+
+test('the fallback is one short call to the cheapest model, without tools or a transcript', () => {
+  const args = renewArgs('model')
+  assert.equal(args[args.indexOf('--model') + 1], 'haiku')
+  for (const flag of ['--safe-mode', '--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands']) {
+    assert.ok(args.includes(flag), flag)
+  }
+  assert.equal(args[args.indexOf('--tools') + 1], '')
+})
+
+test('Claude Code gets the account config dir and no other way to sign in', () => {
+  const env = claudeEnv({ HOME: '/home/u', ANTHROPIC_API_KEY: 'x', CLAUDE_CODE_OAUTH_TOKEN: 'y', CLAUDE_CONFIG_DIR: '/other' }, '/acct/a')
+  assert.equal(env.CLAUDE_CONFIG_DIR, '/acct/a')
+  assert.equal(env.HOME, '/home/u')
+  assert.ok(!('ANTHROPIC_API_KEY' in env))
+  assert.ok(!('CLAUDE_CODE_OAUTH_TOKEN' in env))
+})
+
+test('a failure names the exit code or cause and the first line, never a token', () => {
+  assert.equal(failureReason({ code: 1, stderr: "error: unknown option '--safe-mode'\nmore" }), "exit 1: error: unknown option '--safe-mode'")
+  assert.equal(failureReason({ code: 1, stdout: '{"is_error":true,"result":"Not logged in"}' }), 'exit 1: Not logged in')
+  assert.equal(failureReason({ killed: true, signal: 'SIGTERM' }), 'timed out after 60s')
+  assert.equal(failureReason({ code: 'ENOENT' }), 'ENOENT')
+  assert.ok(!failureReason({ code: 1, stderr: 'bad sk-ant-oat01-abc_DEF-123' }).includes('abc_DEF'))
+})
+
+test('renews a lapsed idle account with /usage, on the newest Claude Code, in a clean directory', async () => {
+  const m = machine({ onRun: renewed })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.length, 1)
+  assert.equal(m.runs[0].file, NEW)
+  assert.deepEqual(m.runs[0].args, renewArgs('usage'))
+  assert.equal(m.runs[0].cwd, '/tmp/clean')
+  assert.equal(m.runs[0].env?.CLAUDE_CONFIG_DIR, '/acct/a')
+  assert.deepEqual(m.logs, [
+    `renew: using ${NEW} (2.1.333)`,
+    `renew Account A: ok (/usage, no quota used, valid until ${new Date(fresh.expiresAt!).toISOString()})`
+  ])
+})
+
+test('picks the newest install even when an older one comes first', async () => {
+  const m = machine({ onRun: renewed, versions: { [NEW]: '2.1.193 (Claude Code)', '/usr/local/bin/claude': '2.2.0 (Claude Code)' } })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs[0].file, '/usr/local/bin/claude')
+  assert.equal(m.logs[0], 'renew: using /usr/local/bin/claude (2.2.0)')
+})
+
+test('CLAUDE_CLI_COMMAND wins when it runs', async () => {
+  const custom = '/custom/claude'
+  const m = machine({
+    onRun: renewed,
+    env: { HOME: '/home/u', PATH: '', CLAUDE_CLI_COMMAND: custom },
+    versions: { [custom]: '2.1.100 (Claude Code)', [NEW]: '2.1.333 (Claude Code)' }
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs[0].file, custom)
+})
+
+test('falls back to one minimal model call when /usage leaves the token lapsed', async () => {
+  const m = machine({
+    onRun: (call, mm) => {
+      if (call.args.includes('--model')) mm.expiry = fresh
+      return '{"result":"/usage isn\'t available in this environment."}'
+    }
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage'), renewArgs('model')])
+  assert.match(m.logs[m.logs.length - 1], /^renew Account A: ok \(minimal model call, valid until /)
+})
+
+test('a failed renewal logs which Claude Code ran, its version and why, then waits ten minutes', async () => {
+  const m = machine({
+    onRun: (call) => {
+      if (call.args.includes('--model')) throw { code: 1, stderr: 'API Error: 500' }
+      return '{"result":"/usage isn\'t available in this environment."}'
+    }
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(
+    m.logs[m.logs.length - 1],
+    `renew Account A: token still lapsed after renewing; retrying in 10 min (${NEW} 2.1.333; ` +
+      "/usage: exit 0, token unchanged: /usage isn't available in this environment.; model call: exit 1: API Error: 500)"
+  )
+  // Within the pause nothing runs.
+  m.now += 9 * 60_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.length, 2)
+  // After it, /usage is tried again, but the model call waits out its 7 hours.
+  m.now += 2 * 60_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(m.runs.map((r) => r.args.includes('--model')), [false, true, false])
+  assert.match(m.logs[m.logs.length - 1], /model call: skipped, one was made in the last 7 h\)$/)
+  m.now += 7 * hour
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.filter((r) => r.args.includes('--model')).length, 2)
+})
+
+test('says so when no Claude Code is installed', async () => {
+  const m = machine({ versions: {} })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.length, 0)
+  assert.deepEqual(m.logs, ['renew Account A: no claude command found (set CLAUDE_CLI_COMMAND); retrying in 10 min'])
+})
+
+test('leaves an account in use alone until its token has actually lapsed', async () => {
+  const soon: Expiry = { expiresAt: t0 + 5 * 60_000, signInExpiresAt: t0 + 20 * day }
+  const busy = machine({ expiry: soon, live: true, onRun: renewed })
+  await busy.renewer.renewIfDue('/acct/a', 'Account A', soon)
+  assert.equal(busy.runs.length, 0)
+  assert.equal(busy.versionChecks.length, 0)
+
+  const idle = machine({ expiry: soon, live: false, onRun: renewed })
+  await idle.renewer.renewIfDue('/acct/a', 'Account A', soon)
+  assert.equal(idle.runs.length, 1)
+
+  // A session left open but idle does not renew by itself: once lapsed, step in.
+  const open = machine({ expiry: lapsed, live: true, onRun: renewed })
+  await open.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(open.runs.length, 1)
+})
+
+test('does nothing for a token with hours left, or one renewed while waiting in line', async () => {
+  const ok = machine({ expiry: fresh })
+  await ok.renewer.renewIfDue('/acct/a', 'Account A', fresh)
+  assert.equal(ok.versionChecks.length, 0)
+
+  // The caller saw a lapsed token, but the keychain already holds a fresh one.
+  const raced = machine({ expiry: fresh })
+  await raced.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(raced.runs.length, 0)
+  assert.deepEqual(raced.logs, [])
+})
+
+test('renewals run one at a time', async () => {
+  let running = 0
+  let most = 0
+  const m = machine({})
+  const expiries = new Map<string, Expiry>([['/acct/a', lapsed], ['/acct/b', lapsed]])
+  const renewer = makeRenewer({
+    async exec(_file, args, opts) {
+      if (args[0] === '--version') return '2.1.333 (Claude Code)'
+      most = Math.max(most, ++running)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      running--
+      expiries.set(opts.env!.CLAUDE_CONFIG_DIR!, fresh)
+      return ''
+    },
+    expiry: async (home) => expiries.get(home) ?? null,
+    hasLiveSession: async () => false,
+    workDir: async () => '/tmp/clean',
+    env: () => ({ HOME: '/home/u', PATH: '' }),
+    log: (line) => m.logs.push(line),
+    now: () => t0
+  })
+  await Promise.all([renewer.renewIfDue('/acct/a', 'Account A', lapsed), renewer.renewIfDue('/acct/b', 'Account B', lapsed)])
+  assert.equal(most, 1)
+  assert.equal(m.logs.filter((l) => / ok /.test(l)).length, 2)
+})
