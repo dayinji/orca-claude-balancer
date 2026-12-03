@@ -29,8 +29,8 @@ git config --local user.email 8064068+dayinji@users.noreply.github.com
 | `src/i18n.ts` | `tr(english, chinese)`; the panel passes Orca's locale to the worker |
 | `src/protocol.ts` | The panel ↔ worker contract |
 | `scripts/render-samples.ts` | Renders the panel with neutral sample data for the store screenshots and the welcome card images |
-| `scripts/render-first-run.ts` | Builds `design/first-run.html`: every first-run state, welcome card included |
-| `assets/` | Icon, cover and screenshots; `assets/src/` holds their HTML sources |
+| `scripts/render-first-run.ts` | Builds `design/first-run.html`: every first-run state, welcome card included (not committed) |
+| `assets/` | Icon, cover and screenshots for the manifest; `assets/styles/` holds the README's style and settings images |
 
 ## Loop
 
@@ -50,7 +50,11 @@ Tests use a fake backend (`globalThis.__claudeBalancerBackend`), so they never t
 
 ## Store images
 
+Everything committed ships: an install copies the whole repository at the version tag, and the plugin directory sends large plugins to manual review. So the image sources and design drafts are not committed: `design/` and `assets/src/` are in `.gitignore`. The last commit that has them is tag `v1.3.5`; bring the hand-written ones back to work on the images:
+
 ```sh
+git checkout v1.3.5 -- assets/src/cover.html assets/src/icon.html assets/src/frame.css 'assets/src/shot*.html'
+git restore --staged assets/src           # keep them out of the next commit
 npx esbuild scripts/render-samples.ts --bundle --platform=node --format=esm --outfile=scripts/.render.tmp.mjs
 node scripts/.render.tmp.mjs && rm scripts/.render.tmp.mjs
 # then capture assets/src/*.html with headless Chrome, e.g.
@@ -59,3 +63,28 @@ node scripts/.render.tmp.mjs && rm scripts/.render.tmp.mjs
 ```
 
 Sample pages are captured at `--force-device-scale-factor=2` (`sample-wide-en` at 1240 wide, the narrow ones at 380), then framed by `shot1.html`–`shot3.html` at 1600×1000. Use sample data only: no real account names, emails or ids in any image.
+
+Compress every PNG before committing (`pngquant --quality=80-95 --speed 1 --strip`, then `oxipng -o 4 --strip safe`) and keep each one well under 1 MB.
+
+## Release
+
+1. Bump `version` in `orca-plugin.json`, commit on a branch, open a pull request, and make sure `orca plugin validate . --json` passes.
+2. Merge by fast-forwarding `main` locally and pushing it (not with the GitHub merge button or `gh pr merge`, which would add commits from another identity):
+   ```sh
+   git checkout main && git merge --ff-only <branch> && git push origin main
+   ```
+3. Tag the merged commit with an annotated tag and push it, then publish a GitHub Release for the tag:
+   ```sh
+   git tag -a v1.2.3 -m "Claude Balancer 1.2.3" && git push origin v1.2.3
+   ```
+
+### Keep it listed in the Orca plugin directory
+
+Every release also moves the plugin's listing forward. Users who installed from the directory only get updates automatically once the version is listed.
+
+1. After the tag is pushed, wait for the directory's indexer to look again (it checks new version tags every 30 minutes), then open <https://orca.dev/plugins/dayinji/orca-claude-balancer> and read its status. The machine-readable status is under `dayinji/orca-claude-balancer` in `status.json` of the community catalog repository (`stablyai/orca-community-plugins`).
+2. If the indexer flags something (size, a validation error, a missing licence and so on), fix it and release a patch version.
+3. Fix it without asking for more access: no new commands, shortcuts, panels or capabilities and no higher execution level. Then people who already installed it update without approving it again.
+4. If it is held for review by an Orca maintainer (for example the `code` category), there is nothing for us to do: note it in the release and wait. Do not open issues or pull requests in Orca's repositories or contact the maintainers about it.
+
+Size review: the directory does not publish its limits. Past listings suggest a plugin goes to review when the repository at the tag is larger than about 4 MiB in total or holds a single file larger than about 2 MiB. Orca's hard limit is 2,000 files and 50 MiB. Keep the repository small: no generated files, design drafts or uncompressed images.

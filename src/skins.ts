@@ -1,4 +1,4 @@
-// Six panel styles drawn from one view model (src/vm.ts), ported from design/options-game.html.
+// Six panel styles drawn from one view model (src/vm.ts), ported from the design draft options-game.html (in git history at v1.3.5).
 // Every style shows every function with the same data-action buttons src/panel.ts listens for:
 // autoswitch, resume, refresh, select (data-id), style and lang (the palette menu). Orca's light
 // theme maps to each style's day look and its dark theme (html.dark) to the night look.

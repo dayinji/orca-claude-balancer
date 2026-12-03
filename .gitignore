@@ -1,2 +1,5 @@
 node_modules/
 .orca/
+# Generated or design-only files: kept out of the published plugin (see CONTRIBUTING)
+design/
+assets/src/
