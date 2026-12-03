@@ -366,15 +366,16 @@ test('renewal outcomes are kept in storage, after the ones already there, a hund
   assert.deepEqual(kept.slice(-2).map((e) => [e.at, e.result]), [[1000, 'failed'], [2000, 'ok']])
 })
 
-// ---- Fable ---------------------------------------------------------------------------------------
+// ---- Fable and the switch modes ------------------------------------------------------------------
 
 const fable = (used: number | null) => ({
   modelQuotas: used === null ? [] : [{ model: 'Fable', used, resetsAt: Date.now() + 50 * H }]
 })
 const noCredits = { credits: { enabled: false, usable: false, used: null, limit: null, currency: null } }
 const credits = (used: number) => ({ credits: { enabled: true, usable: used < 200, used, limit: 200, currency: 'USD' } })
+const lastBar = (w: TestWorker) => w.host.callsOf('statusBar.update').at(-1) as { text: string; tone: string; tooltip: string }
 
-test('moves off an account whose plan has no Fable at once, and says Fable in the status bar', async () => {
+test('mode 1 by default: moves off an account whose plan has no Fable at once, and says Fable in the status bar', async () => {
   const selected = fakeBackend(
     {
       ext5: { sevenDay: 15, ...fable(null), ...noCredits },
@@ -387,30 +388,55 @@ test('moves off an account whose plan has no Fable at once, and says Fable in th
   const snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, ['ext2'])
   assert.equal(snapshot.lastFailover?.reason, '不能用 Fable（套餐不含 Fable）')
-  assert.match(snapshot.lastDecision ?? '', /Team ext5 不能用 Fable（套餐不含 Fable），已自动切到 Team ext2/)
-  const bar = worker.host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+  assert.match(snapshot.lastDecision ?? '', /Team ext5 不能用 Fable（套餐不含 Fable），已自动切到 Team ext2$/)
+  const bar = lastBar(worker)
   assert.match(bar.text, /Team ext2 · 5h 0% · 7d 49% · Fable 57%/)
+  assert.equal(bar.tone, 'neutral')
   assert.match(bar.tooltip, /5h\/7d\/Fable %/)
+  assert.match(bar.tooltip, /\nFable 优先 · 现在按 Fable 换号\n/)
   const notes = worker.host.callsOf('notifications.show') as { title: string; body: string }[]
   assert.ok(notes.some((n) => /不能用 Fable/.test(n.body)))
-  assert.equal(snapshot.rules?.needFable, true, 'on by default')
+  assert.equal(snapshot.rules?.mode, 'fable-opus-paid')
+  assert.ok(worker.logs.some((line) => line === 'stage: start -> fable (mode fable-opus-paid)'))
 })
 
-test('"Sessions use Fable" lives in the plugin storage, not in its settings', async () => {
-  const selected = fakeBackend({ ext5: { sevenDay: 15, ...fable(null), ...noCredits }, ext2: { sevenDay: 49, ...fable(57), ...noCredits } }, 'ext5')
+test('the mode lives in the plugin storage; 1.3.8 "Sessions use Fable" off becomes mode 3, on becomes mode 1', async () => {
+  const accounts = () => fakeBackend({ ext5: { sevenDay: 15, ...fable(null), ...noCredits }, ext2: { sevenDay: 49, ...fable(57), ...noCredits } }, 'ext5')
+  let selected = accounts()
   const host = seenHost({ storage: { needFable: false } })
   worker = await mountWorker(main, { host })
   let snapshot = await worker.request('usage.refresh')
-  assert.deepEqual(selected, [], 'not using Fable: an account without it is fine')
-  assert.equal(snapshot.rules?.needFable, false)
-  snapshot = await worker.request('fable.set', { on: true })
-  assert.equal(host.data().storage.needFable, true)
-  assert.equal('needFable' in host.data().settings, false)
-  assert.deepEqual(selected, ['ext2'], 'turning it on re-reads and moves off the account without Fable')
+  assert.equal(snapshot.rules?.mode, 'opus-paid')
+  assert.deepEqual(selected, [], 'mode 3: an account without Fable is fine')
+  snapshot = await worker.request('mode.set', { mode: 'fable-opus-paid' })
+  assert.equal(host.data().storage.mode, 'fable-opus-paid')
+  assert.equal('mode' in host.data().settings || 'needFable' in host.data().settings, false, 'never a setting')
+  assert.deepEqual(selected, ['ext2'], 'mode 1 re-reads and moves off the account without Fable')
   assert.equal(snapshot.currentId, 'ext2')
+  assert.equal(snapshot.rules?.mode, 'fable-opus-paid')
+  assert.ok(worker.logs.some((line) => line === 'switch mode: fable-opus-paid (fable -> opus -> paid)'))
+  // Anything else is ignored.
+  snapshot = await worker.request('mode.set', { mode: 'nonsense' as never })
+  assert.equal(snapshot.rules?.mode, 'fable-opus-paid')
+  assert.equal(host.data().storage.mode, 'fable-opus-paid')
+  await worker.deactivate()
+  // Fable on in 1.3.8 (or never set): mode 1. A stored mode wins over the old preference.
+  for (const [storage, mode] of [
+    [{ needFable: true }, 'fable-opus-paid'],
+    [{}, 'fable-opus-paid'],
+    [{ needFable: false, mode: 'fable-paid-opus' }, 'fable-paid-opus']
+  ] as const) {
+    selected = accounts()
+    worker = await mountWorker(main, { host: seenHost({ storage }) })
+    snapshot = await worker.request('usage.refresh')
+    assert.equal(snapshot.rules?.mode, mode, JSON.stringify(storage))
+    assert.deepEqual(selected, ['ext2'], `${mode}: Extended 5 is left`)
+    await worker.deactivate()
+  }
+  worker = undefined
 })
 
-test('no account can run Fable and none has usage credits: 5h at 95% still moves (the 1.3.8 hole)', async () => {
+test('mode 1 with no Fable anywhere and no usage credits: 5h at 95% still moves (the 1.3.8 hole)', async () => {
   const selected = fakeBackend(
     {
       ext5: { fiveHour: 95, sevenDay: 15, ...fable(null), ...noCredits },
@@ -423,14 +449,14 @@ test('no account can run Fable and none has usage credits: 5h at 95% still moves
   const snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, ['ext2'], 'the best by 5h/7d')
   assert.equal(snapshot.lastFailover?.reason, '5h 已用 95%（切走阈值 95%）')
-  assert.ok(worker.logs.some((line) => /no account can run Fable on its plan quota; switching by 5h\/7d alone/.test(line)))
-  const bar = worker.host.callsOf('statusBar.update').at(-1) as { text: string; tone: string; tooltip: string }
+  assert.ok(worker.logs.some((line) => line === 'stage: start -> opus (mode fable-opus-paid)'))
+  const bar = lastBar(worker)
   assert.match(bar.text, /Team ext2 · 5h 0% · 7d 30% · Fable 都用完了/)
   assert.equal(bar.tone, 'warning')
-  assert.match(bar.tooltip, /\nFable 都用完：只按 5h\/7d 换号，最早 [^\n]*Team ext[12] 恢复\n更新/)
+  assert.match(bar.tooltip, /\nFable 优先 · 现在按 Opus 换号：所有账号的 Fable 都用完了，最早 [^\n]*Team ext[12] 恢复 Fable。\n/)
 })
 
-test('with every plan out of Fable it balances by 5h/7d and never moves for usage credits', async () => {
+test('mode 1 on the Opus stage balances by 5h/7d and never moves for usage credits', async () => {
   const selected = fakeBackend(
     {
       ext5: { fiveHour: 96, sevenDay: 15, ...fable(null), ...noCredits },
@@ -445,12 +471,11 @@ test('with every plan out of Fable it balances by 5h/7d and never moves for usag
   assert.deepEqual(selected, ['ext1'], 'the most 7d left, not the most usage credits')
   assert.ok(snapshot.rows.every((r) => !('onCredits' in r)))
   assert.deepEqual(snapshot.rows.filter((r) => r.skip).map((r) => r.id), ['ext5'], 'only its 5h counts; Fable used up is no reason to skip')
-  // On the next refresh it stays: nothing is better by the switch gap.
   await worker.request('usage.refresh')
-  assert.deepEqual(selected, ['ext1'])
+  assert.deepEqual(selected, ['ext1'], 'it stays: nothing is better by the switch gap')
 })
 
-test('on an account with usage credits on, the status bar warns that Fable would pay', async () => {
+test('on the Opus stage, a default with usage credits on warns that Fable would pay', async () => {
   const selected = fakeBackend(
     { platform: { sevenDay: 20, ...fable(100), ...credits(120.5) }, ext1: { sevenDay: 30, ...fable(100), ...noCredits } },
     'platform'
@@ -458,13 +483,73 @@ test('on an account with usage credits on, the status bar warns that Fable would
   worker = await mountWorker(main, { host: seenHost() })
   await worker.request('usage.refresh')
   assert.deepEqual(selected, [], 'paying is no reason to leave, and ext1 is no better by 5h/7d')
-  const bar = worker.host.callsOf('statusBar.update').at(-1) as { text: string; tone: string; tooltip: string }
+  const bar = lastBar(worker)
   assert.match(bar.text, /Team platform · 5h 0% · 7d 20% · Fable 会花用量额度/)
   assert.equal(bar.tone, 'warning')
   assert.match(bar.tooltip, /●Team platform 0\/20\/100\$/)
 })
 
-test('when an account gets its Fable back, the next refresh moves Fable sessions there, then stays', async () => {
+test('mode 1 pays with usage credits only once 5h/7d are used up, says so, and goes back to plan quota at once', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = {
+    a: { fiveHour: 96, sevenDay: 40, ...fable(100), ...noCredits },
+    b: { fiveHour: 100, sevenDay: 50, ...fable(100), ...noCredits },
+    pay: { fiveHour: 100, sevenDay: 60, ...fable(100), ...credits(42.6) }
+  }
+  const selected = fakeBackend(usage, 'a')
+  worker = await mountWorker(main, { host: seenHost() })
+  let snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected, ['pay'])
+  assert.match(snapshot.lastDecision ?? '', /Team a 5h 已用 96%（切走阈值 95%），已自动切到 Team pay（用量付费，花真钱）/)
+  const notes = worker.host.callsOf('notifications.show') as { title: string }[]
+  assert.ok(notes.some((n) => n.title === 'Claude 默认账号已切到 Team pay（用量付费，花真钱）'))
+  let bar = lastBar(worker)
+  assert.match(bar.text, /Team pay · 5h 100% · 7d 60% · 付费中 \$42\.60 \/ \$200/)
+  assert.equal(bar.tone, 'danger')
+  assert.match(bar.tooltip, /\nFable 优先 · 正在花用量额度（真钱）：Team pay，本月 \$42\.60 \/ \$200。/)
+  assert.ok(worker.logs.some((line) => line === 'stage: start -> paid (mode fable-opus-paid)'))
+  // b's 5h resets: plan quota again, so it moves at once, whatever the score.
+  usage.b = { ...usage.b, fiveHour: 0, sevenDay: 90 }
+  snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected, ['pay', 'b'])
+  assert.equal(snapshot.lastFailover?.reason, '5h 已用 100%（切走阈值 95%）')
+  assert.ok(worker.logs.some((line) => line === 'stage: paid -> opus (mode fable-opus-paid)'))
+  bar = lastBar(worker)
+  assert.ok(!bar.text.includes('付费中'))
+})
+
+test('mode 2 goes to usage credits before Opus; mode 3 never counts Fable', async () => {
+  let selected = fakeBackend(
+    {
+      cur: { sevenDay: 40, ...fable(100), ...noCredits },
+      pay: { sevenDay: 60, ...fable(null), ...credits(50) },
+      best: { sevenDay: 10, sevenDayResetsAt: Date.now() + 20 * H, ...fable(100), ...noCredits }
+    },
+    'cur'
+  )
+  worker = await mountWorker(main, { host: seenHost({ storage: { mode: 'fable-paid-opus' } }) })
+  let snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected, ['pay'])
+  assert.equal(snapshot.lastFailover?.reason, 'Fable 已用满')
+  assert.match(lastBar(worker).text, /付费中 \$50 \/ \$200/)
+  await worker.deactivate()
+  selected = fakeBackend(
+    {
+      cur: { fiveHour: 96, sevenDay: 40, ...fable(30), ...noCredits },
+      busy: { fiveHour: 90, ...fable(0), ...noCredits },
+      ext5: { fiveHour: 100, sevenDay: 20, ...fable(null), ...credits(5) }
+    },
+    'cur'
+  )
+  worker = await mountWorker(main, { host: seenHost({ storage: { mode: 'opus-paid' } }) })
+  snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected, ['ext5'], 'mode 3: 5h/7d used up, so usage credits, though ext5 has no Fable')
+  assert.equal(snapshot.rules?.mode, 'opus-paid')
+  const bar = lastBar(worker)
+  assert.ok(!/Fable/.test(bar.text), bar.text)
+  assert.match(bar.tooltip, /Opus 为主 · 正在花用量额度（真钱）：Team ext5/)
+})
+
+test('mode 1: when an account gets its Fable back, the next refresh moves Fable sessions there, then stays', async () => {
   const usage = {
     ext5: { sevenDay: 50, ...fable(null), ...noCredits },
     ext1: { sevenDay: 60, ...fable(100), ...noCredits },
@@ -478,10 +563,22 @@ test('when an account gets its Fable back, the next refresh moves Fable sessions
   let snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, ['ext1'])
   assert.equal(snapshot.lastFailover?.reason, '不能用 Fable（套餐不含 Fable）')
-  assert.ok(worker.logs.some((line) => /an account can run Fable again; Fable rules back on/.test(line)))
+  assert.ok(worker.logs.some((line) => line === 'stage: opus -> fable (mode fable-opus-paid)'))
   snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, ['ext1'], 'no way back: fresh is out of Fable')
-  assert.match((worker.host.callsOf('statusBar.update').at(-1) as { text: string }).text, /Team ext1 · 5h 0% · 7d 60% · Fable 0%/)
+  assert.match(lastBar(worker).text, /Team ext1 · 5h 0% · 7d 60% · Fable 0%/)
+})
+
+test('with no stage left nothing switches, and the status bar says so', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 99, ...fable(100), ...noCredits }, b: { fiveHour: 100, ...fable(null), ...noCredits } }, 'a')
+  worker = await mountWorker(main, { host: seenHost() })
+  const snapshot = await worker.request('usage.refresh')
+  assert.deepEqual(selected, [])
+  assert.match(snapshot.lastDecision ?? '', /Team a 5h 已用 99%（切走阈值 95%），但按「Fable 优先」没有可切换的账号/)
+  const bar = lastBar(worker)
+  assert.match(bar.text, /Team a · 5h 99% · 7d 0% · 没有能换的号/)
+  assert.equal(bar.tone, 'danger')
+  assert.match(bar.tooltip, /Fable 优先 · 没有能用的账号，不换号/)
 })
 
 test('near its Fable leave threshold the current account is polled every minute', async () => {

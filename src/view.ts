@@ -5,7 +5,7 @@ import { DEFAULT_PREFS, type MenuPrefs } from './prefs'
 import { GEAR_CSS, gearButton } from './settings-view'
 import type { Snapshot, UsageRow } from './protocol'
 import { SKIN_CSS, SKINS } from './skins'
-import { buildVM, currentFable, fableCell, fableNotice, recommendedRow, snapshotActiveRules, suggestionReason } from './vm'
+import { buildVM, currentFable, fableCell, recommendedRow, snapshotActiveRules, stageNotice, suggestionReason } from './vm'
 import {
   advice,
   clock,
@@ -19,7 +19,7 @@ import {
   pct,
   quotaSkip,
   rulesLines,
-  runsOnCredits,
+  paysNow,
   scoreDetail,
   scoreLine,
   signInLeft,
@@ -92,10 +92,10 @@ function card(row: UsageRow, data: Snapshot, recommendedId: string | null, now: 
   // The Fable rules are on and this account cannot run it: say that rather than "over limit".
   const state = row.error ? 'unknown' : fableState(row)
   const noFable = needsFable(active) && state === 'none'
-  const paying = !row.error && current && runsOnCredits(row, rules)
+  const paying = !row.error && current && paysNow(row, active, rules)
   const creditsTitle = tr(
-    'Usage credits: real money that pays once plan quota runs out. The plugin never switches to an account to use them; on the default account Anthropic charges them on its own.',
-    '用量额度：套餐额度用完后花真钱继续用。插件不会为了用它而换号；默认账号上的扣费是 Anthropic 自动进行的，插件管不了。'
+    'Usage credits: real money that pays once plan quota runs out. The plugin switches to an account to pay with them only in the switch mode’s usage-credits stage; Fable on the default account is charged by Anthropic on its own.',
+    '用量额度：套餐额度用完后花真钱继续用。只有换号模式走到「用量付费」时，插件才会换到能付费的号；默认账号上跑 Fable 的扣费是 Anthropic 自动进行的，插件管不了。'
   )
   const tags = [
     current ? `<span class="tag current">✓ ${tr('Current default', '当前默认')}</span>` : '',
@@ -158,15 +158,16 @@ function summary(data: Snapshot, recommended: UsageRow | null, now: number): str
     .join('')
   const current = data.rows.find((row) => row.id === data.currentId) ?? null
   const rules = data.rules ?? DEFAULT_RULES
-  const fableNow = current ? currentFable(current, rules) : ''
+  const fableNow = current ? currentFable(current, rules, snapshotActiveRules(data)) : ''
   const currentLine = current
     ? `<p class="pick"><span class="dot ${level(current.sevenDay, current.skip !== null && !current.error)}"></span>${tr('Using', '现在用')} <b>${escapeHtml(displayTeam(current.team))}</b>${data.currentIsSystem ? tr(' (system sign-in)', '（系统登录）') : ''}<span class="muted"> · ${current.error ? escapeHtml(tr(`no data: ${current.error}`, `暂无数据：${current.error}`)) : `${tr(`5h ${pct(current.fiveHour)} · ${pct(100 - (current.sevenDay ?? 0))} of the week left`, `5h ${pct(current.fiveHour)} · 本周还剩 ${pct(100 - (current.sevenDay ?? 0))}`)}${fableNow ? ` · ${escapeHtml(fableNow)}` : ''}`}</span></p>`
     : `<p class="pick"><span class="dot none"></span>${tr('Using', '现在用')} <b>${tr('system sign-in', '系统登录')}</b><span class="muted"> · ${tr('not one of the managed accounts', '不在托管账号列表里')}</span></p>`
-  const notice = fableNotice(data, now)
-  let suggestion = notice ? `<p class="suggest fable ${notice.tone}"><span class="dot ${notice.tone}"></span><span>${escapeHtml(notice.text)}</span></p>` : ''
+  const notice = stageNotice(data, now)
+  let suggestion = `<p class="suggest mode ${notice.tone}"><span class="dot ${notice.tone}"></span><span>${escapeHtml(notice.text)}</span></p>`
   if (!recommended) {
-    // "Only the current one runs Fable" already says why nobody is suggested; "Fable is out" does not.
-    if (notice?.kind !== 'onlyCurrent') suggestion += `<p class="suggest full"><span class="dot full"></span>${tr('Every account is over its limit or has no data', '所有账号都满了或暂无数据')}</p>`
+    // "No account" and "only the current one can" already say why nobody is suggested.
+    if (notice.kind !== 'none' && !(notice.kind === 'top' && notice.tone === 'warn'))
+      suggestion += `<p class="suggest warn"><span class="dot warn"></span>${tr('Only the current account can still go on; every other one is over its limit or has no data', '只剩当前账号还能接着用，别的账号都超了候选上限或暂无数据')}</p>`
   } else if (recommended.id !== data.currentId) {
     const reason = suggestionReason(data, recommended, now)
     suggestion += `<p class="suggest"><span class="dot good"></span>${tr('Suggest switching to', '建议换到')} <b>${escapeHtml(displayTeam(recommended.team))}</b><span class="muted"> · ${escapeHtml(reason)}</span>${selectButton(recommended.id, data)}</p>`
@@ -454,9 +455,10 @@ h1 { font-size:16px; font-weight:650; margin:0; }
 .pick { margin:12px 0 0; padding-top:10px; border-top:1px solid var(--orca-border); }
 .suggest { margin:6px 0 0; display:flex; flex-wrap:wrap; align-items:baseline; gap:0 4px; }
 .suggest .dot { align-self:center; }
-.suggest.fable { flex-wrap:nowrap; align-items:flex-start; font-size:12px; }
-.suggest.fable .dot { align-self:auto; flex:none; margin-top:5px; }
-.suggest.fable.warn { color:var(--warn); } .suggest.fable.full { color:var(--full); }
+.suggest.mode { flex-wrap:nowrap; align-items:flex-start; font-size:12px; }
+.suggest.mode .dot { align-self:auto; flex:none; margin-top:5px; }
+.suggest.mode.warn { color:var(--warn); } .suggest.mode.full { color:var(--full); font-weight:600; }
+.suggest.warn:not(.mode) { font-size:12px; color:var(--warn); }
 .suggest .link { margin-left:auto; color:var(--good); }
 .suggest .link:hover { text-decoration:underline; text-underline-offset:3px; }
 .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--c); margin-right:6px; vertical-align:1px; }

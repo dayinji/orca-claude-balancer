@@ -5,30 +5,40 @@ import { tr } from './i18n'
 import type { Snapshot, UsageRow } from './protocol'
 import {
   activeRules,
+  activeStage,
   advice,
   clock,
+  comesBack,
+  creditsLeftText,
   creditsSpent,
+  creditsUsable,
   DEFAULT_RULES,
   displayTeam,
   effectiveRules,
   exhaustedReason,
-  fableCandidate,
-  fableComesBack,
-  fableOutlook,
   fableOutReason,
   fableQuota,
   fableState,
-  keepsFable,
+  modeChain,
+  modeName,
+  modeOf,
+  MODES,
   needsFable,
+  paysNow,
   pct,
   rulesLines,
   runsOnCredits,
   scoreDetail,
   scoreLine,
+  stageCandidate,
+  stageName,
+  stageOf,
   until,
   weekElapsed,
   type FableState,
-  type Rules
+  type Mode,
+  type Rules,
+  type Stage
 } from './scoring'
 
 export type Level = 'good' | 'warn' | 'full' | 'none'
@@ -78,15 +88,19 @@ export function fableCell(row: UsageRow, rules: Rules, now: number): FableCell {
   }
 }
 
-/** The rules the snapshot's rows were judged by: as set, or without Fable while no account can run
- *  it on plan quota (the worker ranks the rows the same way). */
+/** The rules the snapshot's rows were judged by: those of the active stage (the worker ranks the
+ *  rows the same way). */
 export function snapshotActiveRules(data: Snapshot): Rules {
   return activeRules(data.rows, data.currentId, data.rules ?? DEFAULT_RULES)
 }
 
-/** The account the panel recommends: the best candidate (the rows come ranked, best first). */
+/** The account the panel recommends: the best candidate (the rows come ranked, best first). While
+ *  the default pays with usage credits, it is: paying accounts are not swapped for one another. */
 export function recommendedRow(data: Snapshot): UsageRow | null {
-  return data.rows.find((row) => !row.skip) ?? null
+  const best = data.rows.find((row) => !row.skip) ?? null
+  const current = data.rows.find((row) => row.id === data.currentId && !row.skip && !row.error)
+  if (best && current && stageOf(snapshotActiveRules(data)) === 'paid' && creditsUsable(current)) return current
+  return best
 }
 
 /** Why to move to the recommended account, in one clause. */
@@ -94,11 +108,15 @@ export function suggestionReason(data: Snapshot, recommended: UsageRow, now: num
   const rules = data.rules ?? DEFAULT_RULES
   const active = snapshotActiveRules(data)
   const current = data.rows.find((row) => row.id === data.currentId) ?? null
-  // Picked by 5h/7d alone while no plan has Fable left: say if Fable sessions there would cost money.
-  const paying = runsOnCredits(recommended, rules)
-    ? tr('; it has usage credits on, so Fable there costs real money', '；它开着用量额度，在它上面跑 Fable 会花真钱')
-    : ''
+  const paid = stageOf(active) === 'paid'
+  // Usage credits are money: say so whenever the suggested account would spend them.
+  const paying = paid
+    ? tr(`; it pays with usage credits (real money), ${creditsLeftText(recommended)} left this month`, `；它会花用量额度（真钱），本月还剩 ${creditsLeftText(recommended)}`)
+    : runsOnCredits(recommended, rules)
+      ? tr('; it has usage credits on, so Fable there costs real money', '；它开着用量额度，在它上面跑 Fable 会花真钱')
+      : ''
   if (current?.skip) return tr(`current account: ${current.skip}${paying}`, `当前账号${current.skip}${paying}`)
+  if (paid) return paying.replace(/^；|^; /, '')
   const inTime = until(recommended.sevenDayResetsAt, now)
   const leftPct = pct(100 - (recommended.sevenDay ?? 0))
   const quota = needsFable(active) ? fableQuota(recommended) : undefined
@@ -106,57 +124,97 @@ export function suggestionReason(data: Snapshot, recommended: UsageRow, now: num
   return tr(`resets in ${inTime} with ${leftPct} left${fable}; use it before it resets${paying}`, `${inTime}后重置、还剩 ${leftPct}${fable}，先用掉不浪费${paying}`)
 }
 
-/** What the panel says when Fable narrows the choice. 'out': no account can run Fable on its plan
- *  quota, so switching goes by 5h/7d alone until one can (and, if the default account has usage
- *  credits on, that Fable there costs real money). 'onlyCurrent': no other account can take Fable
- *  sessions, so the current one keeps them up to its leave threshold. Null otherwise. */
-export type FableNotice = { kind: 'out' | 'onlyCurrent'; tone: 'warn' | 'full'; text: string }
+/** What comes back for a stage: Fable, or the 5h/7d quota the Opus stage runs on. */
+function backName(stage: Stage): string {
+  return stage === 'fable' ? 'Fable' : tr('5h/7d quota', '5h/7d 额度')
+}
 
-export function fableNotice(data: Snapshot, now: number): FableNotice | null {
+/** Why no account can serve this stage now, in a few words. */
+function stageOutWhy(rows: readonly UsageRow[], rules: Rules, stage: Stage): string {
+  if (stage === 'paid') return tr('no usage credits can pay (off or at their limit)', '没有能付费的用量额度（没开或到了上限）')
+  if (stage === 'opus') return tr('every account’s 5h/7d is used up', '所有账号的 5h/7d 都用完了')
+  const why = fableOutReason(rows, rules)
+  return why === 'noPlan'
+    ? tr('no plan has Fable', '所有账号的套餐都不含 Fable')
+    : why === 'busy'
+      ? tr('no account can run Fable right now', '暂时没有账号能跑 Fable')
+      : tr('every account’s Fable is used up', '所有账号的 Fable 都用完了')
+}
+
+/** The line at the top of every style: the mode and the stage switching runs by now, and why when
+ *  that is not the mode's first. `kind`: 'top' (first stage; 'warn' when only the current account
+ *  still serves it), 'down' (an earlier stage has no account), 'paid' (paying with usage credits),
+ *  'none' (no stage has an account: nothing switches). */
+export type StageNotice = { kind: 'top' | 'down' | 'paid' | 'none'; tone: 'good' | 'warn' | 'full'; text: string; mode: string; stage: string | null }
+
+export function stageNotice(data: Snapshot, now: number): StageNotice {
   const rules = data.rules ?? DEFAULT_RULES
-  const outlook = fableOutlook(data.rows, data.currentId, rules)
-  const current = data.rows.find((row) => row.id === data.currentId)
-  if (outlook === 'off') return null
-  if (outlook === 'ok') {
-    if (data.rows.some((row) => fableCandidate(row, rules)) || !current || !keepsFable(current, rules)) return null
+  const mode = modeOf(rules)
+  const stages = MODES[mode]
+  const found = activeStage(data.rows, data.currentId, rules)
+  const current = data.rows.find((row) => row.id === data.currentId && !row.error) ?? null
+  const head = modeName(mode)
+  const higher = found ? stages.slice(0, stages.indexOf(found)) : stages
+  const sep = tr('; ', '；')
+  const why = higher.map((stage) => stageOutWhy(data.rows, rules, stage)).join(sep)
+  let back: { at: number; team: string; stage: Stage } | null = null
+  for (const stage of higher) {
+    const next = comesBack(data.rows, rules, stage, now)
+    if (next && (!back || next.at < back.at)) back = { ...next, stage }
+  }
+  const backText = back
+    ? tr(`; ${backName(back.stage)} comes back first on ${displayTeam(back.team)}, ${clock(back.at, now)}`, `，最早 ${clock(back.at, now)} ${displayTeam(back.team)} 恢复 ${backName(back.stage)}`)
+    : ''
+  const base = { mode: head, stage: found ? stageName(found) : null }
+  if (!found) {
+    return { ...base, kind: 'none', tone: 'full', text: tr(`${head} · no account to switch to: ${why}${backText}.`, `${head} · 没有能用的账号，不换号：${why}${backText}。`) }
+  }
+  if (found === 'paid') {
+    const reason = why ? tr(` ${why[0].toUpperCase()}${why.slice(1)}${backText}.`, `${why}${backText}。`) : ''
+    if (current && creditsUsable(current)) {
+      const spent = current.credits ? creditsSpent(current.credits) : '—'
+      return {
+        ...base,
+        kind: 'paid',
+        tone: 'full',
+        text: tr(`${head} · paying with usage credits (real money): ${displayTeam(current.team)}, ${spent} this month.${reason}`, `${head} · 正在花用量额度（真钱）：${displayTeam(current.team)}，本月 ${spent}。${reason}`)
+      }
+    }
+    return { ...base, kind: 'paid', tone: 'full', text: tr(`${head} · switching to usage credits (real money).${reason}`, `${head} · 改用用量额度付费（真钱）。${reason}`) }
+  }
+  const by = tr(`${head} · switching by ${stageName(found)}`, `${head} · 现在按 ${stageName(found)} 换号`)
+  if (higher.length > 0) {
+    let text = `${by}${tr(': ', '：')}${why}${backText}${tr('.', '。')}`
+    // Sessions may still run Fable on the default: if it has usage credits on, that costs money.
+    const pays = found === 'opus' && !!current && runsOnCredits(current, rules)
+    if (pays) {
+      text += tr(
+        ` Careful: ${displayTeam(current.team)} has usage credits on, so Fable sessions on it are charged by Anthropic on its own (${current.credits ? creditsSpent(current.credits) : '—'} this month); the plugin cannot stop that.`,
+        `注意：${displayTeam(current.team)} 开着用量额度，在它上面跑 Fable 会由 Anthropic 自动扣用量额度（本月 ${current.credits ? creditsSpent(current.credits) : '—'}），插件管不了。`
+      )
+    }
+    return { ...base, kind: 'down', tone: pays ? 'full' : 'warn', text }
+  }
+  // The first stage, served only by the current account (over its candidate limit, under its leave threshold).
+  if (!data.rows.some((row) => stageCandidate(row, rules, found)) && current) {
+    const next = stages[1]
     return {
-      kind: 'onlyCurrent',
+      ...base,
+      kind: 'top',
       tone: 'warn',
       text: tr(
-        'No other account can run Fable right now, so the current one keeps going up to its leave threshold; after that, switching goes by 5h/7d alone until Fable comes back.',
-        '暂时没有别的账号能跑 Fable：当前账号先接着用到切走阈值，之后暂时只按 5h/7d 换号，等有账号的 Fable 恢复。'
+        `${by}: only the current account still can; after its leave threshold, ${next ? `switching goes by ${stageName(next)}` : 'there is no account to switch to'}.`,
+        `${by}：只剩当前账号还能用，到切走阈值后${next ? `改按 ${stageName(next)} 换号` : '就没有可换的账号了'}。`
       )
     }
   }
-  const back = fableComesBack(data.rows, rules, now)
-  const when = back
-    ? tr(`; Fable comes back first on ${displayTeam(back.team)}, ${clock(back.at, now)}`, `；最早 ${clock(back.at, now)} ${displayTeam(back.team)} 恢复 Fable`)
-    : ''
-  const why = fableOutReason(data.rows, rules)
-  let text =
-    why === 'noPlan'
-      ? tr('No account’s plan has Fable, so switching goes by 5h/7d alone.', '所有账号的套餐都不含 Fable，只按 5h/7d 换号。')
-      : why === 'busy'
-        ? tr(
-            `No account can run Fable right now (used up, or over its 5h/7d candidate limit), so switching goes by 5h/7d alone for now${when}.`,
-            `暂时没有账号能跑 Fable（Fable 用完，或 5h/7d 超了候选上限），先只按 5h/7d 换号${when}。`
-          )
-        : tr(`Every account’s Fable is used up, so switching goes by 5h/7d alone for now${when}.`, `所有账号的 Fable 都用完了，暂时只按 5h/7d 换号${when}。`)
-  const pays = !!current && !current.error && runsOnCredits(current, rules)
-  if (pays) {
-    const name = displayTeam(current.team)
-    const spent = current.credits ? creditsSpent(current.credits) : '—'
-    text += tr(
-      ` Careful: the default account ${name} has usage credits on, so Fable sessions on it cost real money (${spent} this month). Anthropic charges them on its own; the plugin cannot stop it. To avoid paying, run those sessions on another model.`,
-      `注意：当前默认账号 ${name} 开着用量额度，在它上面跑 Fable 会花用量额度（真钱，本月 ${spent}）。这是 Anthropic 那边自动扣的，插件管不了；不想花钱，就先让会话换用别的模型。`
-    )
-  }
-  return { kind: 'out', tone: pays ? 'full' : 'warn', text }
+  return { ...base, kind: 'top', tone: 'good', text: by }
 }
 
-/** The current account's Fable in a few words for summaries: "Fable 63% left", "no Fable", or ''. */
-export function currentFable(row: UsageRow, rules: Rules): string {
-  if (row.error || !needsFable(rules)) return ''
+/** The current account's Fable in a few words for summaries: "Fable 63% left", "no Fable", or ''.
+ *  Nothing while paying with usage credits: the line on top already says so. */
+export function currentFable(row: UsageRow, rules: Rules, active?: Rules): string {
+  if (row.error || !needsFable(rules) || (active && stageOf(active) === 'paid')) return ''
   if (runsOnCredits(row, rules)) return tr('Fable would use usage credits', 'Fable 会花用量额度')
   const quota = fableQuota(row)
   if (quota === undefined) return ''
@@ -203,7 +261,8 @@ export type AccountVM = {
   fable: FableCell
   /** The Fable rules are on and it cannot run Fable on its plan: shown as "Cannot use Fable", never recommended. */
   noFable: boolean
-  /** The current default, and Fable sessions on it would be paid with usage credits (real money). */
+  /** The current default, and it spends usage credits (real money): it pays in the paid stage, or
+   *  Fable sessions on it would be paid with them. */
   paying: boolean
   /** Usage credits spent this month ("$120.50 / $200") when they are on; null when off or unknown. */
   credits: string | null
@@ -221,10 +280,11 @@ export type ViewModel = {
   current: { name: string; f5: number | null; f7: number | null; left7: number | null; system: boolean; error: string | null; fable: string } | null
   suggestion: { id: string; name: string; in7: string; left7: number; reason: string } | null
   allFull: boolean
-  /** Fable narrows the choice (none can run it on plan quota, or only the current one): what to say, or null. */
-  fableNotice: FableNotice | null
-  /** Whether sessions need Fable (the settings page's preference). */
-  needFable: boolean
+  /** The mode and the stage switching runs by now, for the top of the panel. */
+  notice: StageNotice
+  /** The switching mode (the settings page's preference) and its stages in words. */
+  mode: Mode
+  modeChain: string
   accounts: AccountVM[]
   rules: string[]
   updated: string
@@ -266,7 +326,7 @@ export function labels() {
     lastSwitch: tr('Last automatic switch', '上次自动切换'),
     pollingNote: tr('near the leave threshold, checking every minute', '当前账号接近切走阈值，每分钟检查'),
     noFable: tr('Cannot use Fable', '不能用 Fable'),
-    paying: tr('Fable on usage credits', 'Fable 花用量额度')
+    paying: tr('Paying', '用量付费')
   }
 }
 
@@ -278,7 +338,7 @@ function accountVM(row: UsageRow, data: Snapshot, recommendedId: string | null, 
   const known = !row.error && row.sevenDay !== null
   const skipped = row.skip !== null && !row.error
   const keepsGoing = current && skipped && !row.locked && !exhaustedReason(row, active)
-  const paying = !row.error && current && runsOnCredits(row, rules)
+  const paying = !row.error && current && paysNow(row, active, rules)
   const over = skipped && !row.locked ? row.skip : null
   const locked = row.locked ?? null
   const inTime = until(row.sevenDayResetsAt, now)
@@ -320,7 +380,7 @@ export function buildVM(data: Snapshot, state: { busy: boolean; message: string 
   const rules = data.rules ?? DEFAULT_RULES
   const active = snapshotActiveRules(data)
   const recommended = recommendedRow(data)
-  const notice = fableNotice(data, now)
+  const notice = stageNotice(data, now)
   const accounts = data.rows.map((row) => accountVM(row, data, recommended?.id ?? null, now, { refreshing: data.refreshing, active }))
   const known = data.rows.filter((row) => !row.error && row.sevenDay !== null)
   const left = known.reduce((sum, row) => sum + Math.max(0, 100 - (row.sevenDay ?? 0)), 0)
@@ -336,10 +396,10 @@ export function buildVM(data: Snapshot, state: { busy: boolean; message: string 
     }
   }
   const labelSet = labels()
-  // The styles say allFull in one line; with Fable that line explains why nothing can take over.
-  if (notice && !recommended) {
-    labelSet.allFull = notice.kind === 'out' ? `${notice.text} ${tr('Every account is over its limit or has no data, too.', '另外，所有账号都满了或暂无数据。')}` : notice.text
-  }
+  // The styles say allFull in one line instead of the notice: then the notice says why.
+  if (!recommended && data.rows.some((row) => !row.error)) labelSet.allFull = notice.text
+  // Paying for every session in the paid stage; on plan quota only Fable sessions would pay.
+  if (stageOf(active) !== 'paid') labelSet.paying = tr('Fable pays', 'Fable 付费')
   const leave = effectiveRules(rules)
   return {
     busy: state.busy || data.refreshing,
@@ -358,13 +418,14 @@ export function buildVM(data: Snapshot, state: { busy: boolean; message: string 
           left7: currentRow.error || currentRow.sevenDay === null ? null : Math.max(0, 100 - currentRow.sevenDay),
           system: data.currentIsSystem,
           error: currentRow.error ?? null,
-          fable: currentFable(currentRow, rules)
+          fable: currentFable(currentRow, rules, active)
         }
       : null,
     suggestion,
     allFull: !recommended,
-    fableNotice: notice,
-    needFable: needsFable(rules),
+    notice,
+    mode: modeOf(rules),
+    modeChain: modeChain(modeOf(rules)),
     accounts,
     rules: [
       ...rulesLines(rules),

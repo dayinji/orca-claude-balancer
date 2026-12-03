@@ -1,6 +1,6 @@
 // The panel <-> worker contract, declared once: src/panel.ts, src/view.ts and src/worker.ts read it.
 import type { LanguageSetting, StyleKey } from './prefs'
-import type { Ranked, Rules } from './scoring'
+import type { Mode, Ranked, Rules } from './scoring'
 
 /** An account as ranked: its numbers, score, skip reason, and whether it would pay for Fable. */
 export type UsageRow = Ranked
@@ -31,8 +31,8 @@ export type Snapshot = {
   /** The welcome card to show: 'first' for a new install (automatic switching waits for Got it),
    *  'again' when reopened from Settings, null once dismissed. */
   welcome?: 'first' | 'again' | null
-  /** The thresholds the rows were judged by, for the panel's wording, with `needFable` (the panel's
-   *  "Sessions use Fable" preference, kept in the plugin's storage). */
+  /** The thresholds the rows were judged by, for the panel's wording, with `mode` (the panel's switch
+   *  mode, kept in the plugin's storage). Snapshots from 1.3.8 carry `needFable` instead. */
   rules?: Rules
 }
 
@@ -58,9 +58,9 @@ declare module 'orca' {
     'welcome.show': { output: Snapshot }
     /** Makes `id` the account new Claude sessions use. */
     'account.select': { input: { id: string }; output: Snapshot }
-    /** "Sessions use Fable" on the settings page: kept in the plugin's storage (not a setting), then
+    /** The switch mode on the settings page: kept in the plugin's storage (not a setting), then
      *  every account is read again and the rules run. */
-    'fable.set': { input: { on: boolean }; output: Snapshot }
+    'mode.set': { input: { mode: Mode }; output: Snapshot }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel after a refresh or a selection. */

@@ -78,7 +78,7 @@ test('every style draws a Fable line and marks an account that cannot use Fable'
   setLang('en')
   for (const style of STYLE_KEYS) {
     const data = sample(style)
-    data.rules = { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, needFable: true }
+    data.rules = { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, mode: 'fable-opus-paid' }
     data.rows = data.rows.map((r) => ({ ...r, modelQuotas: [{ model: 'Fable', used: 37, resetsAt: NOW + 9 * H }] }))
     data.rows.push(row('nofable', 'Budget Team', 0, 10, { skip: 'cannot use Fable', modelQuotas: [], credits: { enabled: false, usable: false, used: null, limit: null, currency: null } }))
     const html = renderPanel(data, idle, NOW)
@@ -89,21 +89,38 @@ test('every style draws a Fable line and marks an account that cannot use Fable'
   }
 })
 
-test('every style says when every plan is out of Fable, and warns when the default would pay', () => {
+test('every style shows the mode line on top: calm on the first stage, amber when moved down, red while paying', () => {
   setLang('en')
+  const off = { enabled: false, usable: false, used: null, limit: null, currency: null }
   for (const style of STYLE_KEYS) {
-    const data = sample(style)
-    data.rules = { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, needFable: true }
+    // The first stage: one quiet line.
+    const top = sample(style)
+    top.rules = { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, mode: 'fable-opus-paid' }
+    top.rows = top.rows.map((r) => ({ ...r, modelQuotas: [{ model: 'Fable', used: 20, resetsAt: NOW + 9 * H }], credits: off }))
+    let html = renderPanel(top, idle, NOW)
+    assert.ok(html.includes('Fable first · switching by Fable'), `${style}: the mode and stage`)
+    assert.ok(!/class="[^"]*mode[^"]*warn/.test(html), `${style}: calm on the first stage`)
+    // Mode 1 moved down to Opus, the default with usage credits on: amber turned red, with the warning.
+    const down = sample(style)
+    down.rules = top.rules
     const credits = { enabled: true, usable: true, used: 42, limit: 200, currency: 'USD' }
-    data.rows = data.rows.map((r) => ({
+    down.rows = down.rows.map((r) => ({
       ...r,
       modelQuotas: [{ model: 'Fable', used: 100, resetsAt: NOW + 9 * H }],
-      credits: r.id === data.currentId ? credits : { enabled: false, usable: false, used: null, limit: null, currency: null }
+      credits: r.id === down.currentId ? credits : off
     }))
-    const html = renderPanel(data, idle, NOW)
-    assert.ok(html.includes('Every account’s Fable is used up, so switching goes by 5h/7d alone for now'), `${style}: Fable out notice`)
-    assert.ok(html.includes('has usage credits on, so Fable sessions on it cost real money'), `${style}: credits warning`)
+    html = renderPanel(down, idle, NOW)
+    assert.ok(html.includes('Fable first · switching by Opus: every account’s Fable is used up'), `${style}: Opus stage notice`)
+    assert.ok(html.includes('Careful: Team Alpha has usage credits on, so Fable sessions on it are charged by Anthropic on its own ($42 / $200 this month); the plugin cannot stop that.'), `${style}: credits warning`)
     assert.ok(!html.includes('Cannot use Fable</') && !html.includes('NO FABLE'), `${style}: nobody singled out`)
+    if (style !== 'classic') assert.match(html, /class="[^"]*mode warn danger"/, `${style}: red`)
+    // The paid stage: real money, named, with this month's spend.
+    const paid = sample(style)
+    paid.rules = { ...top.rules, mode: 'opus-paid' }
+    paid.rows = paid.rows.map((r) => ({ ...r, fiveHour: 100, skip: r.id === paid.currentId ? null : r.skip, credits: r.id === paid.currentId ? credits : off }))
+    html = renderPanel(paid, idle, NOW)
+    assert.ok(html.includes('Opus first · paying with usage credits (real money): Team Alpha, $42 / $200 this month.'), `${style}: paid notice`)
+    if (style !== 'classic') assert.match(html, /class="[^"]*mode warn danger"/, `${style}: red while paying`)
   }
 })
 

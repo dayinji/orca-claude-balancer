@@ -3,7 +3,7 @@
 // colour. It reads and writes the plugin's own settings, so Orca's Settings page stays in sync.
 import { tr } from './i18n'
 import { LANGUAGE_KEYS, normalizePrefs, STYLE_KEYS, styleInfo, type StyleKey } from './prefs'
-import { DEFAULT_RULES } from './scoring'
+import { DEFAULT_MODE, DEFAULT_RULES, MODE_KEYS, MODES, modeName, stageName, type Mode, type Stage } from './scoring'
 
 /** The refresh choices the page offers (the setting also accepts 2 and 15, shown when chosen). */
 export const PAGE_REFRESH_CHOICES = [0, 1, 5, 10, 30]
@@ -47,14 +47,26 @@ function numberRow(key: string, label: string, hint: string, value: number, min:
   return `<div class="row"><div class="rl"><span>${esc(label)}</span><small>${esc(hint)}</small></div><label class="num"><input type="number" inputmode="numeric" data-setting="${key}" min="${min}" max="${max}" step="1" value="${value}" aria-label="${esc(label)}"><span>${suffix}</span></label></div>`
 }
 
-/** "Sessions use Fable": the plugin cannot read which model a session runs, so the person says. */
-function fableRow(on: boolean): string {
-  const label = tr('Sessions use Fable', '要用 Fable')
-  const hint = tr(
-    'Only switch to accounts that can run Fable, and count its weekly quota. Once no plan has Fable left, switch by 5h/7d alone; never to an account for its usage credits.',
-    '只换到还能跑 Fable 的账号，并按 Fable 周额度评分；所有账号的套餐 Fable 都用完时，暂时只按 5h/7d 换号，不会为了用量额度换号。'
-  )
-  return `<div class="row"><div class="rl"><span>${esc(label)}</span><small>${esc(hint)}</small></div><button class="tg${on ? ' on' : ''}" role="switch" aria-checked="${on}" data-action="fable" data-on="${on ? 'false' : 'true'}" aria-label="${esc(label)}"><i></i></button></div>`
+/** One stage as a pill: Fable, Opus, or "$ usage credits" (real money). */
+function stagePill(stage: Stage): string {
+  return `<span class="sp ${stage}">${stage === 'paid' ? '<b aria-hidden="true">$</b>' : ''}${esc(stageName(stage))}</span>`
+}
+
+/** The switch mode: the plugin cannot read which model a session runs, so the person picks the
+ *  order of stages to go through. One line per mode, its order drawn as pills. */
+function modePicker(chosen: Mode): string {
+  const label = tr('Switch mode', '换号模式')
+  const options = MODE_KEYS.map((mode) => {
+    const on = mode === chosen
+    const chain = MODES[mode].map(stagePill).join('<i class="ar" aria-hidden="true">→</i>')
+    const def = mode === DEFAULT_MODE ? `<small>${tr('default', '默认')}</small>` : ''
+    return `<button class="mode${on ? ' on' : ''}" role="radio" aria-checked="${on}" data-action="mode" data-mode="${mode}"><span class="rd" aria-hidden="true"></span><span class="mn">${esc(modeName(mode))}${def}</span><span class="chain">${chain}</span></button>`
+  }).join('')
+  return `<div class="modes" role="radiogroup" aria-label="${esc(label)}">${options}</div>
+    <p class="hint">${tr(
+      'Left to right: the next one only once no account has the one before; back as soon as it returns. $ is real money.',
+      '从左往右用：前一种都没了才退到下一种，恢复后自动换回。$ 是真钱。'
+    )}</p>`
 }
 
 const n = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
@@ -63,9 +75,9 @@ const n = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v
 /** Live miniatures for the Appearance section: one of the chosen style, one per tile. */
 export type Miniatures = { preview: string; thumbs: Partial<Record<StyleKey, string>> }
 
-/** `needFable` is the panel's own "Sessions use Fable" preference (kept in the plugin's storage, not
- *  in Orca's settings), as the snapshot reports it. */
-export function renderSettings(values: Record<string, unknown>, minis?: Miniatures, needFable = true): string {
+/** `mode` is the panel's own switch mode (kept in the plugin's storage, not in Orca's settings), as
+ *  the snapshot reports it. */
+export function renderSettings(values: Record<string, unknown>, minis?: Miniatures, mode: Mode = DEFAULT_MODE): string {
   const prefs = normalizePrefs(values)
   const minutes = n(values.refreshMinutes, 10)
   const choices = PAGE_REFRESH_CHOICES.includes(minutes) ? PAGE_REFRESH_CHOICES : [...PAGE_REFRESH_CHOICES, minutes].sort((a, b) => a - b)
@@ -85,9 +97,9 @@ export function renderSettings(values: Record<string, unknown>, minis?: Miniatur
     <p class="hint">${tr('Panel, status bar and notifications. Command palette titles stay bilingual.', '用于面板、状态栏和通知；命令面板标题保持中英双语。')}</p></section>
   <section><h2>${tr('Refresh', '刷新')}</h2>${segmented(tr('Refresh interval', '刷新间隔'), choices.map((m) => ({ value: String(m), label: m === 0 ? tr('Off', '关') : tr(`${m} min`, `${m} 分`), on: m === minutes, attrs: `data-action="interval" data-minutes="${m}"` })))}
     <p class="hint">${tr('Too often may be rate-limited; near the leave threshold the current account is still checked every minute.', '太频繁可能被限流；接近切走阈值时仍每分钟检查当前账号。')}</p></section>
+  <section><h2>${tr('Switch mode', '换号模式')}</h2>${modePicker(mode)}</section>
   <section><h2>${tr('Switching', '切换')}</h2><div class="rows">
     ${toggleRow('autoSwitch', tr('Auto-switch', '自动切换'), tr('Master switch; off = suggestions only', '总开关；关闭后只给建议'), values.autoSwitch !== false)}
-    ${fableRow(needFable)}
     ${toggleRow('autoFailover', tr('Leave at once when it runs out', '额度用完时立即切换'), tr('At the leave threshold or when locked', '到切走阈值或被锁定时'), values.autoFailover !== false)}
     ${toggleRow('autoSelect', tr('Switch when clearly better', '有明显更好的账号时切换'), tr('When another account beats the switch gap', '别的账号评分高出切换门槛时'), values.autoSelect !== false)}
     ${numberRow('leaveFiveHour', tr('Leave threshold · 5h', '切走阈值 · 5h'), tr('Leave the current account here', '当前账号用到这里就切走'), n(values.leaveFiveHour, DEFAULT_RULES.leaveFiveHour), 1, 100)}
@@ -95,7 +107,7 @@ export function renderSettings(values: Record<string, unknown>, minis?: Miniatur
     ${numberRow('fiveHourSkip', tr('Candidate limit · 5h', '候选上限 · 5h'), tr('Never switch to an account above this', '超过的账号不会被选成新默认'), n(values.fiveHourSkip, DEFAULT_RULES.fiveHourSkip), 1, 100)}
     ${numberRow('sevenDaySkip', tr('Candidate limit · 7d', '候选上限 · 7d'), tr('Same, for the 7-day window', '7 天窗口同理'), n(values.sevenDaySkip, DEFAULT_RULES.sevenDaySkip), 1, 100)}
     ${numberRow('switchMarginPercent', tr('Switch gap', '切换门槛'), tr('How much better another account must score', '别的账号评分要高出多少'), n(values.switchMarginPercent, DEFAULT_RULES.switchMarginPercent), 0, 1000)}
-  </div><p class="hint">${tr('The same settings as Orca → Settings → Plugins → Claude Balancer (“Sessions use Fable” is only here).', '与 Orca 设置 → 插件 → Claude Balancer 中的设置相同（「要用 Fable」只在这里）。')}</p></section>
+  </div><p class="hint">${tr('The same settings as Orca → Settings → Plugins → Claude Balancer (the switch mode is only here).', '与 Orca 设置 → 插件 → Claude Balancer 中的设置相同（「换号模式」只在这里）。')}</p></section>
   <p class="again"><button class="lnk" data-action="welcome-show">${tr('Show the welcome again', '重新显示欢迎页')}</button></p>
 </div>`
 }
@@ -164,6 +176,24 @@ body { margin:0; padding:0; background:var(--orca-background); color:var(--orca-
 .settings .lnk { border:0; background:transparent; padding:0; font-size:12px; color:var(--sub); text-decoration:underline; text-underline-offset:3px; }
 .settings .lnk:hover { color:var(--acc); }
 .settings .num input { width:44px; border:0; background:transparent; color:var(--ink); font:inherit; font-variant-numeric:tabular-nums; text-align:right; outline:none; }
+.settings { --fable:#7c4dff; --paid:#c2410c; }
+html.dark .settings { --fable:#b39dff; --paid:#fb923c; }
+.settings .modes { display:grid; gap:6px; }
+.settings .mode { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; width:100%; min-height:44px; padding:8px 12px; text-align:left; border:var(--bw) solid var(--line); border-radius:var(--r); background:var(--card); box-shadow:var(--sh); }
+.settings .mode:hover { border-color:color-mix(in srgb, var(--acc) 50%, var(--line)); }
+.settings .mode.on { border-color:var(--acc); box-shadow:0 0 0 1px var(--acc) inset, var(--sh); }
+.settings .rd { flex:none; width:16px; height:16px; border-radius:50%; border:2px solid color-mix(in srgb, var(--ink) 30%, transparent); display:grid; place-items:center; }
+.settings .mode.on .rd { border-color:var(--acc); }
+.settings .mode.on .rd::after { content:""; width:8px; height:8px; border-radius:50%; background:var(--acc); }
+.settings .mn { flex:1 0 auto; font-weight:600; white-space:nowrap; }
+.settings .mn small { margin-left:6px; font-size:10.5px; font-weight:500; color:var(--sub); }
+.settings .chain { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:4px; margin-left:auto; }
+.settings .ar { font-style:normal; font-size:11px; color:var(--sub); }
+.settings .sp { display:inline-flex; align-items:center; gap:3px; height:20px; padding:0 8px; border-radius:999px; font-size:11.5px; font-weight:600; white-space:nowrap;
+  color:color-mix(in srgb, var(--ink) 75%, transparent); background:color-mix(in srgb, var(--ink) 7%, transparent); border:1px solid color-mix(in srgb, var(--ink) 14%, transparent); }
+.settings .sp.fable { color:var(--fable); background:color-mix(in srgb, var(--fable) 12%, transparent); border-color:color-mix(in srgb, var(--fable) 32%, transparent); }
+.settings .sp.paid { color:var(--paid); background:color-mix(in srgb, var(--paid) 11%, transparent); border-color:color-mix(in srgb, var(--paid) 32%, transparent); }
+.settings .sp.paid b { font-weight:800; }
 html.dark .settings.st-classic { --acc:#4f8dff; }
 
 /* The Party: parchment, brown ink, gold selection, fantasy headings */
@@ -175,7 +205,7 @@ html.dark .settings.st-party { --bg:#14111f; --card:#1f1a30; --ink:#efe7ff; --li
 /* 8-Bit: warm Famicom, charcoal pixel frames, square corners, hard shadows */
 .settings.st-bit { --bg:#e9e4d8; --card:#f7f4ec; --ink:#26262b; --line:#26262b; --sub:#5e5b63; --acc:#d8282c; --acc-ink:#fff; --head:Silom, Menlo, "PingFang SC", monospace; --font:Menlo, "SF Mono", "PingFang SC", monospace; --r:0px; --bw:3px; --sh:3px 3px 0 #26262b; --track:#b9b2a3; }
 html.dark .settings.st-bit { --bg:#0b0d1e; --card:#151a3a; --ink:#e8f0ff; --line:#e8f0ff; --sub:#9aa6d6; --acc:#ffd000; --acc-ink:#0b0d1e; --sh:3px 3px 0 #3a4a9a; --track:#3a4a9a; }
-.settings.st-bit .tg, .settings.st-bit .tg i, .settings.st-bit .ck, .settings.st-bit .pv-label { border-radius:0; }
+.settings.st-bit .tg, .settings.st-bit .tg i, .settings.st-bit .ck, .settings.st-bit .pv-label, .settings.st-bit .rd, .settings.st-bit .rd::after, .settings.st-bit .sp { border-radius:0; }
 .settings.st-bit h2 { letter-spacing:.1em; }
 
 /* Cockpit: neon on dark (daylight HUD in light), clipped corners, glow */
@@ -202,7 +232,7 @@ html.dark .settings.st-quiet { --bg:#111; --ink:#ececec; --line:#262626; --sub:#
 /* Mono Line: black and white, one orange accent, hairlines, square corners */
 .settings.st-mono { --bg:#fff; --card:#fff; --ink:#000; --line:#000; --sub:#767676; --acc:#ff4f00; --acc-ink:#fff; --font:"Helvetica Neue", -apple-system, "PingFang SC", sans-serif; --head:"SF Mono", Menlo, monospace; --r:0px; --bw:1px; --track:#d6d6d6; }
 html.dark .settings.st-mono { --bg:#000; --card:#000; --ink:#fff; --line:#fff; --sub:#8c8c8c; --acc:#ff6a1f; --track:#333; }
-.settings.st-mono .tg, .settings.st-mono .tg i { border-radius:0; }
+.settings.st-mono .tg, .settings.st-mono .tg i, .settings.st-mono .rd, .settings.st-mono .rd::after, .settings.st-mono .sp { border-radius:0; }
 
 @media (min-width:640px) { .settings { padding:20px 28px 28px; } .settings .tiles { grid-template-columns:repeat(4, 1fr); } .settings .pv-main { max-height:300px; } }
 `

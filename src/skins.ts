@@ -31,6 +31,9 @@ const statusLine = (vm: ViewModel) =>
     .filter(Boolean)
     .map(esc)
     .join(' · ')
+/** The class of the mode line at the top: calm on the mode's first stage, amber once it has moved
+ *  down a stage, red while paying with usage credits or with no account to switch to. */
+const modeCls = (vm: ViewModel) => (vm.notice.tone === 'good' ? '' : vm.notice.tone === 'full' ? ' warn danger' : ' warn')
 /** The Fable value column's tooltip, with the account's usage credits when they are on. */
 const fableTitle = (a: AccountVM) => `Fable: ${a.fable.text}${a.credits ? ` · ${tr('usage credits', '用量额度')} ${a.credits}` : ''}`
 const initials = (name: string) =>
@@ -89,8 +92,8 @@ function party(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
       <div class="phd"><b>${tr('Party MP · week', '队伍 MP · 本周')}</b><strong>${vm.headroom}<small> ${tr('heroes', '人份')} · ${vm.avgLeft}% ${tr('avg', '平均')}</small></strong></div>
       <span class="bar mp"><i style="width:${vm.avgLeft}%"></i></span>
       <div class="phd"><b>${tr('Party HP · 5h', '队伍 HP · 5h')}</b><strong style="font-size:18px">${totalHp}%<small> · ${vm.usable}/${vm.total} ${tr('can fight', '可出战')}</small></strong></div>
+      ${vm.allFull ? '' : `<div class="quest mode${modeCls(vm)}">${esc(vm.notice.text)}</div>`}
       ${vm.current ? `<div class="quest">♛ <span>${tr('Leading', '队长')}: <b>${esc(vm.current.name)}</b> · HP ${pctOr(vm.current.f5 === null ? null : 100 - vm.current.f5)} · MP ${pctOr(vm.current.left7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</span></div>` : ''}
-      ${vm.fableNotice && !vm.allFull ? `<div class="quest warn">${esc(vm.fableNotice.text)}</div>` : ''}
       ${vm.suggestion ? `<div class="quest">▶ <span>${tr('Next up', '下一位')}: <b>${esc(vm.suggestion.name)}</b> · ${esc(vm.suggestion.reason)}</span>${selectBtn(vm.suggestion.id, tr('Make leader', '设为队长'), 'lnk go', vm)}</div>` : vm.allFull ? `<div class="quest">☠ <span>${esc(L.allFull)}</span></div>` : ''}
       ${vm.autoSwitch ? '' : `<div class="quest warn">${esc(L.offHint)}</div>`}
     </section>
@@ -166,8 +169,8 @@ function bit(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ${notes}
     <div class="pbox score">
       <div class="line">${pixelText('1UP', 2)} <b>${vm.headroom}</b> ${tr('lives this week', '条命（本周）')} · ${vm.avgLeft}% · ${vm.usable}/${vm.total} ${tr('ready', '可用')}</div>
+      ${vm.allFull ? '' : `<div class="line mode${modeCls(vm)}">${esc(vm.notice.text)}</div>`}
       ${vm.current ? `<div class="line">${sprite('crown', 'var(--gold)')} ${tr('PLAYER', '玩家')} <b>${esc(vm.current.name)}</b> · 5H ${pctOr(vm.current.f5)} · 7D ${pctOr(vm.current.f7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</div>` : ''}
-      ${vm.fableNotice && !vm.allFull ? `<div class="line warn">${esc(vm.fableNotice.text)}</div>` : ''}
       ${vm.suggestion ? `<div class="line">${sprite('star', 'var(--ink)')} ${tr('NEXT', '下一个')} <b>${esc(vm.suggestion.name)}</b> · ${esc(vm.suggestion.reason)} ${selectBtn(vm.suggestion.id, tr('SELECT', '选择'), 'sel', vm)}</div>` : vm.allFull ? `<div class="line">${esc(L.allFull)}</div>` : ''}
       ${vm.autoSwitch ? `<div class="line blink">${pixelText('AUTO SWITCH READY', 1.5)}</div>` : `<div class="line warn">${esc(L.offHint)}</div>`}
     </div>
@@ -226,8 +229,8 @@ function cockpit(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ${notes}
     <div class="frame2"><div class="top3">${reactor()}<div class="msg">
       <span class="lab">${esc(L.headroom)} · ${vm.avgLeft}% · ${vm.usable}/${vm.total} ${tr('units ready', '台可用')}</span>
+      ${vm.allFull ? '' : `<span class="lab mode${modeCls(vm)}">${esc(vm.notice.text)}</span>`}
       ${vm.current ? `<div><span>◉ ${tr('ENGAGED', '在用')}</span><b>${esc(vm.current.name)}</b><span>5H ${pctOr(vm.current.f5)} · 7D ${pctOr(vm.current.f7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</span></div>` : ''}
-      ${vm.fableNotice && !vm.allFull ? `<span class="lab warn">${esc(vm.fableNotice.text)}</span>` : ''}
       ${vm.suggestion ? `<div><span>▲ ${tr('RECOMMEND', '推荐')}</span><b class="ok">${esc(vm.suggestion.name)}</b><span>${esc(vm.suggestion.reason)}</span>${selectBtn(vm.suggestion.id, tr('Engage', '启用'), 'eng', vm)}</div>` : vm.allFull ? `<div><span>${esc(L.allFull)}</span></div>` : ''}
       ${vm.autoSwitch ? '' : `<span class="lab warn">${esc(L.offHint)}</span>`}
     </div></div></div>
@@ -282,8 +285,8 @@ function race(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ${notes}
     <div class="dash">${fuel(vm.avgLeft, L.headroom)}<div class="msg">
       <div><small>${tr('FUEL IN THE GARAGE', '车库燃油')}</small><b>${vm.headroom}</b><small>${tr('tanks', '箱')} · ${vm.usable}/${vm.total} ${tr('cars ready', '辆可用')}</small></div>
+      ${vm.allFull ? '' : `<div><small class="mode${modeCls(vm)}">${esc(vm.notice.text)}</small></div>`}
       ${vm.current ? `<div><small>${tr('ON TRACK', '赛道上')}</small><b>${esc(vm.current.name)}</b><small>5h ${pctOr(vm.current.f5)} · ${tr('fuel', '燃油')} ${pctOr(vm.current.left7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</small></div>` : ''}
-      ${vm.fableNotice && !vm.allFull ? `<div><small class="warn">${esc(vm.fableNotice.text)}</small></div>` : ''}
       ${vm.suggestion ? `<div><small>${tr('NEXT IN', '下一位')}</small><b>${esc(vm.suggestion.name)}</b><small>${esc(vm.suggestion.reason)}</small>${selectBtn(vm.suggestion.id, tr('Send out', '派上场'), 'go', vm)}</div>` : vm.allFull ? `<div><small>${esc(L.allFull)}</small></div>` : ''}
       ${vm.autoSwitch ? '' : `<div><small class="warn">${esc(L.offHint)}</small></div>`}
     </div></div>
@@ -313,7 +316,7 @@ function quiet(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ? tr(
         `You’re on <b class="cur">${esc(vm.current.name)}</b> with ${pctOr(vm.current.left7)} of the week left${vm.current.fable ? ` (${esc(vm.current.fable)})` : ''}.`,
         `现在用的是 <b class="cur">${esc(vm.current.name)}</b>，本周还剩 ${pctOr(vm.current.left7)}${vm.current.fable ? `（${esc(vm.current.fable)}）` : ''}。`
-      ) + (vm.fableNotice && !vm.allFull ? ' ' + esc(vm.fableNotice.text) : '')
+      )
     : ''
   const next = vm.suggestion
     ? tr(
@@ -327,6 +330,7 @@ function quiet(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     <div class="head"><h1>${esc(L.title)}</h1><div class="ctl"><button class="${vm.autoSwitch ? 'on' : ''}" ${toggleAttrs(vm)}>${esc(L.autoSwitch)} ${vm.autoSwitch ? L.on : L.off}</button><button data-action="refresh"${busy(vm)}>${esc(L.refresh)}</button>${gearButton()}</div></div>
     ${message(vm, 'msg')}
     ${notes}
+    ${vm.allFull ? '' : `<p class="modeline mode${modeCls(vm)}">${esc(vm.notice.text)}</p>`}
     <p class="sentence">${sentence}${next} ${tr(`${vm.headroom} accounts’ worth of quota remain this week.`, `本周一共还剩 ${vm.headroom} 个账号的额度。`)}${vm.autoSwitch ? '' : `<span class="offhint">${esc(L.offHint)}</span>`}</p>
     <div class="list">${vm.accounts.map(row).join('')}</div>
     <details class="how"><summary>${esc(L.how)}</summary><p>${vm.rules.map(esc).join(' ')}</p></details>
@@ -365,8 +369,7 @@ function mono(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ${message(vm, 'msg')}
     ${notes}
     <div class="spark"><div class="lab">${tr('7d left', '7d 剩余')}<b class="n">${vm.headroom}</b>${esc(L.accountsWord)}</div>${spark}</div>
-    <div class="sum">${vm.current ? `<div><span class="k">${esc(L.using)}</span><span>${esc(vm.current.name)}</span><span class="n">5h ${num(vm.current.f5)} · 7d ${num(vm.current.f7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</span></div>` : ''}
-      ${vm.fableNotice && !vm.allFull ? `<div class="offhint">${esc(vm.fableNotice.text)}</div>` : ''}
+    <div class="sum">${vm.allFull ? '' : `<div class="modeline mode${modeCls(vm)}">${esc(vm.notice.text)}</div>`}${vm.current ? `<div><span class="k">${esc(L.using)}</span><span>${esc(vm.current.name)}</span><span class="n">5h ${num(vm.current.f5)} · 7d ${num(vm.current.f7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</span></div>` : ''}
       ${vm.suggestion ? `<div><span class="k">${esc(L.next)}</span><span>${esc(vm.suggestion.name)}</span><span class="n">${vm.suggestion.left7}% · ${esc(vm.suggestion.in7)}</span>${selectBtn(vm.suggestion.id, L.setDefault.toLowerCase(), 'acc', vm)}</div>` : vm.allFull ? `<div>${esc(L.allFull)}</div>` : ''}
       ${vm.autoSwitch ? '' : `<div class="offhint">${esc(L.offHint)}</div>`}</div>
     <table><thead><tr><th>${tr('Account', '账号')}</th><th>5h %</th><th>7d %</th><th>Fable %</th><th class="hidew">${tr('Cycle', '周期')}</th><th class="hidew">${tr('5h back', '5h 恢复')}</th><th class="hidew">${tr('7d resets', '7d 重置')}</th><th></th></tr></thead><tbody>${rows}</tbody></table>
@@ -407,6 +410,8 @@ html.dark .sk-party h1 { color:var(--gold); }
 .sk-party .phd strong small { font-size:12px; color:var(--sub); font-weight:600; }
 .sk-party .quest { display:flex; gap:8px; align-items:center; font-weight:600; }
 .sk-party .quest.warn { color:var(--hp); font-weight:600; font-size:12px; }
+.sk-party .quest.mode:not(.warn) { font-size:12px; font-weight:500; color:var(--sub); }
+.sk-party .quest.danger { font-weight:800; }
 .sk-party .lnk { border:0; background:transparent; padding:0; color:var(--edge); font-weight:800; white-space:nowrap; }
 html.dark .sk-party .lnk { color:var(--gold); }
 .sk-party .lnk.go { margin-left:auto; color:var(--glow); }
@@ -457,6 +462,8 @@ html.dark .sk-bit { --bg:#0b0d1e; --panel:#151a3a; --ink:#e8f0ff; --mid:#3a4a9a;
 .sk-bit .score .line { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 .sk-bit .score .line b { font-family:Silom, Menlo, monospace; }
 .sk-bit .score .line.warn { color:var(--heart); font-weight:700; }
+.sk-bit .score .line.mode:not(.warn) { color:var(--dim); }
+.sk-bit .score .line.danger { text-decoration:underline; text-underline-offset:3px; }
 .sk-bit .sel { margin-left:auto; font:700 11px/1 Silom, monospace; background:var(--hi); color:var(--ink); border:2px solid var(--ink); padding:3px 6px; }
 .sk-bit .grid { margin-top:12px; display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap:12px; }
 .sk-bit .card.cur { outline:3px dashed var(--gold); outline-offset:3px; }
@@ -497,6 +504,8 @@ html.dark .sk-cockpit::after { background:repeating-linear-gradient(0deg, rgba(2
 .sk-cockpit .frame2 { margin-top:10px; border:1px solid var(--line); background:var(--fill); padding:10px; clip-path:polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px); }
 .sk-cockpit .lab { font-size:9.5px; letter-spacing:.2em; text-transform:uppercase; color:var(--sub); }
 .sk-cockpit .lab.warn { color:var(--warn); letter-spacing:.05em; text-transform:none; font-size:11px; }
+.sk-cockpit .lab.mode { letter-spacing:.05em; text-transform:none; font-size:11px; }
+.sk-cockpit .lab.danger { color:var(--bad); font-weight:700; }
 .sk-cockpit .top3 { display:grid; grid-template-columns:auto 1fr; gap:12px; align-items:center; }
 .sk-cockpit .msg { display:grid; gap:4px; }
 .sk-cockpit .msg div { display:flex; gap:6px; align-items:baseline; flex-wrap:wrap; }
@@ -543,6 +552,7 @@ html.dark .sk-race { --bg:#0c0c12; --panel:#17171f; --ink:#f4f4f6; --sub:#a0a0ad
 .sk-race .dash .msg { display:grid; gap:5px; font-size:12px; }
 .sk-race .dash .msg div { display:flex; gap:6px; align-items:baseline; flex-wrap:wrap; }
 .sk-race .dash small { color:#bdbdbd; } .sk-race .dash small.warn { color:var(--yel); }
+.sk-race .dash small.danger { color:var(--red); font-weight:700; }
 .sk-race .go { margin-left:auto; background:var(--yel); color:#111; border:0; font:800 italic 11px/1 "Avenir Next Condensed", "PingFang SC", sans-serif; text-transform:uppercase; padding:4px 7px; white-space:nowrap; }
 .sk-race .board { margin-top:10px; display:grid; gap:6px; }
 .sk-race .car { display:grid; grid-template-columns:44px 74px 1fr; gap:10px; align-items:center; background:var(--panel); border-radius:10px; padding:8px 10px 8px 0; box-shadow:0 0 0 1px var(--line) inset; position:relative; overflow:hidden; }
@@ -583,6 +593,9 @@ html.dark .sk-quiet { --bg:#111111; --ink:#ececec; --sub:#7d7d7d; --hair:#262626
 .sk-quiet .sentence b { font-weight:600; } .sk-quiet .sentence .cur { color:var(--accent); }
 .sk-quiet .inl { border:0; background:transparent; padding:0; font:inherit; color:var(--ink); text-decoration:underline; text-decoration-color:var(--sub); text-underline-offset:3px; }
 .sk-quiet .offhint { display:block; margin-top:8px; font-size:12px; color:var(--red); }
+.sk-quiet .modeline { margin:18px 0 -14px; font-size:12px; color:var(--sub); }
+.sk-quiet .modeline.warn { color:var(--red); }
+.sk-quiet .modeline.danger { font-weight:600; }
 .sk-quiet .list { display:grid; gap:18px; }
 .sk-quiet .acct { display:grid; grid-template-columns:1fr auto; grid-template-areas:"nm nums" "line line" "meta meta"; gap:6px 12px; align-items:baseline; }
 .sk-quiet .acct .nm { grid-area:nm; font-weight:500; display:flex; gap:7px; align-items:baseline; flex-wrap:wrap; }
@@ -633,6 +646,9 @@ html.dark .sk-mono { --bg:#000; --ink:#fff; --sub:#8c8c8c; --hair:#232323; --acc
 .sk-mono .sum div { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
 .sk-mono .sum .k { width:62px; color:var(--sub); font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; flex:none; }
 .sk-mono .sum .offhint { color:var(--acc); }
+.sk-mono .sum .modeline { color:var(--sub); font-size:11.5px; }
+.sk-mono .sum .modeline.warn { color:var(--acc); }
+.sk-mono .sum .modeline.danger { font-weight:700; }
 .sk-mono .acc { margin-left:auto; border:0; background:transparent; padding:0; color:var(--acc); font-size:11.5px; white-space:nowrap; }
 .sk-mono table { width:100%; border-collapse:collapse; margin-top:4px; }
 .sk-mono th { font-size:10px; font-weight:500; color:var(--sub); text-align:right; text-transform:uppercase; letter-spacing:.05em; padding:8px 0 6px; border-bottom:1px solid var(--hair); }

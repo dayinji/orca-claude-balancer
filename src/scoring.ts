@@ -52,6 +52,32 @@ export function signInLeft(expiresAt: number, now = Date.now()): string {
   return tr(`in ${days} days`, `${days} 天后`)
 }
 
+/** Where switching looks for an account: 'fable' runs Fable on plan quota (its weekly quota counts),
+ *  'opus' goes by 5h/7d alone (Fable not counted), 'paid' pays with usage credits (real money). */
+export type Stage = 'fable' | 'opus' | 'paid'
+
+/** A switching mode: its stages, best first. Switching uses the first stage that has an account. */
+export type Mode = 'fable-opus-paid' | 'fable-paid-opus' | 'opus-paid'
+
+export const MODES: Record<Mode, readonly Stage[]> = {
+  'fable-opus-paid': ['fable', 'opus', 'paid'],
+  'fable-paid-opus': ['fable', 'paid', 'opus'],
+  'opus-paid': ['opus', 'paid']
+}
+export const MODE_KEYS = Object.keys(MODES) as Mode[]
+export const DEFAULT_MODE: Mode = 'fable-opus-paid'
+
+export function isMode(value: unknown): value is Mode {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(MODES, value)
+}
+
+/** The stored mode, or the one an earlier "Sessions use Fable" choice maps to: off → Opus first;
+ *  on or never set → Fable first. */
+export function storedMode(mode: unknown, needFable: unknown): Mode {
+  if (isMode(mode)) return mode
+  return needFable === false ? 'opus-paid' : DEFAULT_MODE
+}
+
 export type Rules = {
   /** 候选上限: an account may become the new default only while 5h use is below this percent. */
   fiveHourSkip: number
@@ -63,9 +89,11 @@ export type Rules = {
   leaveFiveHour: number
   /** 切走阈值 for the 7-day window. */
   leaveSevenDay: number
-  /** New sessions run Fable: while some account can run it on its plan quota, only such accounts
-   *  are picked, and its weekly quota counts (with the 7-day candidate limit and leave threshold).
-   *  The panel's own preference; on unless false. See activeRules for when it is set aside. */
+  /** The switching mode: the panel's own preference, kept in the plugin's storage. */
+  mode?: Mode
+  /** The stage accounts are judged by right now (see activeRules); unset: the mode's first. */
+  stage?: Stage
+  /** Before 1.3.9, "Sessions use Fable": read only when `mode` is missing (false → Opus first). */
   needFable?: boolean
 }
 
@@ -74,13 +102,45 @@ export const DEFAULT_RULES: Rules = {
   sevenDaySkip: 95,
   switchMarginPercent: 30,
   leaveFiveHour: 95,
-  leaveSevenDay: 100,
-  needFable: true
+  leaveSevenDay: 100
 }
 
-/** Whether the rules ask for Fable (on unless switched off in the panel). */
+export function modeOf(rules: Rules): Mode {
+  return rules.mode ?? storedMode(undefined, rules.needFable)
+}
+
+export function stagesOf(rules: Rules): readonly Stage[] {
+  return MODES[modeOf(rules)]
+}
+
+/** The stage the rules judge by: the one set, else the mode's first. */
+export function stageOf(rules: Rules): Stage {
+  return rules.stage ?? stagesOf(rules)[0]
+}
+
+export function withStage(rules: Rules, stage: Stage): Rules {
+  return { ...rules, stage }
+}
+
+/** Whether Fable counts: in the Fable stage. For the rules as set (no stage), whether the mode puts
+ *  Fable first, that is, whether sessions run Fable. */
 export function needsFable(rules: Rules): boolean {
-  return rules.needFable !== false
+  return stageOf(rules) === 'fable'
+}
+
+/** "Fable", "Opus", "usage credits". */
+export function stageName(stage: Stage): string {
+  return stage === 'fable' ? 'Fable' : stage === 'opus' ? 'Opus' : tr('usage credits', '用量付费')
+}
+
+/** The mode's short name: "Fable first", "Stick to Fable", "Opus first". */
+export function modeName(mode: Mode): string {
+  return mode === 'fable-opus-paid' ? tr('Fable first', 'Fable 优先') : mode === 'fable-paid-opus' ? tr('Stick to Fable', '坚持 Fable') : tr('Opus first', 'Opus 为主')
+}
+
+/** "Fable → Opus → usage credits". */
+export function modeChain(mode: Mode): string {
+  return MODES[mode].map(stageName).join(' → ')
 }
 
 /** Fable is told apart by the limit's model name ("Fable", "Fable 5.2"), never by a fixed id. */
@@ -97,8 +157,17 @@ export function fableQuota(row: Pick<AccountUsage, 'modelQuotas'>): ModelQuota |
   return fable.reduce((a, b) => ((b.used ?? 0) > (a.used ?? 0) ? b : a))
 }
 
+/** Whether the account's usage credits can pay now: on, under the monthly limit, able to pay, not
+ *  turned off by the person (the backend works this out). */
 export function creditsUsable(row: Pick<AccountUsage, 'credits'>): boolean {
   return row.credits?.usable === true
+}
+
+/** Usage credits left this month in currency units; no monthly limit counts as plenty (a million). */
+export function creditsLeft(row: Pick<AccountUsage, 'credits'>): number {
+  const credits = row.credits
+  if (!credits) return 0
+  return credits.limit === null ? 1_000_000 : Math.max(0, credits.limit - (credits.used ?? 0))
 }
 
 /** What the account can do with Fable on its plan, whatever the rules: 'plan' on its own Fable
@@ -167,9 +236,23 @@ export function fableSkip(row: AccountUsage, rules: Rules): string | null {
   return null
 }
 
-/** Why an account may not become the new default, or null when it may. The current default is not
- *  left for this reason: only the leave threshold or the score gap do. */
+/** Why the account's usage credits cannot pay, or null when they can. */
+export function paidSkip(row: AccountUsage): string | null {
+  if (creditsUsable(row)) return null
+  if (!row.credits) return tr('usage credits unknown', '用量额度未知')
+  if (!row.credits.enabled) return tr('usage credits off', '没开用量额度')
+  return tr('usage credits at their limit or blocked', '用量额度已到上限或不能付费')
+}
+
+/** Why an account may not become the new default in the rules' stage, or null when it may: by its
+ *  5h/7d (and in the Fable stage its Fable) numbers, or in the paid stage by its usage credits. The
+ *  current default is not left for this reason: only the leave threshold or the score gap do. */
 export function skipReason(row: AccountUsage, rules: Rules): string | null {
+  if (stageOf(rules) === 'paid') {
+    if (row.error) return row.error
+    if (row.locked) return tr(`locked (${row.locked})`, `已锁定（${row.locked}）`)
+    return paidSkip(row)
+  }
   return quotaSkip(row, rules) ?? fableSkip(row, rules)
 }
 
@@ -180,10 +263,12 @@ function rate(used: number | null, resetsAt: number | null, now: number): number
   return remaining / hours
 }
 
-/** Remaining 7-day quota per hour left until the 7-day window resets: bigger is better. When Fable
- *  is needed, the smaller of that and the same for Fable's weekly quota (0 without one): a Fable
- *  session spends both, and whichever runs short first decides. */
+/** Remaining 7-day quota per hour left until the 7-day window resets: bigger is better. In the
+ *  Fable stage, the smaller of that and the same for Fable's weekly quota (0 without one): a Fable
+ *  session spends both, and whichever runs short first decides. In the paid stage, the usage
+ *  credits left this month. */
 export function score(row: AccountUsage, now: number, rules: Rules = DEFAULT_RULES): number {
+  if (stageOf(rules) === 'paid') return creditsLeft(row)
   const week = rate(row.sevenDay, row.sevenDayResetsAt, now)
   if (!needsFable(rules)) return week
   const quota = fableQuota(row)
@@ -237,45 +322,47 @@ export function runsOnCredits(row: AccountUsage, rules: Rules): boolean {
   return quota === null || (!!quota && (quota.used ?? 0) >= effectiveRules(rules).leaveSevenDay)
 }
 
-/** Whether the account may become the new default for Fable sessions: under its 5h/7d candidate
- *  limits, and its Fable quota under the 7d one (or not reported). */
-export function fableCandidate(row: AccountUsage, rules: Rules): boolean {
-  return !quotaSkip(row, rules) && fableSkip(row, { ...rules, needFable: true }) === null
+/** Whether the account may become the new default in this stage. */
+export function stageCandidate(row: AccountUsage, rules: Rules, stage: Stage): boolean {
+  return !skipReason(row, withStage(rules, stage))
 }
 
-/** Whether the current default can go on running Fable on its plan quota: it has numbers, is not
- *  locked or at its 5h/7d leave threshold, and its Fable is under the leave threshold. */
-export function keepsFable(row: AccountUsage, rules: Rules): boolean {
-  return !row.error && !quotaExhausted(row, rules) && canRunFable(row, { ...rules, needFable: true })
+/** Whether the current default can go on in this stage: it has numbers and has not reached the
+ *  stage's leave threshold (5h/7d, its Fable in the Fable stage, its usage credits in the paid one). */
+export function stageKeeps(row: AccountUsage, rules: Rules, stage: Stage): boolean {
+  return !row.error && !exhaustedReason(row, withStage(rules, stage))
 }
 
-/** Where Fable stands across all accounts: 'off' (not needed), 'ok' (some account can take Fable
- *  sessions on its plan quota: a candidate, or the current default under its leave thresholds),
- *  'out' (none can: switching goes by 5h/7d alone until one can again). */
-export type FableOutlook = 'off' | 'ok' | 'out'
-
-export function fableOutlook(rows: readonly AccountUsage[], currentId: string | null, rules: Rules): FableOutlook {
-  if (!needsFable(rules)) return 'off'
-  const able = rows.some((row) => fableCandidate(row, rules) || (row.id === currentId && keepsFable(row, rules)))
-  return able ? 'ok' : 'out'
+/** The stage switching runs by now: the first of the mode's stages with an account to use, that is
+ *  a candidate, or the current default still under that stage's leave thresholds (so it is not
+ *  dropped from a stage it can still serve). Null when no stage has one. */
+export function activeStage(rows: readonly AccountUsage[], currentId: string | null, rules: Rules): Stage | null {
+  for (const stage of stagesOf(rules)) {
+    if (rows.some((row) => stageCandidate(row, rules, stage) || (row.id === currentId && stageKeeps(row, rules, stage)))) return stage
+  }
+  return null
 }
 
-/** The rules switching runs by now: as set while some account can run Fable on its plan quota (or
- *  Fable is not needed); otherwise the same with Fable left out, exactly as with "Sessions use
- *  Fable" off, so sessions keep moving by 5h/7d. Usage credits never stand in for plan quota. */
+/** The rules switching runs by now: those of the active stage. With no stage usable, those of the
+ *  mode's first stage, under which no account can be picked, so nothing switches. */
 export function activeRules(rows: readonly AccountUsage[], currentId: string | null, rules: Rules): Rules {
-  return fableOutlook(rows, currentId, rules) === 'out' ? { ...rules, needFable: false } : rules
+  return withStage(rules, activeStage(rows, currentId, rules) ?? stagesOf(rules)[0])
 }
 
-/** While no account can run Fable on plan quota: the account whose Fable comes back first (its
- *  Fable, 5h and 7d all back under the candidate limits), and when. Null when none is known. */
-export function fableComesBack(rows: readonly AccountUsage[], rules: Rules, now: number): { at: number; team: string } | null {
+/** For a stage no account can serve now: the account that gets back into it first, and when (the
+ *  latest of the resets it waits for: Fable, 5h and 7d over their candidate limits). Null when none
+ *  is known; usage credits renew monthly on a day the usage endpoint does not give. */
+export function comesBack(rows: readonly AccountUsage[], rules: Rules, stage: Stage, now: number): { at: number; team: string } | null {
+  if (stage === 'paid') return null
   let first: { at: number; team: string } | null = null
   for (const row of rows) {
-    const quota = row.error || row.locked ? undefined : fableQuota(row)
-    if (!quota) continue
+    if (row.error || row.locked) continue
     const waits: (number | null)[] = []
-    if ((quota.used ?? 0) >= rules.sevenDaySkip) waits.push(quota.resetsAt)
+    if (stage === 'fable') {
+      const quota = fableQuota(row)
+      if (quota === null) continue
+      if (quota && (quota.used ?? 0) >= rules.sevenDaySkip) waits.push(quota.resetsAt)
+    }
     if ((row.fiveHour ?? 0) >= rules.fiveHourSkip) waits.push(row.fiveHourResetsAt)
     if ((row.sevenDay ?? 0) >= rules.sevenDaySkip) waits.push(row.sevenDayResetsAt)
     if (waits.some((at) => at === null)) continue
@@ -307,16 +394,22 @@ export function decide(
   rules: Rules,
   now: number
 ): Decision {
-  const active = activeRules(rows, currentId, rules)
+  const found = activeStage(rows, currentId, rules)
+  const stage = found ?? stagesOf(rules)[0]
+  const active = withStage(rules, stage)
   const ranked = rank(rows, active, now)
   const best = ranked.find((row) => !row.skip) ?? null
   if (!best) {
-    // With Fable on, no candidate means only the current default can still run Fable: it stays.
+    // A stage in use without a candidate: only the current default still serves it, so it stays.
+    if (!found) return { switchTo: null, reason: tr('no candidate account', '没有可选的账号') }
     return {
       switchTo: null,
-      reason: needsFable(active)
-        ? tr('no other account can run Fable; the current one keeps it', '没有别的账号能跑 Fable，留在当前账号')
-        : tr('no candidate account', '没有可选的账号')
+      reason:
+        stage === 'fable'
+          ? tr('no other account can run Fable; the current one keeps it', '没有别的账号能跑 Fable，留在当前账号')
+          : stage === 'paid'
+            ? tr('no other account can pay; the current one keeps paying', '没有别的账号能付费，留在当前账号')
+            : tr('no other account has 5h/7d quota; the current one keeps going', '没有别的账号有 5h/7d 额度，留在当前账号')
     }
   }
   if (best.id === currentId) return { switchTo: null, reason: tr('current account is already the best', '当前账号已是最优') }
@@ -327,9 +420,16 @@ export function decide(
   // Over the candidate limit is no reason to leave: the current account keeps working up to its
   // leave threshold (failover). A locked one cannot work at all, so move even without failover.
   if (current.locked) return { switchTo: best, reason: tr(`current account is locked (${current.locked})`, `当前账号已锁定（${current.locked}）`) }
-  // Likewise one that cannot run Fable on its plan while another can (the Fable rules are on).
+  // Likewise one that cannot serve the stage at all: no Fable on its plan in the Fable stage...
   if (!canRunFable(current, active)) {
     return { switchTo: best, reason: tr(`current account cannot run Fable; ${displayTeam(best.team)} can`, `当前账号不能用 Fable，${displayTeam(best.team)} 能用`) }
+  }
+  if (stage === 'paid') {
+    // ...or usage credits that cannot pay. One paying account is as good as another: no ping-pong.
+    if (!creditsUsable(current)) {
+      return { switchTo: best, reason: tr(`current account cannot pay with usage credits; ${displayTeam(best.team)} can`, `当前账号的用量额度不能付费，${displayTeam(best.team)} 能`) }
+    }
+    return { switchTo: null, reason: tr('the current account pays with usage credits; no switching between paying accounts', '当前账号在用用量额度付费，不在付费账号之间来回换') }
   }
   const needed = current.score * (1 + rules.switchMarginPercent / 100)
   if (best.score >= needed) {
@@ -376,14 +476,24 @@ export function fableExhausted(row: AccountUsage, rules: Rules): string | null {
     : tr(`Fable at ${pct(quota.used)} (leave threshold ${leaveSevenDay}%)`, `Fable 已用 ${pct(quota.used)}（切走阈值 ${leaveSevenDay}%）`)
 }
 
-/** Why the current default must be left right now (切走阈值 reached, locked, or no Fable), or null. */
+/** Why the current default must be left right now in the rules' stage (切走阈值 reached, locked,
+ *  no Fable in the Fable stage, usage credits that cannot pay in the paid stage), or null. */
 export function exhaustedReason(row: AccountUsage, rules: Rules = DEFAULT_RULES): string | null {
+  if (stageOf(rules) === 'paid') {
+    if (row.error) return null
+    if (row.locked) return tr(`locked (${row.locked})`, `已锁定（${row.locked}）`)
+    if (creditsUsable(row)) return null
+    // Credits that were paying and stopped say so; otherwise the plan-quota reason it cannot go on.
+    if (row.credits?.enabled) return paidSkip(row)
+    const fable = stagesOf(rules).includes('fable') ? fableExhausted(row, withStage(rules, 'fable')) : null
+    return quotaExhausted(row, rules) ?? fable ?? paidSkip(row)
+  }
   return quotaExhausted(row, rules) ?? fableExhausted(row, rules)
 }
 
 /** Failover: the current default ran out, so move to the best other account at once, whatever
  *  the score gap. Null when the current account still has quota (or its numbers are missing).
- *  Judged by activeRules: while no account can run Fable on plan quota, only 5h/7d count. */
+ *  Judged by the active stage (activeRules): leaving a paying account for plan quota is at once. */
 export function failover(
   rows: readonly AccountUsage[],
   currentId: string | null,
@@ -414,6 +524,7 @@ export function nextPoll(
 
 /** Which window brings the current account near its leave threshold: '5h', 'Fable', or null. */
 export function nearLeave(row: AccountUsage, rules: Rules): '5h' | 'Fable' | null {
+  if (stageOf(rules) === 'paid') return null
   if ((row.fiveHour ?? 0) >= fastPollFrom(rules)) return '5h'
   const quota = needsFable(rules) ? fableQuota(row) : undefined
   if (quota && (quota.used ?? 0) >= fableFastPollFrom(rules)) return 'Fable'
@@ -436,53 +547,49 @@ export function rulesText(rules: Rules): string {
   return rulesLines(rules).join(' ')
 }
 
-/** The rules, one sentence each: candidate limit, leave threshold, switch gap, and when Fable is
- *  needed, what happens once no account can run it on plan quota. Pass the rules as set. */
+/** The rules, one sentence each: the mode and its stages, candidate limit, leave threshold, switch
+ *  gap, usage credits. Pass the rules as set. */
 export function rulesLines(rules: Rules): string[] {
   const r = effectiveRules(rules)
-  const fable = needsFable(r)
+  const mode = modeOf(r)
+  const fable = MODES[mode].includes('fable')
   const seven = r.leaveSevenDay >= 100 ? tr('its 7d is used up', '7d 用满') : tr(`7d reaches ${r.leaveSevenDay}%`, `7d 到 ${r.leaveSevenDay}%`)
-  const fableLeave = r.leaveSevenDay >= 100 ? tr('its Fable is used up', 'Fable 用满') : tr(`Fable reaches ${r.leaveSevenDay}%`, `Fable 到 ${r.leaveSevenDay}%`)
-  const lines = [
+  const fableLeave = r.leaveSevenDay >= 100 ? tr('its Fable is used up', 'Fable 用满') : tr(`its Fable reaches ${r.leaveSevenDay}%`, `Fable 到 ${r.leaveSevenDay}%`)
+  const polls = fable ? tr(`5h ${fastPollFrom(r)}% or Fable ${fableFastPollFrom(r)}%`, `5h ${fastPollFrom(r)}%、Fable ${fableFastPollFrom(r)}%`) : `5h ${fastPollFrom(r)}%`
+  return [
     tr(
-      `Candidate limit: only accounts under ${r.fiveHourSkip}% of 5h and ${r.sevenDaySkip}% of 7d can become the new default${fable ? `; for Fable they also need their own Fable weekly quota, under ${r.sevenDaySkip}%` : ''}.`,
-      `候选上限：5h < ${r.fiveHourSkip}% 且 7d < ${r.sevenDaySkip}% 的账号才会被选成新默认${fable ? `；要用 Fable 时，还得有 Fable 周额度且 Fable < ${r.sevenDaySkip}%` : ''}。`
+      `Mode “${modeName(mode)}”: ${modeChain(mode)}. Switching uses the first stage that still has an account; once an earlier stage has one again, the next refresh goes back to it.`,
+      `换号模式「${modeName(mode)}」：${modeChain(mode)}。按顺序用第一个还有账号可用的阶段；前面的阶段一恢复，下一次刷新就回去。`
     ),
-    fable
-      ? tr(
-          `Leave threshold: the current default is left at once when its 5h reaches ${r.leaveFiveHour}%, ${seven}, or it is locked; also when ${fableLeave} or its plan has no Fable, as long as another account can run Fable (checked every minute from 5h ${fastPollFrom(r)}% or Fable ${fableFastPollFrom(r)}%).`,
-          `切走阈值：当前账号 5h 到 ${r.leaveFiveHour}%、${seven}或被锁定时立即切走；${fableLeave}或套餐不含 Fable 时，只要还有别的账号能跑 Fable，也立即切走（5h ${fastPollFrom(r)}%、Fable ${fableFastPollFrom(r)}% 起每分钟检查）。`
-        )
-      : tr(
-          `Leave threshold: the current default is left at once when its 5h reaches ${r.leaveFiveHour}%, ${seven}, or it is locked (checked every minute from ${fastPollFrom(r)}%).`,
-          `切走阈值：当前账号 5h 到 ${r.leaveFiveHour}%、${seven}或被锁定时立即切走（5h ${fastPollFrom(r)}% 起每分钟检查）。`
-        ),
     tr(
-      `Switch gap: otherwise, switch only when another account scores ${r.switchMarginPercent}% higher.`,
-      `切换门槛：其余时候，最优账号评分要比当前高 ${r.switchMarginPercent}% 才换。`
+      `Candidate limit: only accounts under ${r.fiveHourSkip}% of 5h and ${r.sevenDaySkip}% of 7d can become the new default${fable ? `; in the Fable stage they also need their own Fable weekly quota, under ${r.sevenDaySkip}%` : ''}. In the paid stage, only usage credits that can still pay count.`,
+      `候选上限：5h < ${r.fiveHourSkip}% 且 7d < ${r.sevenDaySkip}% 的账号才会被选成新默认${fable ? `；Fable 阶段还得有 Fable 周额度且 Fable < ${r.sevenDaySkip}%` : ''}。用量付费阶段只看用量额度还能不能付费。`
+    ),
+    tr(
+      `Leave threshold: the current default is left at once when its 5h reaches ${r.leaveFiveHour}%, ${seven}, or it is locked${fable ? `; in the Fable stage also when ${fableLeave} or its plan has no Fable` : ''}; in the paid stage, when its usage credits stop paying. Going back from paying to plan quota is at once too (checked every minute from ${polls}).`,
+      `切走阈值：当前账号 5h 到 ${r.leaveFiveHour}%、${seven}或被锁定时立即切走${fable ? `；Fable 阶段里${fableLeave}或套餐不含 Fable 也立即切走` : ''}；用量付费阶段里用量额度不能再付费时切走。从用量付费回到套餐额度也是立即换（${polls} 起每分钟检查）。`
+    ),
+    tr(
+      `Switch gap: otherwise, switch only when another account scores ${r.switchMarginPercent}% higher; paying accounts are not swapped for one another.`,
+      `切换门槛：其余时候，最优账号评分要比当前高 ${r.switchMarginPercent}% 才换；付费账号之间不来回换。`
+    ),
+    tr(
+      `Usage credits are real money: only the paid stage picks an account for them, the one with the most left this month first.${fable ? ' In the Opus stage, Fable sessions on a default account with usage credits on are still charged by Anthropic on its own; the plugin cannot stop that.' : ''}`,
+      `用量额度是真钱：只有用量付费阶段才会为它选账号，本月剩得多的先用。${fable ? '在 Opus 阶段，如果默认账号开着用量额度，在它上面跑 Fable 仍会被 Anthropic 自动扣费，插件管不了。' : ''}`
     )
   ]
-  if (fable) {
-    lines.push(
-      tr(
-        'When every account is out of Fable: while no account can run Fable on its plan quota, switching goes by 5h/7d alone, as with “Sessions use Fable” off, so other sessions keep balancing; once an account’s Fable comes back, the rules above apply again. Usage credits do not count: the plugin never switches to an account to pay for Fable. But if the default account has usage credits on, Fable sessions there cost real money, which Anthropic charges on its own and the plugin cannot stop. Not using Fable? Turn “Sessions use Fable” off on the settings page.',
-        '所有账号 Fable 都用完时：没有账号能用套餐 Fable 了，就暂时按「要用 Fable」关掉时的规则走，只看 5h/7d 换号，其他会话照常均衡；有账号的 Fable 恢复后，自动回到上面的规则。用量额度不算能跑 Fable，插件不会为了用它而换号；但默认账号开着用量额度时，在它上面跑 Fable 会花真钱，这是 Anthropic 自动扣的，插件管不了。不用 Fable 的话，在设置页关掉「要用 Fable」。'
-      )
-    )
-  }
-  return lines
 }
 
-/** How the score is worked out, in plain words. */
+/** How the score is worked out, in plain words. Pass the rules as set. */
 export function scoreLine(rules: Rules): string {
-  return needsFable(rules)
+  return stagesOf(rules).includes('fable')
     ? tr(
-        'Score = share of the 7-day quota left ÷ hours until it resets, and the same for Fable’s weekly quota; the smaller counts (whichever runs short first). Quota about to reset is used first.',
-        '评分 = 7 天额度剩余 ÷ 距重置小时数，Fable 周额度也这样算一个，取小的那个（哪份先不够按哪份算）；快重置的额度先用。'
+        'Score = share of the 7-day quota left ÷ hours until it resets (in the Fable stage, the same for Fable’s weekly quota too, and the smaller counts); quota about to reset is used first. The paid stage ranks by usage credits left this month.',
+        '评分 = 7 天额度剩余 ÷ 距重置小时数（Fable 阶段里 Fable 周额度也这样算一个，取小的那个）；快重置的额度先用。用量付费阶段按本月剩下的用量额度排。'
       )
     : tr(
-        'Score = share of the 7-day quota left ÷ hours until it resets: quota that is about to reset is used first.',
-        '评分 = 7 天额度剩余 ÷ 距重置的小时数：快重置的额度先用。'
+        'Score = share of the 7-day quota left ÷ hours until it resets: quota that is about to reset is used first. The paid stage ranks by usage credits left this month.',
+        '评分 = 7 天额度剩余 ÷ 距重置的小时数：快重置的额度先用。用量付费阶段按本月剩下的用量额度排。'
       )
 }
 
@@ -518,13 +625,15 @@ export function compactTooltip(
   footer: string
 ): string {
   const fable = needsFable(rules)
-  const lines = rank(rows, activeRules(rows, currentId, rules), now).map((row) => {
+  const active = activeRules(rows, currentId, rules)
+  const lines = rank(rows, active, now).map((row) => {
     const mark = row.id === currentId ? '●' : '·'
     let usage = row.error ? tr('no data', '无数据') : `${num(row.fiveHour)}/${num(row.sevenDay)}`
     if (fable && !row.error) {
       const quota = fableQuota(row)
-      usage += `/${quota === undefined ? '—' : quota === null ? tr('no', '无') : num(quota.used)}${row.id === currentId && runsOnCredits(row, rules) ? '$' : ''}`
+      usage += `/${quota === undefined ? '—' : quota === null ? tr('no', '无') : num(quota.used)}`
     }
+    if (row.id === currentId && !row.error && paysNow(row, active, rules)) usage += '$'
     return `${mark}${shortTeam(row.team)} ${usage}${row.stale ? '*' : ''}${row.skip && !row.error ? '✕' : ''}`
   })
   const head = fable
@@ -542,6 +651,18 @@ export function compactTooltip(
 
 function num(value: number | null | undefined): string {
   return value === null || value === undefined ? '—' : String(Math.round(value))
+}
+
+/** Whether the current default spends usage credits: it pays in the paid stage, or Fable sessions
+ *  on it would be paid with them (runsOnCredits) under a mode that runs Fable. */
+export function paysNow(row: AccountUsage, active: Rules, rules: Rules): boolean {
+  return stageOf(active) === 'paid' ? creditsUsable(row) : runsOnCredits(row, rules)
+}
+
+/** "$157.40" left this month, or "no limit". */
+export function creditsLeftText(row: Pick<AccountUsage, 'credits'>): string {
+  if (!row.credits) return '—'
+  return row.credits.limit === null ? tr('no monthly limit', '不限额') : money(creditsLeft(row), row.credits.currency)
 }
 
 /** Text Claude Code prints when an account hit its limit, or cannot run the model without usage
@@ -593,6 +714,15 @@ export function weekElapsed(row: AccountUsage, now: number): number | null {
  *  credits (runsOnCredits under the rules as set). */
 export function advice(row: Ranked, recommended: boolean, now: number, rules: Rules, current = false, paying = false): string {
   if (row.error) return tr(`No data: ${row.error}`, `暂无数据：${row.error}`)
+  if (stageOf(rules) === 'paid') {
+    if (row.locked) return tr(`Locked (${row.locked})`, `已锁定（${row.locked}）`)
+    const cannot = paidSkip(row)
+    if (cannot) return tr(`Cannot pay: ${cannot}`, `不能付费：${cannot}`)
+    const spent = row.credits ? creditsSpent(row.credits) : '—'
+    if (current) return tr(`Paying with usage credits (real money): ${spent} this month`, `正在花用量额度（真钱）：本月 ${spent}`)
+    const left = creditsLeftText(row)
+    return recommended ? tr(`Pay here first: ${left} left this month`, `优先付费：本月还剩 ${left}`) : tr(`Usage credits: ${left} left this month`, `用量额度本月还剩 ${left}`)
+  }
   const fable = needsFable(rules)
   const quota = fableQuota(row)
   if (current && row.skip && !row.locked && !exhaustedReason(row, rules)) {
@@ -637,6 +767,12 @@ export function advice(row: Ranked, recommended: boolean, now: number, rules: Ru
  *  the rules the score was worked out by (activeRules). */
 export function scoreDetail(row: Ranked, now: number, rules: Rules): string {
   if (row.error) return tr(`No data: ${row.error}`, `暂无数据：${row.error}`)
+  if (stageOf(rules) === 'paid') {
+    return tr(
+      `Paid stage, ranked by usage credits left this month: ${creditsLeftText(row)} (usage credits ${creditsText(row.credits)})`,
+      `用量付费阶段，按本月剩下的用量额度排：${creditsLeftText(row)}（用量额度${creditsText(row.credits)}）`
+    )
+  }
   const inTime = until(row.sevenDayResetsAt, now)
   const week = tr(`${pct(100 - (row.sevenDay ?? 0))} of 7d left ÷ ${inTime} to reset`, `7d 剩余 ${pct(100 - (row.sevenDay ?? 0))} ÷ ${inTime}`)
   const quota = fableQuota(row)

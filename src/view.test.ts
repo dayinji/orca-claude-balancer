@@ -3,7 +3,7 @@ import type { Snapshot } from './protocol'
 import { escapeHtml, level, renderPanel } from './view'
 import { renderSettings } from './settings-view'
 import { setLang } from './i18n'
-import { activeRules, DEFAULT_RULES, rank, type AccountUsage } from './scoring'
+import { activeRules, DEFAULT_RULES, rank, type AccountUsage, type Mode } from './scoring'
 
 // Most cases read the Chinese UI; the English cases switch to 'en' and back.
 setLang('zh')
@@ -186,7 +186,7 @@ test('settings page offers Show the welcome again', () => {
   assert.match(renderSettings({}), /data-action="welcome-show">重新显示欢迎页/)
 })
 
-// ---- Fable ---------------------------------------------------------------------------------------
+// ---- Fable and the switch modes ------------------------------------------------------------------
 
 const fableRow = (id: string, team: string, fable: number | null, extra: Record<string, unknown> = {}) => ({
   ...row(id, team, 0, 40),
@@ -195,11 +195,11 @@ const fableRow = (id: string, team: string, fable: number | null, extra: Record<
   ...extra
 })
 const credits = (used: number) => ({ enabled: true, usable: used < 200, used, limit: 200, currency: 'USD' })
-const fableSnap = (rows: Snapshot['rows'], currentId: string): Snapshot => ({
+const fableSnap = (rows: Snapshot['rows'], currentId: string, mode: Mode = 'fable-opus-paid'): Snapshot => ({
   ...snapshot,
   rows,
   currentId,
-  rules: { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, needFable: true }
+  rules: { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, mode }
 })
 
 test('every card has a Fable line under 7d; a plan without Fable says it cannot use it and is not recommended', () => {
@@ -221,77 +221,119 @@ test('every card has a Fable line under 7d; a plan without Fable says it cannot 
   assert.match(cardA, /不能用 Fable：套餐不含 Fable</)
   assert.match(html, /现在用 <b>Extended 5<\/b>[^<]*<span class="muted">[^<]*· 不能用 Fable/)
   assert.match(html, /建议换到 <b>Extended 2<\/b><span class="muted"> · 当前账号不能用 Fable/)
+  assert.match(html, /<p class="suggest mode good"><span class="dot good"><\/span><span>Fable 优先 · 现在按 Fable 换号<\/span>/)
 })
 
 /** The snapshot the worker would publish: rows ranked by the rules that apply right now. */
-const judged = (rows: AccountUsage[], currentId: string): Snapshot => fableSnap(rank(rows, activeRules(rows, currentId, DEFAULT_RULES), NOW), currentId)
+const judged = (rows: AccountUsage[], currentId: string, mode: Mode = 'fable-opus-paid'): Snapshot =>
+  fableSnap(rank(rows, activeRules(rows, currentId, { ...DEFAULT_RULES, mode }), NOW), currentId, mode)
 
-test('with every plan out of Fable the panel says switching goes by 5h/7d, and when Fable comes back', () => {
+test('mode 1 fallen back to Opus: the top line names the mode, the stage, why, and when Fable comes back', () => {
   const html = renderPanel(judged([fableRow('x', 'Claude Extended 5', null), fableRow('y', 'Team Y', 100)], 'x'), idle, NOW)
-  assert.match(html, /所有账号的 Fable 都用完了，暂时只按 5h\/7d 换号；最早 [^<；]*\d\d:\d\d Team Y 恢复 Fable。/)
-  assert.ok(!html.includes('所有账号都满了或暂无数据'))
+  assert.match(html, /<p class="suggest mode warn">[^]*?Fable 优先 · 现在按 Opus 换号：所有账号的 Fable 都用完了，最早 [^<；，]*\d\d:\d\d Team Y 恢复 Fable。</)
+  assert.ok(!html.includes('只剩当前账号'))
   assert.ok(!/<span class="tag full"[^>]*>不能用 Fable/.test(html), 'no account is singled out: none can run Fable')
   assert.ok(!html.includes('超候选上限</span>'))
   // Cards keep their Fable line; the advice and score are the 5h/7d ones.
   assert.match(html, /<span class="meter-label">Fable<\/span>[\s\S]*?<span class="meter-value">100% · /)
   assert.match(html, /评分 2\.00 = 7d 剩余 60% ÷ 1天6小时/)
-  assert.ok(!html.includes('注意：当前默认账号'), 'no usage credits anywhere: no money warning')
+  assert.ok(!html.includes('注意：'), 'no usage credits anywhere: no money warning')
   setLang('en')
   try {
     const en = renderPanel(judged([fableRow('x', 'Claude Extended 5', null), fableRow('y', 'Team Y', 100)], 'x'), idle, NOW)
-    assert.match(en, /Every account’s Fable is used up, so switching goes by 5h\/7d alone for now; Fable comes back first on Team Y, [^.<]*\d\d:\d\d\./)
+    assert.match(en, /Fable first · switching by Opus: every account’s Fable is used up; Fable comes back first on Team Y, [^.<]*\d\d:\d\d\./)
   } finally {
     setLang('zh')
   }
 })
 
-test('usage credits: shown with their spend, never a reason to suggest an account, and a warning when the default pays', () => {
-  // The default has usage credits on and every plan is out of Fable: Fable sessions there cost money.
+test('mode 1 on Opus with usage credits on the default: warns that Fable there is charged by Anthropic', () => {
   const out = [fableRow('e', 'Platform', 100, { credits: credits(120.5) }), fableRow('x', 'Claude Extended 5', null, { sevenDay: 30 })]
   const html = renderPanel(judged(out, 'e'), idle, NOW)
-  assert.match(html, /所有账号的 Fable 都用完了，暂时只按 5h\/7d 换号；最早 [^<；]*\d\d:\d\d Platform 恢复 Fable。注意：当前默认账号 Platform 开着用量额度，在它上面跑 Fable 会花用量额度（真钱，本月 \$120\.50 \/ \$200）。这是 Anthropic 那边自动扣的，插件管不了/)
-  assert.match(html, /<p class="suggest fable full">/, 'shown as an alert')
+  assert.match(html, /现在按 Opus 换号：所有账号的 Fable 都用完了，最早 [^<；，]*\d\d:\d\d Platform 恢复 Fable。注意：Platform 开着用量额度，在它上面跑 Fable 会由 Anthropic 自动扣用量额度（本月 \$120\.50 \/ \$200），插件管不了。/)
+  assert.match(html, /<p class="suggest mode full">/, 'shown as an alert')
   assert.match(html, /<span class="tag credits warn"[^>]*>用量额度付费 \$120\.50 \/ \$200<\/span>/)
   assert.match(html, /在这里跑 Fable 会花用量额度（真钱）：本月 \$120\.50 \/ \$200/)
-  // From the account without credits, the one with credits is suggested only by its 5h/7d, and says what Fable would cost there.
+  // From the account without credits, the one with credits is suggested by its 5h/7d, and says what Fable would cost there.
   const better = [fableRow('e', 'Platform', 100, { credits: credits(120.5), sevenDay: 10 }), fableRow('x', 'Claude Extended 5', null, { sevenDay: 60 })]
   const from = renderPanel(judged(better, 'x'), idle, NOW)
   assert.match(from, /建议换到 <b>Platform<\/b><span class="muted"> · [^<]*先用掉不浪费；它开着用量额度，在它上面跑 Fable 会花真钱/)
-  assert.ok(!from.includes('注意：当前默认账号'), 'the default itself does not pay')
-  // An account with credits on but plan Fable left just shows its spend.
+  assert.ok(!from.includes('注意：'), 'the default itself does not pay')
+  // Credits on but plan Fable left: the spend, nothing more.
   const plain = renderPanel(judged([fableRow('p', 'Product', 0, { credits: credits(0) })], 'p'), idle, NOW)
   assert.match(plain, /<span class="tag credits"[^>]*>用量额度 \$0 \/ \$200<\/span>/)
-  assert.ok(!plain.includes('注意：当前默认账号') && !plain.includes('tag credits warn'))
+  assert.ok(!plain.includes('注意：') && !plain.includes('tag credits warn'))
 })
 
-test('while only the current account can run Fable, it keeps going and the panel says why nothing is suggested', () => {
+test('the paid stage says loudly that real money is being spent, by whom and how much', () => {
+  const spent = { fiveHour: 100 }
+  const rows = [
+    fableRow('p', 'Platform', 100, { ...spent, credits: credits(42.6) }),
+    fableRow('r', 'Research', 100, { ...spent, credits: credits(10) }),
+    fableRow('x', 'Claude Extended 5', null, spent)
+  ]
+  const html = renderPanel(judged(rows, 'p'), idle, NOW)
+  assert.match(html, /<p class="suggest mode full">[^]*?Fable 优先 · 正在花用量额度（真钱）：Platform，本月 \$42\.60 \/ \$200。所有账号的 Fable 都用完了；所有账号的 5h\/7d 都用完了，最早 [^<]*\d\d:\d\d [^<]*恢复 5h\/7d 额度。</)
+  assert.match(html, /<span class="tag credits warn"[^>]*>用量额度付费 \$42\.60 \/ \$200<\/span>/)
+  assert.match(html, /正在花用量额度（真钱）：本月 \$42\.60 \/ \$200/)
+  assert.ok(!html.includes('Fable 会花用量额度'), 'the line on top says it once')
+  assert.ok(!html.includes('建议换到'), 'no switching between paying accounts')
+  // Not paying yet: the account with credits is suggested for its money, and says it costs money.
+  const from = renderPanel(judged(rows, 'x'), idle, NOW)
+  assert.match(from, /Fable 优先 · 改用用量额度付费（真钱）。/)
+  assert.match(from, /建议换到 <b>Research<\/b><span class="muted"> · 当前账号[^<]*；它会花用量额度（真钱），本月还剩 \$190</)
+  // Mode 3 reads the same, without Fable.
+  const mode3 = renderPanel(judged(rows, 'p', 'opus-paid'), idle, NOW)
+  assert.match(mode3, /Opus 为主 · 正在花用量额度（真钱）：Platform，本月 \$42\.60 \/ \$200。所有账号的 5h\/7d 都用完了/)
+})
+
+test('with no stage left the panel says nothing switches, why, and when the first account comes back', () => {
+  const rows = [fableRow('a', 'Team A', 100, { fiveHour: 100 }), fableRow('b', 'Team B', null, { fiveHour: 99 })]
+  const html = renderPanel(judged(rows, 'a'), idle, NOW)
+  assert.match(html, /Fable 优先 · 没有能用的账号，不换号：所有账号的 Fable 都用完了；所有账号的 5h\/7d 都用完了；没有能付费的用量额度（没开或到了上限），最早 [^<]*\d\d:\d\d Team [AB] 恢复 (5h\/7d 额度|Fable)。/)
+  assert.ok(!html.includes('建议换到'))
+})
+
+test('while only the current account can run Fable, it keeps going and the panel says what comes next', () => {
   const rows = [fableRow('c', 'Team C', 96), fableRow('x', 'Claude Extended 5', null, { sevenDay: 5 })]
   const html = renderPanel(judged(rows, 'c'), idle, NOW)
-  assert.match(html, /暂时没有别的账号能跑 Fable：当前账号先接着用到切走阈值，之后暂时只按 5h\/7d 换号/)
+  assert.match(html, /Fable 优先 · 现在按 Fable 换号：只剩当前账号还能用，到切走阈值后改按 Opus 换号。/)
   assert.ok(!html.includes('建议换到'))
-  assert.ok(!html.includes('所有账号都满了或暂无数据'))
+  assert.ok(!html.includes('只剩当前账号还能接着用'), 'said once')
   assert.match(html, /Fable 已超候选上限，继续用到 Fable 100% 再切走/)
 })
 
-test('the rules explain the Fable score and the 5h/7d fallback, in English too', () => {
+test('the rules explain the mode, the Fable score and the paid stage, in English too', () => {
   const data = fableSnap([fableRow('b', 'B', 10)], 'b')
   let html = renderPanel(data, idle, NOW)
-  assert.match(html, /评分 = 7 天额度剩余 ÷ 距重置小时数，Fable 周额度也这样算一个，取小的那个/)
-  assert.match(html, /所有账号 Fable 都用完时：没有账号能用套餐 Fable 了，就暂时按「要用 Fable」关掉时的规则走，只看 5h\/7d 换号/)
-  assert.ok(!html.includes('退到开着用量额度'))
+  assert.match(html, /换号模式「Fable 优先」：Fable → Opus → 用量付费/)
+  assert.match(html, /Fable 阶段里 Fable 周额度也这样算一个，取小的那个/)
+  assert.match(html, /用量付费阶段按本月剩下的用量额度排/)
   setLang('en')
   try {
     html = renderPanel(fableSnap([fableRow('b', 'B', 10), { ...fableRow('a', 'A', null), skip: 'cannot use Fable' }], 'b'), idle, NOW)
     assert.match(html, />Cannot use Fable</)
     assert.match(html, /the smaller counts/)
-    assert.match(html, /Sessions use Fable/)
+    assert.match(html, /Mode “Fable first”: Fable → Opus → usage credits/)
   } finally {
     setLang('zh')
   }
 })
 
-test('settings page: "Sessions use Fable" is the panel own toggle, on by default', () => {
-  assert.match(renderSettings({}), /data-action="fable" data-on="false" aria-label="要用 Fable"/)
-  assert.match(renderSettings({}, undefined, false), /class="tg" role="switch" aria-checked="false" data-action="fable" data-on="true"/)
-  assert.match(renderSettings({}), /「要用 Fable」只在这里/)
+test('settings page: the switch mode is one radio group, one line per mode with its order', () => {
+  const html = renderSettings({})
+  assert.match(html, /<h2>换号模式<\/h2><div class="modes" role="radiogroup" aria-label="换号模式">/)
+  assert.equal((html.match(/data-action="mode"/g) ?? []).length, 3)
+  const chain = (mode: string) => {
+    const at = html.indexOf(`data-mode="${mode}"`)
+    return html.slice(html.indexOf('>', at) + 1, html.indexOf('</button>', at)).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+  }
+  assert.equal(chain('fable-opus-paid'), 'Fable 优先 默认 Fable → Opus → $ 用量付费')
+  assert.equal(chain('fable-paid-opus'), '坚持 Fable Fable → $ 用量付费 → Opus')
+  assert.equal(chain('opus-paid'), 'Opus 为主 Opus → $ 用量付费')
+  assert.match(html, /class="mode on" role="radio" aria-checked="true" data-action="mode" data-mode="fable-opus-paid"/, 'mode 1 by default')
+  assert.match(renderSettings({}, undefined, 'opus-paid'), /class="mode on" role="radio" aria-checked="true" data-action="mode" data-mode="opus-paid"/)
+  assert.equal((renderSettings({}, undefined, 'opus-paid').match(/class="mode on"/g) ?? []).length, 1)
+  assert.match(html, /「换号模式」只在这里/)
+  assert.ok(!html.includes('data-action="fable"') && !html.includes('要用 Fable'), 'the old toggle is gone')
 })

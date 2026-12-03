@@ -4,6 +4,7 @@
 import { setLang } from './i18n'
 import { effectiveLang, normalizePrefs } from './prefs'
 import type { Snapshot } from './protocol'
+import { isMode } from './scoring'
 import { hydrateShadowRoots, settingsPage } from './preview'
 import { NUMBER_SETTINGS, SETTINGS_CSS } from './settings-view'
 import { panelCss, panelPrefs, renderPanel, type ViewState } from './view'
@@ -157,12 +158,12 @@ root.addEventListener('click', (event) => {
     closeSettings()
   } else if (action === 'setting' && button.dataset.key) {
     void setSetting(button.dataset.key, button.dataset.value === 'true')
-  } else if (action === 'fable') {
+  } else if (action === 'mode' && isMode(button.dataset.mode)) {
     // Kept in the worker's storage (not a setting); the worker reads everyone again and re-ranks.
-    const on = button.dataset.on === 'true'
-    if (data?.rules) data = { ...data, rules: { ...data.rules, needFable: on } }
+    const mode = button.dataset.mode
+    if (data?.rules) data = { ...data, rules: { ...data.rules, mode } }
     void busy(async () => {
-      data = await orca.plugin.request('fable.set', { on }, { timeoutMs: 60_000 })
+      data = await orca.plugin.request('mode.set', { mode }, { timeoutMs: 60_000 })
     })
   }
 })
