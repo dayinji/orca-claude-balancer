@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import {
+  CLAUDE_RENEWS_WITHIN_MS,
   claudeCandidates,
   claudeEnv,
   compareVersions,
@@ -7,6 +8,7 @@ import {
   makeRenewer,
   needsRenewal,
   parseVersion,
+  RENEW_BEFORE_MS,
   renewArgs,
   type Expiry,
   type RenewDeps
@@ -70,9 +72,10 @@ const renewed = (_call: Call, m: ReturnType<typeof machine>): string => {
 
 test('renews an access token that has lapsed or is about to', () => {
   assert.equal(needsRenewal({ expiresAt: t0 - 1, signInExpiresAt: t0 + 20 * day }, t0), true)
-  assert.equal(needsRenewal({ expiresAt: t0 + 5 * 60_000, signInExpiresAt: t0 + 20 * day }, t0), true)
+  assert.equal(needsRenewal({ expiresAt: t0 + 3 * 60_000, signInExpiresAt: t0 + 20 * day }, t0), true)
+  assert.equal(needsRenewal({ expiresAt: t0 + 5 * 60_000, signInExpiresAt: t0 + 20 * day }, t0), false)
   assert.equal(needsRenewal({ expiresAt: t0 + hour, signInExpiresAt: t0 + 20 * day }, t0), false)
-  assert.equal(needsRenewal({ expiresAt: t0 + 5 * 60_000, signInExpiresAt: t0 + 20 * day }, t0, 0), false)
+  assert.equal(needsRenewal({ expiresAt: t0 + 3 * 60_000, signInExpiresAt: t0 + 20 * day }, t0, 0), false)
 })
 
 test('does not try to renew once the sign-in itself has lapsed, or without an expiry', () => {
@@ -181,7 +184,7 @@ test('a failed renewal logs which Claude Code ran, its version and why, then wai
   await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
   assert.equal(
     m.logs[m.logs.length - 1],
-    `renew Account A: token still lapsed after renewing; retrying in 10 min (${NEW} 2.1.333; ` +
+    `renew Account A: token lapsed and not renewed; retrying in 10 min (${NEW} 2.1.333; ` +
       "/usage: exit 0, token unchanged: /usage isn't available in this environment.; model call: exit 1: API Error: 500)"
   )
   // Within the pause nothing runs.
@@ -206,7 +209,7 @@ test('says so when no Claude Code is installed', async () => {
 })
 
 test('leaves an account in use alone until its token has actually lapsed', async () => {
-  const soon: Expiry = { expiresAt: t0 + 5 * 60_000, signInExpiresAt: t0 + 20 * day }
+  const soon: Expiry = { expiresAt: t0 + 3 * 60_000, signInExpiresAt: t0 + 20 * day }
   const busy = machine({ expiry: soon, live: true, onRun: renewed })
   await busy.renewer.renewIfDue('/acct/a', 'Account A', soon)
   assert.equal(busy.runs.length, 0)
@@ -258,4 +261,67 @@ test('renewals run one at a time', async () => {
   await Promise.all([renewer.renewIfDue('/acct/a', 'Account A', lapsed), renewer.renewIfDue('/acct/b', 'Account B', lapsed)])
   assert.equal(most, 1)
   assert.equal(m.logs.filter((l) => / ok /.test(l)).length, 2)
+})
+
+test('renews ahead of time only inside the window in which Claude Code itself renews', () => {
+  assert.ok(RENEW_BEFORE_MS < CLAUDE_RENEWS_WITHIN_MS)
+  assert.ok(RENEW_BEFORE_MS >= 2 * 60_000)
+})
+
+/** Claude Code as 2.1.333 behaves: it renews only within five minutes of the expiry. */
+const likeClaudeCode = (_call: Call, m: ReturnType<typeof machine>): string => {
+  if (m.expiry!.expiresAt! - m.now <= CLAUDE_RENEWS_WITHIN_MS) m.expiry = { ...m.expiry!, expiresAt: m.now + 8 * hour }
+  return '{"result":"Current session: 0% used"}'
+}
+
+test('an idle account is renewed ahead of time at the first go, without a model call', async () => {
+  const start: Expiry = { expiresAt: t0 + 10 * 60_000, signInExpiresAt: t0 + 20 * day }
+  const m = machine({ expiry: start, onRun: likeClaudeCode })
+  // One refresh a minute, from ten minutes before the token lapses.
+  for (let minute = 0; minute < 12; minute++) {
+    await m.renewer.renewIfDue('/acct/a', 'Account A', m.expiry!)
+    assert.ok(m.expiry!.expiresAt! > m.now, `usable at minute ${minute}`)
+    m.now += 60_000
+  }
+  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage')])
+  assert.deepEqual(m.logs.slice(1), [
+    `renew Account A: ok (/usage, no quota used, valid until ${new Date(t0 + 6 * 60_000 + 8 * hour).toISOString()})`
+  ])
+})
+
+test('a token that Claude Code leaves alone ahead of time costs no model call and is not called lapsed', async () => {
+  const soon: Expiry = { expiresAt: t0 + 3 * 60_000, signInExpiresAt: t0 + 20 * day }
+  // A Claude Code that renews only once the token has lapsed.
+  const m = machine({
+    expiry: soon,
+    onRun: (_call, mm) => {
+      if (mm.expiry!.expiresAt! <= mm.now) mm.expiry = fresh
+      return '{"result":"Current session: 0% used"}'
+    }
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', soon)
+  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage')])
+  assert.equal(
+    m.logs[m.logs.length - 1],
+    `renew Account A: not renewed ahead of time, token still valid until ${new Date(soon.expiresAt!).toISOString()}; ` +
+      `renewing once it lapses (${NEW} 2.1.333; /usage: exit 0, token unchanged: Current session: 0% used)`
+  )
+  assert.ok(!m.logs.some((l) => l.includes('lapsed and not renewed')))
+  // Not tried again while that token is still valid.
+  m.now += 60_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', soon)
+  assert.equal(m.runs.length, 1)
+  // The moment it has lapsed, it is renewed, with no ten-minute wait in between.
+  m.now = soon.expiresAt! + 1000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', soon)
+  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage'), renewArgs('usage')])
+  assert.match(m.logs[m.logs.length - 1], /^renew Account A: ok \(\/usage, no quota used/)
+})
+
+test('a run that leaves the same expiry in place does not count as renewed', async () => {
+  // Lapsed, and both methods exit 0 without touching the token.
+  const m = machine({ expiry: lapsed, onRun: () => '' })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.length, 2)
+  assert.match(m.logs[m.logs.length - 1], /^renew Account A: token lapsed and not renewed; retrying in 10 min/)
 })

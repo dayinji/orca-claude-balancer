@@ -14,8 +14,14 @@ export type Expiry = {
   signInExpiresAt: number | null
 }
 
-/** Renew an idle account's access token this close to lapsing. */
-export const RENEW_BEFORE_MS = 10 * 60_000
+/** Claude Code renews a token only once it is within five minutes of lapsing (2.1.333: its
+ *  expiry check is `now + 300000 >= expiresAt`); earlier than that it answers with the token it
+ *  has and renews nothing. */
+export const CLAUDE_RENEWS_WITHIN_MS = 5 * 60_000
+/** Renew an idle account's access token this close to lapsing: inside Claude Code's own window,
+ *  with a minute to spare. A refresh that comes too seldom to land in the window renews just
+ *  after the token lapses instead, before that same refresh reads usage. */
+export const RENEW_BEFORE_MS = 4 * 60_000
 /** After a renewal that did not take, leave the account alone this long. */
 export const RENEW_FAILED_PAUSE_MS = 10 * 60_000
 /** The fallback model call runs at most this often per account (a token lasts about 8 hours). */
@@ -140,6 +146,9 @@ export type Renewer = {
 export function makeRenewer(deps: RenewDeps): Renewer {
   const failedAt = new Map<string, number>()
   const modelCallAt = new Map<string, number>()
+  /** The expiry an early renewal already failed to move, per account: not tried again until
+   *  that token has lapsed. */
+  const earlyFor = new Map<string, number>()
   /** Renewals run one at a time: each starts a Claude Code process. */
   let queue: Promise<unknown> = Promise.resolve()
   let lastPick = ''
@@ -197,17 +206,19 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       const fresh = await deps.expiry(home)
       return fresh && needsRenewal(fresh, deps.now()) ? fresh : null
     }
+    const before = await due()
     // Someone else (a session that just started, an earlier job) may have renewed it meanwhile.
-    if (!(await due())) return
+    if (!before) return
     const claude = await pickClaude()
     if (!claude) {
       failedAt.set(home, deps.now())
       deps.log(`renew ${team}: no claude command found (set CLAUDE_CLI_COMMAND); retrying in 10 min`)
       return
     }
+    // Renewed means the expiry moved, not merely that the token still has time left.
     const ok = async (how: string): Promise<boolean> => {
       const fresh = await deps.expiry(home)
-      if (!fresh || needsRenewal(fresh, deps.now())) return false
+      if (!fresh || needsRenewal(fresh, deps.now()) || fresh.expiresAt === before.expiresAt) return false
       failedAt.delete(home)
       const until = fresh.expiresAt === null ? '' : `, valid until ${new Date(fresh.expiresAt).toISOString()}`
       deps.log(`renew ${team}: ok (${how}${until})`)
@@ -216,6 +227,17 @@ export function makeRenewer(deps: RenewDeps): Renewer {
     const tried: string[] = []
     tried.push(`/usage: ${await attempt(claude, home, 'usage')}`)
     if (await ok('/usage, no quota used')) return
+    const now = deps.now()
+    if (before.expiresAt !== null && before.expiresAt > now) {
+      // Still valid: Claude Code saw no reason to renew yet, and a model call would not change
+      // that. Leave it until the token lapses; then it has to renew.
+      earlyFor.set(home, before.expiresAt)
+      deps.log(
+        `renew ${team}: not renewed ahead of time, token still valid until ${new Date(before.expiresAt).toISOString()}; ` +
+          `renewing once it lapses (${claude.file} ${claude.version}; ${tried.join('; ')})`
+      )
+      return
+    }
     if ((modelCallAt.get(home) ?? -Infinity) + MODEL_CALL_EVERY_MS <= deps.now()) {
       modelCallAt.set(home, deps.now())
       tried.push(`model call: ${await attempt(claude, home, 'model')}`)
@@ -225,7 +247,7 @@ export function makeRenewer(deps: RenewDeps): Renewer {
     }
     failedAt.set(home, deps.now())
     deps.log(
-      `renew ${team}: token still lapsed after renewing; retrying in 10 min (${claude.file} ${claude.version}; ${tried.join('; ')})`
+      `renew ${team}: token lapsed and not renewed; retrying in 10 min (${claude.file} ${claude.version}; ${tried.join('; ')})`
     )
   }
 
@@ -234,9 +256,11 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       const now = deps.now()
       if ((failedAt.get(home) ?? -Infinity) + RENEW_FAILED_PAUSE_MS > now) return
       if (!needsRenewal(credential, now)) return
+      const lapsed = needsRenewal(credential, now, 0)
+      if (!lapsed && earlyFor.get(home) === credential.expiresAt) return
       // An account in use renews itself with its next request: step in only once its token has
       // actually lapsed (a session left open and idle), never ahead of time.
-      if (!needsRenewal(credential, now, 0) && (await deps.hasLiveSession(home))) return
+      if (!lapsed && (await deps.hasLiveSession(home))) return
       const job = queue.then(() => renewNow(home, _team))
       queue = job.catch(() => undefined)
       await job.catch((error) => deps.log(`renew ${_team}: ${failureReason(error)}`))
@@ -244,6 +268,7 @@ export function makeRenewer(deps: RenewDeps): Renewer {
     reset() {
       failedAt.clear()
       modelCallAt.clear()
+      earlyFor.clear()
       lastPick = ''
     }
   }
