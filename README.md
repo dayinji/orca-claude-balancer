@@ -121,7 +121,7 @@ All the settings and their defaults:
 | Switch mode (this settings page only) | Fable first |
 | Continue stuck sessions on the new default (this settings page only) | off |
 
-Orca's own settings list still shows **Panel style** from earlier versions. Since 1.3.14 the panel has one look, and that setting does nothing.
+Versions before 1.3.17 also listed **Panel style** in Orca's settings. The panel has had one look since 1.3.14, so the setting is gone, and a value saved for it is ignored.
 
 The plugin cannot see which model a session runs (Orca's plugin API does not say, and each Chat or agent picks its own), so the **switch mode** is yours to set. It and the stuck-sessions switch are kept in the plugin's own storage rather than in Orca's settings.
 

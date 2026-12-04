@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "claude-balancer",
   "name": "Claude Balancer",
-  "version": "1.3.16",
+  "version": "1.3.17",
   "description": "Balance quota across several Claude accounts in Orca: usage in the status bar, the freest account picked automatically. 多个 Claude 账号，额度自动均衡。",
   "author": {
     "name": "dayinji",
@@ -103,31 +103,6 @@
         "description": "Master switch. Off: the plugin never changes the default account on its own; it still shows suggestions and \"Set as default\". Also on the panel and in the command palette. 总开关：关闭后插件不会自己换默认账号，只给建议；面板右上角和命令面板里也能开关。",
         "type": "boolean",
         "default": true
-      },
-      {
-        "key": "panelStyle",
-        "title": "Panel style · 面板样式",
-        "description": "How the Claude Quota panel looks. Also in the panel's palette menu. Claude 额度面板的外观；面板的调色板菜单里也能改。",
-        "type": "string",
-        "default": "classic",
-        "enum": [
-          "classic",
-          "party",
-          "bit",
-          "cockpit",
-          "race",
-          "quiet",
-          "mono"
-        ],
-        "enumLabels": [
-          "Classic · 经典",
-          "The Party (RPG) · 冒险小队",
-          "8-Bit · 像素",
-          "Cockpit (sci-fi) · 驾驶舱",
-          "Grand Prix (racing) · 大奖赛",
-          "Quiet (minimal) · 安静",
-          "Mono Line (minimal) · 单线"
-        ]
       },
       {
         "key": "language",

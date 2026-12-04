@@ -468,9 +468,10 @@ test('the panel locale switches worker text to English', async () => {
   await worker.request('locale.set', { locale: 'zh-CN' })
 })
 
-test('language and refresh interval persist in settings and reach the snapshot; an old panel style is ignored', async () => {
+test('language and refresh interval persist in settings and reach the snapshot; a saved panel style is ignored', async () => {
   fakeBackend({ a: { fiveHour: 10 }, b: {} }, 'a')
-  // A style chosen before 1.3.14 stays in the settings, untouched; nothing reads it any more.
+  // The manifest no longer declares `panelStyle` (1.3.17), but a value saved before stays in the
+  // settings Orca hands back. It is left untouched and nothing reads it.
   worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false, panelStyle: 'race' } }) })
   let snap = await worker.request('prefs.set', { language: 'en', refreshMinutes: 0 })
   const settings = worker.host.data().settings

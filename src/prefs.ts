@@ -1,7 +1,7 @@
 // The panel's language: kept in the plugin's settings (`language`), so it persists per user, shows
 // in Orca's Settings, and reaches the worker too (status bar text and notifications follow it).
-// The manifest still lists `panelStyle` from before 1.3.14, when the panel had seven looks; there
-// is one now, and whatever that setting holds is ignored.
+// Before 1.3.14 the panel had seven looks, picked by a `panelStyle` setting; 1.3.17 took it out of
+// the manifest. A value saved for it may still come back from Orca's settings and is ignored.
 import { getLang, langOf, type Lang } from './i18n'
 
 export const LANGUAGE_KEYS = ['auto', 'en', 'zh'] as const
