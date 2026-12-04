@@ -97,6 +97,10 @@ test('only a switch by the score gap can wait; one the current account needs is 
 test('recognizes Claude Code limit messages', () => {
   assert.ok(looksLimited(['', "  ⎿  You've hit your limit · resets 5pm (Asia/Shanghai)"]))
   assert.ok(looksLimited(['Claude usage limit reached. Your limit will reset at 5pm']))
+  // What Claude Code prints now (a worker's real stop, Dec 2026).
+  assert.ok(looksLimited(["  ⎿  You've hit your 5-hour limit · resets 6:30pm (Asia/Shanghai)"]))
+  assert.ok(looksLimited(["  ⎿  You've hit your weekly limit · resets Dec 8, 9am"]))
+  assert.ok(!looksLimited(['  ⎿  API Error: Connection error.', 'hit your target']))
   assert.ok(!looksLimited(['> 继续', 'all good']))
 })
 

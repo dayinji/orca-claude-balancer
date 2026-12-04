@@ -31,7 +31,7 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
   - **Leave threshold** (default 5h 95%, 7d 100%): when the current default reaches it, or the account is locked, the plugin switches at once, whatever the score gap. In the Fable stage, also when its Fable reaches the 7d threshold or its plan has no Fable; in the usage credits stage, when its credits stop paying. From 10 points below the 5h threshold (5 below the Fable one) it checks the current account every minute.
   - **Switch gap** (default 30%): otherwise it switches only when another account scores at least that much higher, and only once every Claude session has been idle for an hour (see [Why it switches as little as possible](#why-it-switches-as-little-as-possible)). Going over the candidate limit alone never moves the current account.
 - **Auto-switch master toggle.** One switch at the top of the panel (also in Settings and the command palette) turns all automatic switching off. The plugin then only suggests, and **Set as default** is one click away.
-- **Notifications** when it switches, and when a waiting Claude session's account is out of 5-hour quota (with how to carry on with another account).
+- **Notifications** when it switches, and when a Claude session (Chat, worker or terminal) stops at its account's 5-hour limit, or stops for you while that account is full, with how to carry on with another account. One notice per stop; a network or API error gets none.
 - **Continue stuck sessions on the new default** (off by default): ends the process of a Chat or worker stuck at an old account's limit and sends it “Continue”, so Orca resumes it on the default. See [below](#continue-stuck-sessions-on-the-new-default-off-by-default) for exactly when it acts and what it costs.
 - **One look that follows Orca:** its light and dark theme, and a **language switch** (Auto, English, 简体中文).
 - **Refreshes when you open the panel** (if the data is over a minute old), and on a timer you choose: off, 1, 5, 10 or 30 minutes.
@@ -68,7 +68,7 @@ Orca then asks you to approve what the plugin may do. Here is why it needs each 
 | --- | --- |
 | Run its own code (trusted worker) | To run `orca account list` / `orca account select` (the plugin API has no account methods), to read each account's Claude sign-in from the macOS keychain with `security`, to call Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`), and to run your own `claude` once for an idle account whose sign-in needs renewing (see Limits). |
 | Notifications | To tell you when it switched, or suggests switching. |
-| Agent status and terminal output (read only) | For the out-of-quota notification: to hear when a Claude session stops for you, and to see whether its terminal shows a usage-limit message. The plugin never types into a terminal and never starts or stops a session. |
+| Agent status and terminal output (read only) | For the out-of-quota notification: to hear when a Claude session stops (for you, or on an error such as the usage limit), and to see whether its terminal shows a usage-limit message. For a Chat or worker it reads the process list (`ps`) to tell which account the session runs on, only while some account is out of 5-hour quota. The plugin never types into a terminal and never starts or stops a session. |
 | Storage and settings | Its last usage snapshot, the panel language, the switch mode, and your settings. |
 
 Sign-in tokens are used only in memory, only to call Anthropic's usage endpoint. They are never logged, stored or shown.

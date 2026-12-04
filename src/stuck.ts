@@ -139,6 +139,50 @@ export function outOfQuota(row: AccountUsage, model: string | null): boolean {
   return !!model && isFable(model) && (fableQuota(row)?.used ?? 0) >= FULL
 }
 
+/** The account the session's Orca chat processes signed in with, or null when there is no such
+ *  process, they disagree, or it is not an Orca account (Claude's own sign-in). */
+export function processAccount(
+  procs: readonly ChatProcess[],
+  accountByHome: ReadonlyMap<string, string>,
+  rows: readonly AccountUsage[]
+): AccountUsage | null {
+  const ids = new Set(procs.map((p) => (p.configDir ? accountByHome.get(p.configDir) : undefined)))
+  if (ids.size !== 1) return null
+  const [id] = ids
+  return (id && rows.find((r) => r.id === id)) || null
+}
+
+/** Whether a turn that ended on an error ended at the usage limit, for the out-of-quota notice.
+ *  `out` is the full account to name, null when only the terminal's text says so. */
+export type LimitStop = { limit: true; out: AccountUsage | null } | { limit: false; why: string }
+
+/** Orca reports every error the same way (main agent done, outcome failure) without saying which,
+ *  so: Claude in a terminal stopped at the limit when its terminal shows Claude's limit message; a
+ *  chat or worker did when the account its process runs on is out of 5-hour quota, or, with no
+ *  process to go by, when the default it started on is. Anything else (a network or API error) is
+ *  not the limit. */
+export function limitStop(input: {
+  terminal: boolean
+  /** The terminal shows a usage-limit message (terminals only). */
+  shown: boolean
+  /** The account of the session's process (processAccount); null when there is none to go by. */
+  account: AccountUsage | null
+  /** The default when the session stopped. */
+  before: AccountUsage | null
+}): LimitStop {
+  const full = (row: AccountUsage | null): boolean => !!row && (row.fiveHour ?? 0) >= FULL
+  if (input.terminal) {
+    if (!input.shown) return { limit: false, why: 'its terminal shows no usage-limit message' }
+    return { limit: true, out: full(input.before) ? input.before : null }
+  }
+  const row = input.account ?? input.before
+  if (!row) return { limit: false, why: 'no account to go by' }
+  if (!full(row)) {
+    return { limit: false, why: `${input.account ? 'its account' : 'the default'} ${row.team} has 5h left (${row.fiveHour ?? '?'}% used)` }
+  }
+  return { limit: true, out: row }
+}
+
 /** Why the default cannot take the session (over its candidate limit, locked, no numbers, no
  *  Fable left for a Fable session), or null when it can. */
 export function noRoomReason(rows: readonly AccountUsage[], defaultId: string, rules: Rules, model: string | null): string | null {

@@ -5,11 +5,13 @@ import { DEFAULT_RULES, type AccountUsage } from './scoring'
 import {
   chatProcessesOf,
   configDirOf,
+  limitStop,
   moveNotice,
   moveSession,
   orcaSessionOf,
   outOfQuota,
   parsePs,
+  processAccount,
   shellsUnder,
   stuckVerdict,
   type ChatProcess,
@@ -232,4 +234,46 @@ test('the notices say where the chat went, or what went wrong and what to do', (
   const failed = moveNotice({ ok: false, step: 'resume', detail: '' }, { title: 'Port the parser', from: 'Team A', to: 'Team B' })
   assert.equal(failed.title, '没能把 Port the parser 换到 Team B')
   assert.match(failed.body, /Orca 没有把它接起来。插件不会再为它重试/)
+})
+
+test('the account of a session is that of its Orca chat processes, when they agree on an Orca account', () => {
+  const homes = input().accountByHome
+  const rows = [row('a', { fiveHour: 100 }), row('b')]
+  assert.equal(processAccount([proc()], homes, rows)?.id, 'a')
+  assert.equal(processAccount([proc(), proc({ pid: 602 })], homes, rows)?.id, 'a')
+  assert.equal(processAccount([], homes, rows), null, 'no process')
+  assert.equal(processAccount([proc(), proc({ pid: 602, configDir: HOME_B })], homes, rows), null, 'two accounts')
+  assert.equal(processAccount([proc({ configDir: '/Users/x/.claude' })], homes, rows), null, 'Claude’s own sign-in')
+  assert.equal(processAccount([proc({ configDir: null })], homes, rows), null, 'no CLAUDE_CONFIG_DIR')
+})
+
+test('a chat stopped at the limit when its own account is out of 5-hour quota; with none to go by, the default decides', () => {
+  const full = row('a', { fiveHour: 100 })
+  const room = row('b', { fiveHour: 40 })
+  assert.deepEqual(limitStop({ terminal: false, shown: false, account: full, before: room }), { limit: true, out: full })
+  assert.deepEqual(limitStop({ terminal: false, shown: false, account: room, before: full }), {
+    limit: false,
+    why: 'its account Team b has 5h left (40% used)'
+  })
+  assert.deepEqual(limitStop({ terminal: false, shown: false, account: null, before: full }), { limit: true, out: full })
+  assert.deepEqual(limitStop({ terminal: false, shown: false, account: null, before: room }), {
+    limit: false,
+    why: 'the default Team b has 5h left (40% used)'
+  })
+  assert.deepEqual(limitStop({ terminal: false, shown: false, account: null, before: null }), { limit: false, why: 'no account to go by' })
+  // 99% counts as full (the usage endpoint rounds); 98% does not; unknown numbers never do.
+  assert.equal(limitStop({ terminal: false, shown: false, account: row('a', { fiveHour: 99 }), before: null }).limit, true)
+  assert.equal(limitStop({ terminal: false, shown: false, account: row('a', { fiveHour: 98 }), before: null }).limit, false)
+  assert.equal(limitStop({ terminal: false, shown: false, account: row('a', { fiveHour: null }), before: null }).limit, false)
+})
+
+test('Claude in a terminal stopped at the limit only when its terminal shows the limit message', () => {
+  const full = row('a', { fiveHour: 100 })
+  const room = row('b', { fiveHour: 40 })
+  assert.deepEqual(limitStop({ terminal: true, shown: true, account: null, before: full }), { limit: true, out: full })
+  assert.deepEqual(limitStop({ terminal: true, shown: true, account: null, before: room }), { limit: true, out: null })
+  assert.deepEqual(limitStop({ terminal: true, shown: false, account: null, before: full }), {
+    limit: false,
+    why: 'its terminal shows no usage-limit message'
+  })
 })

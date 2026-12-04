@@ -675,9 +675,10 @@ export function creditsLeftText(row: Pick<AccountUsage, 'credits'>): string {
   return row.credits.limit === null ? tr('no monthly limit', '不限额') : money(creditsLeft(row), row.credits.currency)
 }
 
-/** Text Claude Code prints when an account hit its limit, or cannot run the model without usage
- *  credits ("Fable 5.2 requires usage credits. Switch to another model to continue."). */
-const LIMIT_TEXT = /(usage limit reached|limit reached|hit your (usage |session |weekly )?limit|out of (extra )?usage|requires usage credits)/i
+/** Text Claude Code prints when an account hit its limit ("You've hit your 5-hour limit · resets
+ *  6:30pm", "…your weekly limit…"), or cannot run the model without usage credits ("Fable 5.2
+ *  requires usage credits. Switch to another model to continue."). */
+const LIMIT_TEXT = /(usage limit reached|limit reached|hit your ([\w-]+ )?limit|out of (extra )?usage|requires usage credits)/i
 
 export function looksLimited(lines: readonly string[]): boolean {
   return lines.slice(-40).some((line) => LIMIT_TEXT.test(line))

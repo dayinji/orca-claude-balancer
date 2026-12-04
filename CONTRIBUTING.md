@@ -25,7 +25,7 @@ git config --local user.email 8064068+dayinji@users.noreply.github.com
 | `src/renew-watch.ts` | When to notify that an account's sign-in is not getting renewed, and the stored history of renewals. Pure rules |
 | `src/scoring.ts` | Pure rules: candidate limit, leave threshold, switch gap, score, wording |
 | `src/quiet.ts` | When a switch that can wait may run (every Claude session quiet for an hour, the prompt cache's lifetime), and the stored history of switches. Pure rules |
-| `src/stuck.ts` | "Continue stuck sessions on the new default" (off by default): which Claude process runs a stopped Chat, whether to end it, and the steps (SIGTERM, wait, “Continue”, check the restart). Pure rules; processes and the CLI come in through `StuckIo` |
+| `src/stuck.ts` | "Continue stuck sessions on the new default" (off by default): which Claude process runs a stopped Chat, whether to end it, and the steps (SIGTERM, wait, “Continue”, check the restart). Also whether a turn that ended on an error ended at the usage limit, for the out-of-quota notice (`limitStop`). Pure rules; processes and the CLI come in through `StuckIo` |
 | `src/procs.ts` | The real `StuckIo`: `ps`, SIGTERM after checking the pid is still the same process, `orca agent send` |
 | `src/vm.ts` | What the panel says, as pure functions of the snapshot: the three lines on top (seven states), the next account, tile order, recent switches, time words |
 | `src/view.ts` | The panel's markup and styles: the three lines, one tile per account with its 5h / 7d / Fable bars of what is left, recent switches, first-run guides and the welcome card |

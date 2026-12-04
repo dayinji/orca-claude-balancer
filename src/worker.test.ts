@@ -951,15 +951,18 @@ const listed = (state: 'done' | 'working') => ({
   'agents.list': { agents: [{ terminalId: null, title: 'Port the parser', agent: 'claude', state, stateStartedAt: 1, sessionId: STUCK_SID, task: { title: 'Port the parser' } }] }
 })
 
-test('continue stuck sessions is off by default: a stuck chat is never touched', async () => {
+test('continue stuck sessions is off by default: a stuck chat is never touched, only told about', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
   const procs = fakeProcesses('/h/a')
-  worker = await mountWorker(main, { host: seenHost({ results: listed('done') }) })
+  const host = seenHost({ results: listed('done') })
+  worker = await mountWorker(main, { host })
   assert.equal((await worker.request('usage.refresh')).continueStuck, false)
   await worker.emit('agent.status.changed', stopped())
-  assert.equal(procs.calls.find, 0, 'not even a process lookup')
+  assert.equal(procs.calls.find, 1, 'one lookup, for the account its process runs on')
   assert.deepEqual(procs.calls.terminated, [])
   assert.deepEqual(procs.calls.sent, [])
+  const notes = host.callsOf('notifications.show') as { title: string }[]
+  assert.deepEqual(notes.map((n) => n.title), ['Claude 额度满了：Team a'])
 })
 
 test('turned on in the panel, it is stored and shown; turned off again, it stops', async () => {
@@ -1080,4 +1083,274 @@ test('one try per stop: a failed try is reported once and never repeated for tha
   await worker.emit('agent.status.changed', stopped())
   assert.deepEqual(procs.calls.terminated, [601])
   assert.equal((host.callsOf('notifications.show') as unknown[]).length, notes.length)
+})
+
+// The out-of-quota notice for a turn that ended on an error (Orca: main agent done, outcome
+// failure), which is how a chat, a worker and Claude in a terminal stop at a usage limit.
+
+/** Processes as a fake that lists none: no process to go by. */
+function noProcesses() {
+  const calls = { find: 0 }
+  const io: StuckIo = {
+    async find() {
+      calls.find++
+      return []
+    },
+    async terminate() {
+      return false
+    },
+    async alive() {
+      return false
+    },
+    async send() {},
+    async sleep() {}
+  }
+  ;(globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo = io
+  return calls
+}
+
+const limitNotes = (w: TestWorker) =>
+  (w.host.callsOf('notifications.show') as { title: string; body: string }[]).filter((n) => /^Claude (额度满了|到了额度上限)/.test(n.title))
+
+/** An ordinary chat, not a worker (Orca lists no task). */
+const chatListed = {
+  'agents.list': { agents: [{ terminalId: null, title: 'Chat', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: STUCK_SID }] }
+}
+
+test('a worker stopped at the limit of the account it still runs on gets the worker notice, once', async () => {
+  // What happened for real: the default had already moved on to b; the worker kept a's process
+  // and hit a's 5-hour limit. Orca reports it done with outcome failure, never waiting.
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped())
+  // Orca reports the same stop again (another status change of that stop): no second notice.
+  await worker.emit('agent.status.changed', stopped())
+  const notes = limitNotes(worker)
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].title, 'Claude 额度满了：Team a')
+  assert.equal(
+    notes[0].body,
+    '「Port the parser」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。'
+  )
+  assert.equal(procs.calls.find, 1, 'the second report stops before a process lookup')
+  assert.ok(worker.logs.includes('limit notice: Team a 5h 100%, default Team b (turn ended on an error)'))
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('an ordinary chat stopped at the limit gets the chat notice', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/a')
+  const host = seenHost({ results: chatListed })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', { ...stopped(), title: 'Chat' })
+  const notes = limitNotes(worker)
+  assert.equal(notes.length, 1)
+  assert.equal(
+    notes[0].body,
+    '「Chat」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，一般下一条消息就会用它；如果再发消息还是显示「已达上限」，就在聊天底部那一栏点 ⇆「切换账号」，选 Team b；终端会话要重新启动 Claude。'
+  )
+})
+
+test('two reports of one stop arriving together send one notice', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ results: chatListed }) })
+  await worker.request('usage.get')
+  await Promise.all([worker.emit('agent.status.changed', stopped()), worker.emit('agent.status.changed', stopped())])
+  assert.equal(limitNotes(worker).length, 1)
+})
+
+test('a chat whose turn ended on another error gets no notice', async () => {
+  // Team a is full, but this chat's process runs on b, which has room: a network or API error.
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/b')
+  worker = await mountWorker(main, { host: seenHost({ results: chatListed }) })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(limitNotes(worker), [])
+  assert.ok(
+    worker.logs.includes('limit notice: none for Port the parser, its turn ended on an error but not at the limit (its account Team b has 5h left (10% used))')
+  )
+})
+
+test('with no account out of 5-hour quota, an error is never the limit, and no process is looked up', async () => {
+  fakeBackend({ a: { fiveHour: 98 }, b: { fiveHour: 10 } }, 'a')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoFailover: false }, results: chatListed }) })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(limitNotes(worker), [])
+  assert.equal(procs.calls.find, 0)
+})
+
+test('a normal end, a running turn or an interrupted one is no stop at the limit', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoFailover: false, autoSelect: false }, results: chatListed }) })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped({ outcome: 'success' }))
+  await worker.emit('agent.status.changed', stopped({ state: 'working', lead: 'working' }))
+  await worker.emit('agent.status.changed', { ...stopped(), mainAgent: { state: 'done', outcome: 'interruption', stateStartedAt: 1 } })
+  assert.deepEqual(limitNotes(worker), [])
+  assert.equal(procs.calls.find, 0)
+})
+
+test('with no process to go by, the default it started on decides', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  const calls = noProcesses()
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoFailover: false, autoSelect: false }, results: chatListed }) })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped())
+  assert.equal(calls.find, 1)
+  const notes = limitNotes(worker)
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].title, 'Claude 额度满了：Team a')
+})
+
+test('notifyOnLimit off: no notice for a stop at the limit either', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { notifyOnLimit: false }, results: listed('done') }) })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(limitNotes(worker), [])
+})
+
+test('another agent that stops on an error gets no Claude notice', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  noProcesses()
+  const host = seenHost({
+    settings: { autoFailover: false, autoSelect: false },
+    results: { 'agents.list': { agents: [{ terminalId: null, title: 'Codex', agent: 'codex', state: 'done', stateStartedAt: 1, sessionId: STUCK_SID }] } }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(limitNotes(worker), [])
+})
+
+/** Claude in an Orca terminal whose turn ended on an error (its StopFailure hook). */
+const terminalStop = {
+  workspaceId: 'w1',
+  paneKey: 'tab1:pane1',
+  terminalId: 't1',
+  title: 'Build',
+  state: 'done',
+  receivedAt: 1,
+  sessionId: 's9',
+  mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: 1 }
+} as const
+
+test('Claude in a terminal that stops at the limit is told once, by what its terminal shows', async () => {
+  fakeBackend({ a: { fiveHour: 99 }, b: { fiveHour: 10 } }, 'b')
+  const procs = noProcesses()
+  const host = seenHost({
+    results: {
+      'agents.list': { agents: [{ terminalId: 't1', title: 'Build', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: 's9' }] },
+      'terminal.read': { lines: ["  ⎿  You've hit your 5-hour limit · resets 6:30pm"], truncated: false }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', terminalStop)
+  await worker.emit('agent.status.changed', terminalStop)
+  const notes = limitNotes(worker)
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].title, 'Claude 到了额度上限')
+  assert.match(notes[0].body, /^「Build」停下了，终端里出现了额度上限提示。默认号已换到 Team b，/)
+  assert.equal(procs.find, 0, 'a terminal is read, not looked up among chat processes')
+})
+
+test('Claude in a terminal that stops on another error gets no notice, even on a full default', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  const host = seenHost({
+    settings: { autoFailover: false, autoSelect: false },
+    results: {
+      'agents.list': { agents: [{ terminalId: 't1', title: 'Build', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: 's9' }] },
+      'terminal.read': { lines: ['  ⎿  API Error: Connection error.'], truncated: false }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', terminalStop)
+  assert.deepEqual(limitNotes(worker), [])
+  assert.ok(worker.logs.includes('limit notice: none for Build, its turn ended on an error but not at the limit (its terminal shows no usage-limit message)'))
+})
+
+test('a stop at the limit and a later wait in the same session send one notice', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  noProcesses()
+  const host = seenHost({
+    settings: { autoFailover: false, autoSelect: false },
+    results: {
+      'agents.list': { agents: [{ terminalId: 't1', title: 'Build', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: 's9' }] },
+      'terminal.read': { lines: ["You've hit your limit"], truncated: false }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', terminalStop)
+  await worker.emit('agent.status.changed', { ...terminalStop, state: 'waiting', mainAgent: undefined })
+  assert.equal(limitNotes(worker).length, 1)
+})
+
+test('when continue stuck sessions takes the chat in hand, its notice is the only one', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/a')
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  // The same stop reported again once it runs on b.
+  await worker.emit('agent.status.changed', stopped())
+  const notes = host.callsOf('notifications.show') as { title: string }[]
+  assert.deepEqual(notes.map((n) => n.title), ['Port the parser 已换到 Team b 接着跑'])
+})
+
+test('when continue stuck sessions fails, its failure notice is the only one', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  fakeProcesses('/h/a', { sendFails: true })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  await worker.emit('agent.status.changed', stopped())
+  const notes = host.callsOf('notifications.show') as { title: string }[]
+  assert.deepEqual(notes.map((n) => n.title), ['没能把 Port the parser 换到 Team b'])
+})
+
+test('when continue stuck sessions leaves the chat for a background command, its notice is the only one', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  fakeProcesses('/h/a', { shells: 1 })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped({ state: 'working' }))
+  await worker.emit('agent.status.changed', stopped({ state: 'working' }))
+  const notes = host.callsOf('notifications.show') as { title: string }[]
+  assert.deepEqual(notes.map((n) => n.title), ['Port the parser 暂时没换号'])
+})
+
+test('when continue stuck sessions cannot act yet (its account is still the default), the limit notice goes out', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ settings: { autoFailover: false, autoSelect: false }, storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [])
+  const notes = limitNotes(worker)
+  assert.equal(notes.length, 1)
+  // The 1.3.10 worker wording: nothing has moved, so no promise that the plugin moves it.
+  assert.equal(
+    notes[0].body,
+    '「Port the parser」停下了，Team a 的 5 小时额度已用 100%。现在最空闲的是 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。'
+  )
+  // Then the default moves: continue stuck sessions moves it, with its own notice.
+  await worker.request('account.select', { id: 'b' })
+  await settle()
+  assert.deepEqual(procs.calls.terminated, [601])
+  const titles = (host.callsOf('notifications.show') as { title: string }[]).map((n) => n.title)
+  assert.equal(titles.at(-1), 'Port the parser 已换到 Team b 接着跑')
+  assert.equal(limitNotes(worker).length, 1)
 })
