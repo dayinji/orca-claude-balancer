@@ -848,3 +848,21 @@ test('near its Fable leave threshold the current account is polled every minute'
   assert.equal(snapshot.fastPolling, true)
   assert.ok(worker.logs.some((line) => /Fable >= 95%, checking every minute/.test(line)))
 })
+
+test('when the network is what keeps a sign-in from renewing, the notification says so', async () => {
+  fakeBackend({ a: {}, b: { fiveHour: null, sevenDay: null, errorKind: 'expired', error: 'x' } }, 'a')
+  const backend = (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend!
+  let sink: Parameters<NonNullable<Backend['onRenewal']>>[0] = () => {}
+  backend.onRenewal = (fn) => {
+    sink = fn
+  }
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
+  await worker.request('usage.refresh')
+  sink({ at: Date.now(), team: 'Team b', result: 'network', reason: 'network not ready: HTTP 403 without a request id: blocked before it reached Anthropic', claude: '/bin/claude 2.1.333' })
+  await later(31 * 60_000, () => worker!.request('usage.refresh'))
+  const notes = worker.host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].title, 'Team b 读不到额度：网络问题')
+  assert.match(notes[0].body, /连不上 Anthropic 的接口，所以这个账号的登录没法续期（network not ready: HTTP 403 without a request id.*请检查网络、VPN 或代理/)
+  assert.ok(worker.logs.some((l) => l.startsWith('quota unreadable for 30 min, network not ready: Team b')))
+})

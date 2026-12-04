@@ -21,7 +21,7 @@ import {
   type SwitchRecord
 } from './quiet'
 import type { RenewRecord } from './renew'
-import { lastFailure, newUnrenewedWatch, storedRenewals, watchUnrenewed, withRenewal } from './renew-watch'
+import { lastProblem, newUnrenewedWatch, storedRenewals, watchUnrenewed, withRenewal } from './renew-watch'
 import {
   DEFAULT_RULES,
   activeRules,
@@ -546,14 +546,30 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (due.length === 0) return
     const teams = accounts.filter((a) => due.includes(a.id)).map((a) => a.team)
     const names = teams.map(displayTeam).join(tr(', ', '、'))
-    const why = lastFailure(renewals, teams)
+    const problem = lastProblem(renewals, teams)
+    const why = problem?.reason ?? null
+    const many = teams.length > 1
+    if (problem?.network) {
+      // Nothing is wrong with the renewal: Anthropic's API cannot be reached from here.
+      orca.log(`quota unreadable for 30 min, network not ready: ${teams.join(', ')} (${why})`)
+      void notify(
+        tr(`No quota for ${names}: network problem`, `${names} 读不到额度：网络问题`),
+        tr(
+          `Anthropic's API has not been reachable from this network for over 30 minutes, so ${many ? 'these sign-ins' : 'this sign-in'} could not be renewed (${why}). ` +
+            'Check the network, VPN or proxy. The plugin keeps retrying and renews by itself once the network is back.',
+          `这台电脑已经超过 30 分钟连不上 Anthropic 的接口，所以${many ? '这些账号' : '这个账号'}的登录没法续期（${why}）。` +
+            '请检查网络、VPN 或代理。插件会继续重试，网络恢复后会自己续上。'
+        )
+      )
+      return
+    }
     orca.log(`quota unreadable for 30 min, sign-in not renewed: ${teams.join(', ')}${why ? ` (${why})` : ''}`)
     void notify(
       tr(`No quota for ${names}: sign-in not renewed`, `${names} 读不到额度：登录没续上`),
       tr(
-        `Claude Code has not renewed ${teams.length > 1 ? 'these sign-ins' : 'this sign-in'} for over 30 minutes${why ? ` (${why})` : ''}. ` +
+        `Claude Code has not renewed ${many ? 'these sign-ins' : 'this sign-in'} for over 30 minutes${why ? ` (${why})` : ''}. ` +
           'Start Claude once on the account to renew it, and check that the claude command is installed and up to date. The plugin keeps retrying.',
-        `Claude Code 已经超过 30 分钟没能续上${teams.length > 1 ? '这些账号' : '这个账号'}的登录${why ? `（${why}）` : ''}。` +
+        `Claude Code 已经超过 30 分钟没能续上${many ? '这些账号' : '这个账号'}的登录${why ? `（${why}）` : ''}。` +
           '用这个账号开一次 Claude 就能续上；另外检查本机的 claude 命令是否已安装、是否是最新版。插件会继续重试。'
       )
     )

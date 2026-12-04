@@ -7,6 +7,9 @@ import {
   failureReason,
   makeRenewer,
   needsRenewal,
+  networkDown,
+  saysNetworkDown,
+  type Probe,
   optionalFlags,
   parseVersion,
   refusedOption,
@@ -36,11 +39,14 @@ function machine(options: {
   versions?: Record<string, string>
   live?: boolean
   env?: Record<string, string | undefined>
+  /** What the unauthenticated request to the API comes to; the network is up without it. */
+  probe?: (m: any) => Probe
 }) {
   const m = {
     expiry: options.expiry === undefined ? lapsed : options.expiry,
     now: t0,
     logs: [] as string[],
+    probes: 0,
     records: [] as RenewRecord[],
     runs: [] as Call[],
     versionChecks: [] as string[],
@@ -63,6 +69,7 @@ function machine(options: {
     workDir: async () => '/tmp/clean',
     env: () => options.env ?? { HOME: '/home/u', PATH: '/usr/bin:/bin' },
     log: (line) => m.logs.push(line),
+    ...(options.probe ? { probe: async () => (m.probes++, options.probe!(m)) } : {}),
     record: (entry) => m.records.push(entry),
     now: () => m.now
   }
@@ -467,4 +474,146 @@ test('every outcome is recorded: renewed, left alone ahead of time, failed', asy
   const none = machine({ versions: {} })
   await none.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
   assert.deepEqual(none.records, [{ at: t0, team: 'Account A', result: 'failed', reason: 'no claude command found' }])
+})
+
+// --- a network that is not up (just after a wake, a VPN still reconnecting) ---
+
+const up: Probe = { status: 401, requestId: true }
+const blocked: Probe = { status: 403, requestId: false }
+const BLOCKED_SAYS = "API Error: Request blocked before it reached Anthropic's API (HTTP 403)"
+
+test('tells a network that is not up from an answer of Anthropic', () => {
+  assert.match(networkDown({ error: 'ENETUNREACH' })!, /no reply from api\.anthropic\.com \(ENETUNREACH\)/)
+  assert.match(networkDown({ error: 'TimeoutError' })!, /no reply/)
+  assert.match(networkDown(blocked)!, /HTTP 403 without a request id/)
+  // A 403 with a request id is Anthropic's own answer: the network is fine.
+  assert.equal(networkDown({ status: 403, requestId: true }), null)
+  assert.equal(networkDown(up), null)
+  assert.equal(networkDown({ status: 500, requestId: false }), null)
+  assert.ok(saysNetworkDown(BLOCKED_SAYS))
+  assert.ok(saysNetworkDown('exit 1: API Error: Connection error.'))
+  assert.ok(!saysNetworkDown('exit 1: API Error: 500'))
+  assert.ok(!saysNetworkDown('exit 1: Not logged in'))
+})
+
+test('with the network down it makes no model call and tries /usage again in a minute', async () => {
+  const m = machine({ onRun: () => '{"result":"You are currently using your subscription"}', probe: () => ({ error: 'ENETUNREACH' }) })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage')])
+  assert.equal(
+    m.logs[m.logs.length - 1],
+    `renew Account A: network not ready; retrying in 1 min (no reply from api.anthropic.com (ENETUNREACH); ${NEW} 2.1.333; ` +
+      '/usage: exit 0, token unchanged: You are currently using your subscription)'
+  )
+  assert.deepEqual(m.records, [
+    { at: t0, team: 'Account A', result: 'network', reason: 'network not ready: no reply from api.anthropic.com (ENETUNREACH)', claude: `${NEW} 2.1.333` }
+  ])
+  // Nothing within the minute; after it, /usage again.
+  m.now += 59_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.length, 1)
+  m.now += 1_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage'), renewArgs('usage')])
+})
+
+test('a 403 without a request id is the network; with one it is not', async () => {
+  const proxy = machine({ onRun: () => '', probe: () => blocked })
+  await proxy.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(proxy.runs.length, 1)
+  assert.match(proxy.logs[proxy.logs.length - 1], /^renew Account A: network not ready; retrying in 1 min \(HTTP 403 without a request id/)
+
+  // Anthropic itself said 403: the network is up, so the model call is made and a failure is a failure.
+  const refused = machine({ onRun: () => '', probe: () => ({ status: 403, requestId: true }) })
+  await refused.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(refused.runs.map((r) => r.args), [renewArgs('usage'), renewArgs('model')])
+  assert.match(refused.logs[refused.logs.length - 1], /^renew Account A: token lapsed and not renewed; retrying in 10 min/)
+  assert.equal(refused.records[0].result, 'failed')
+})
+
+test('once the network is back /usage renews, and the model call was never spent', async () => {
+  let online = false
+  const m = machine({
+    probe: () => (online ? up : { error: 'ENETUNREACH' }),
+    onRun: (call, mm) => (online ? renewed(call, mm) : '')
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  m.now += 60_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  online = true
+  m.now += 60_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.ok(m.runs.every((r) => !r.args.includes('--model')))
+  assert.equal(m.runs.length, 3)
+  assert.match(m.logs[m.logs.length - 1], /^renew Account A: ok \(\/usage, no quota used/)
+  assert.deepEqual(m.records.map((r) => r.result), ['network', 'network', 'ok'])
+  // The network was not asked when /usage renewed.
+  assert.equal(m.probes, 2)
+})
+
+test('a model call that never reached Anthropic counts as the network and keeps its turn', async () => {
+  // The probe got through, then the model call was blocked: the network dropped in between.
+  let blockedNow = true
+  const m = machine({
+    probe: () => up,
+    onRun: (call, mm) => {
+      if (!call.args.includes('--model')) return ''
+      if (blockedNow) throw { code: 1, stderr: BLOCKED_SAYS }
+      return renewed(call, mm)
+    }
+  })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.match(m.logs[m.logs.length - 1], /^renew Account A: network not ready; retrying in 1 min \(the model call did not reach Anthropic; /)
+  assert.equal(m.records[0].result, 'network')
+  // A minute later the model call is allowed again, not held back for seven hours.
+  blockedNow = false
+  m.now += 60_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.match(m.logs[m.logs.length - 1], /^renew Account A: ok \(minimal model call/)
+})
+
+test('after ten tries in a row with the network down it falls back to every ten minutes', async () => {
+  const m = machine({ onRun: () => '', probe: () => ({ error: 'ETIMEDOUT' }) })
+  for (let i = 1; i <= 9; i++) {
+    await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+    assert.equal(m.runs.length, i)
+    assert.match(m.logs[m.logs.length - 1], /network not ready; retrying in 1 min /)
+    m.now += 60_000
+  }
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.length, 10)
+  assert.match(m.logs[m.logs.length - 1], /^renew Account A: network not ready; retrying in 10 min \(10 tries in a row\) /)
+  // One minute on: nothing. Ten minutes on: the eleventh try, still at the slow pace.
+  m.now += 60_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.length, 10)
+  m.now += 9 * 60_000
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.runs.length, 11)
+  assert.match(m.logs[m.logs.length - 1], /retrying in 10 min \(11 tries in a row\)/)
+  assert.ok(m.runs.every((r) => !r.args.includes('--model')))
+})
+
+test('a renewal in between starts the count of network tries over', async () => {
+  let online = false
+  const m = machine({ probe: () => (online ? up : { error: 'ETIMEDOUT' }), onRun: (call, mm) => (online ? renewed(call, mm) : '') })
+  for (let i = 0; i < 9; i++) {
+    await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+    m.now += 60_000
+  }
+  online = true
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  online = false
+  m.expiry = lapsed
+  m.now += hour
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.match(m.logs[m.logs.length - 1], /network not ready; retrying in 1 min /)
+})
+
+test('a token still valid ahead of time is not a network matter', async () => {
+  const soon: Expiry = { expiresAt: t0 + 3 * 60_000, signInExpiresAt: t0 + 20 * day }
+  const m = machine({ expiry: soon, onRun: () => '', probe: () => ({ error: 'ENETUNREACH' }) })
+  await m.renewer.renewIfDue('/acct/a', 'Account A', soon)
+  assert.equal(m.probes, 0)
+  assert.equal(m.records[0].result, 'not-yet')
 })

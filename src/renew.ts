@@ -27,6 +27,33 @@ export const RENEW_FAILED_PAUSE_MS = 10 * 60_000
 /** The fallback model call runs at most this often per account (a token lasts about 8 hours). */
 export const MODEL_CALL_EVERY_MS = 7 * 60 * 60_000
 const RUN_TIMEOUT_MS = 60_000
+/** While Anthropic's API cannot be reached (just after a wake, a VPN still reconnecting), try
+ *  again this soon: no renewal method can work until it can, and none is at fault. */
+export const NETWORK_RETRY_MS = 60_000
+/** After this many such tries in a row, fall back to the usual pause. */
+export const NETWORK_RETRIES = 10
+
+/** What an unauthenticated request to Anthropic's API came to: a status and whether the reply
+ *  carried Anthropic's `request-id`, or the error that kept it from getting any reply. */
+export type Probe = { status: number; requestId: boolean } | { error: string }
+
+/** Whether the API cannot be reached from this network right now, and how to say so; null when
+ *  it can. Unreachable means no reply at all (no route, DNS, timeout) or a 403 that did not
+ *  come from Anthropic: every reply of Anthropic's own carries a request id, a block by a proxy
+ *  or by the network's exit does not. A 403 with a request id is Anthropic's answer, as is
+ *  any other status. */
+export function networkDown(probe: Probe): string | null {
+  if ('error' in probe) return `no reply from api.anthropic.com (${firstLine(probe.error) || 'failed'})`
+  if (probe.status === 403 && !probe.requestId) return 'HTTP 403 without a request id: blocked before it reached Anthropic'
+  return null
+}
+
+/** Whether a failed run of Claude Code says the request never reached Anthropic. */
+export function saysNetworkDown(reason: string): boolean {
+  return /blocked before it reached Anthropic|from a network proxy, not Anthropic|ECONNREFUSED|ECONNRESET|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EAI_AGAIN|Connection error|fetch failed|Unable to connect/i.test(
+    reason
+  )
+}
 
 /** Whether the access token should be renewed: lapsed, or within `leadMs` of lapsing, while the
  *  sign-in itself still holds (past that only a new login helps). */
@@ -158,6 +185,9 @@ export type RenewDeps = {
   workDir(): Promise<string>
   env(): Record<string, string | undefined>
   log(line: string): void
+  /** Asks Anthropic's API something that needs no sign-in, to tell a network that is not up
+   *  from a renewal that does not work. Without it the network is taken to be up. */
+  probe?(): Promise<Probe>
   /** One line of the renewal history, as it happens. */
   record?(entry: RenewRecord): void
   now(): number
@@ -169,8 +199,10 @@ export type RenewRecord = {
   at: number
   team: string
   /** `ok`: renewed. `not-yet`: asked ahead of time and Claude Code left the valid token alone.
-   *  `failed`: the token has lapsed and is still not renewed. */
-  result: 'ok' | 'not-yet' | 'failed'
+   *  `failed`: the token has lapsed and is still not renewed.
+   *  `network`: the token has lapsed and Anthropic's API could not be reached, so nothing
+   *  could have renewed it; tried again shortly. */
+  result: 'ok' | 'not-yet' | 'failed' | 'network'
   /** How it was renewed, when it was. */
   method?: Method
   /** What each method tried came to, when it was not renewed. */
@@ -190,7 +222,10 @@ export type Renewer = {
 }
 
 export function makeRenewer(deps: RenewDeps): Renewer {
-  const failedAt = new Map<string, number>()
+  /** Until when each account is left alone after a renewal that did not take. */
+  const pausedUntil = new Map<string, number>()
+  /** How many times in a row the network was not up when an account was due. */
+  const networkTries = new Map<string, number>()
   const modelCallAt = new Map<string, number>()
   /** The expiry an early renewal already failed to move, per account: not tried again until
    *  that token has lapsed. */
@@ -277,7 +312,7 @@ export function makeRenewer(deps: RenewDeps): Renewer {
     if (!before) return
     const claude = await pickClaude()
     if (!claude) {
-      failedAt.set(home, deps.now())
+      pausedUntil.set(home, deps.now() + RENEW_FAILED_PAUSE_MS)
       deps.log(`renew ${team}: no claude command found (set CLAUDE_CLI_COMMAND); retrying in 10 min`)
       if (before.expiresAt !== null && before.expiresAt <= deps.now()) {
         deps.record?.({ at: deps.now(), team, result: 'failed', reason: 'no claude command found' })
@@ -290,7 +325,8 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       const how = method === 'usage' ? '/usage, no quota used' : 'minimal model call'
       const fresh = await deps.expiry(home)
       if (!fresh || needsRenewal(fresh, deps.now()) || fresh.expiresAt === before.expiresAt) return false
-      failedAt.delete(home)
+      pausedUntil.delete(home)
+      networkTries.delete(home)
       const until = fresh.expiresAt === null ? '' : `, valid until ${new Date(fresh.expiresAt).toISOString()}`
       deps.log(`renew ${team}: ok (${how}${until})`)
       deps.record?.({ at: deps.now(), team, result: 'ok', method, claude: using, ...(fresh.expiresAt === null ? {} : { validUntil: fresh.expiresAt }) })
@@ -311,14 +347,46 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       deps.record?.({ at: now, team, result: 'not-yet', reason: tried.join('; '), claude: using, validUntil: before.expiresAt })
       return
     }
-    if ((modelCallAt.get(home) ?? -Infinity) + MODEL_CALL_EVERY_MS <= deps.now()) {
+    /** The network is not up: no method is at fault and a model call could not get through
+     *  either. Try /usage again in a minute; after ten such minutes, at the usual pace. */
+    const notReady = (why: string): void => {
+      const tries = (networkTries.get(home) ?? 0) + 1
+      networkTries.set(home, tries)
+      const slow = tries >= NETWORK_RETRIES
+      pausedUntil.set(home, deps.now() + (slow ? RENEW_FAILED_PAUSE_MS : NETWORK_RETRY_MS))
+      deps.log(
+        `renew ${team}: network not ready; retrying in ${slow ? `10 min (${tries} tries in a row)` : '1 min'} (${why}; ${using}; ${tried.join('; ')})`
+      )
+      deps.record?.({ at: deps.now(), team, result: 'network', reason: `network not ready: ${why}`, claude: using })
+    }
+    const down = async (): Promise<string | null> => {
+      if (!deps.probe) return null
+      try {
+        return networkDown(await deps.probe())
+      } catch (error) {
+        return networkDown({ error: String((error as { message?: unknown })?.message ?? error) })
+      }
+    }
+    const unreachable = await down()
+    if (unreachable) return notReady(unreachable)
+    const lastModelCall = modelCallAt.get(home)
+    if ((lastModelCall ?? -Infinity) + MODEL_CALL_EVERY_MS <= deps.now()) {
       modelCallAt.set(home, deps.now())
-      tried.push(`model call: ${await attempt(claude, home, 'model')}`)
+      const came = await attempt(claude, home, 'model')
+      tried.push(`model call: ${came}`)
       if (await ok('model')) return
+      const why = saysNetworkDown(came) ? 'the model call did not reach Anthropic' : await down()
+      if (why) {
+        // It never got through, so it does not count as this account's model call.
+        if (lastModelCall === undefined) modelCallAt.delete(home)
+        else modelCallAt.set(home, lastModelCall)
+        return notReady(why)
+      }
     } else {
       tried.push('model call: skipped, one was made in the last 7 h')
     }
-    failedAt.set(home, deps.now())
+    networkTries.delete(home)
+    pausedUntil.set(home, deps.now() + RENEW_FAILED_PAUSE_MS)
     deps.log(
       `renew ${team}: token lapsed and not renewed; retrying in 10 min (${using}; ${tried.join('; ')})`
     )
@@ -328,7 +396,7 @@ export function makeRenewer(deps: RenewDeps): Renewer {
   return {
     async renewIfDue(home, _team, credential) {
       const now = deps.now()
-      if ((failedAt.get(home) ?? -Infinity) + RENEW_FAILED_PAUSE_MS > now) return
+      if ((pausedUntil.get(home) ?? -Infinity) > now) return
       if (!needsRenewal(credential, now)) return
       const lapsed = needsRenewal(credential, now, 0)
       if (!lapsed && earlyFor.get(home) === credential.expiresAt) return
@@ -340,7 +408,8 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       await job.catch((error) => deps.log(`renew ${_team}: ${failureReason(error)}`))
     },
     reset() {
-      failedAt.clear()
+      pausedUntil.clear()
+      networkTries.clear()
       modelCallAt.clear()
       earlyFor.clear()
       lastPick = ''
@@ -403,7 +472,22 @@ async function workDir(): Promise<string> {
   return dir
 }
 
+/** One request without a sign-in to the endpoint the plugin already reads usage from: Anthropic
+ *  answers it 401 with a request id; a network that is not up answers nothing, or 403 without. */
+async function probe(): Promise<Probe> {
+  try {
+    const response = await fetch('https://api.anthropic.com/api/oauth/usage', {
+      headers: { 'User-Agent': 'claude-code/2.1.0' },
+      signal: AbortSignal.timeout(10_000)
+    })
+    return { status: response.status, requestId: !!response.headers.get('request-id') }
+  } catch (error) {
+    const e = error as { name?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } }
+    return { error: String(e?.cause?.code ?? e?.cause?.message ?? e?.name ?? e?.message ?? 'failed') }
+  }
+}
+
 /** The renewer over the real machine; `expiry` and `log` come from the backend. */
 export function realRenewer(expiry: RenewDeps['expiry'], log: RenewDeps['log'], record?: RenewDeps['record']): Renewer {
-  return makeRenewer({ exec, expiry, hasLiveSession, workDir, env: () => process.env, log, record, now: () => Date.now() })
+  return makeRenewer({ exec, expiry, hasLiveSession, workDir, probe, env: () => process.env, log, record, now: () => Date.now() })
 }

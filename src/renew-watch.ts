@@ -66,13 +66,20 @@ export function storedRenewals(value: unknown): RenewRecord[] {
     .slice(-RENEWALS_KEPT)
 }
 
-/** Why the latest renewal of one of these accounts failed, shortened for a notification. */
-export function lastFailure(history: RenewRecord[], teams: string[]): string | null {
+/** Why the latest renewal of one of these accounts did not take, shortened for a notification,
+ *  and whether it was the network that was not up rather than the renewal that failed. */
+export function lastProblem(history: RenewRecord[], teams: string[]): { reason: string; network: boolean } | null {
   for (let i = history.length - 1; i >= 0; i--) {
     const entry = history[i]
-    if (entry.result === 'failed' && teams.includes(entry.team) && entry.reason) {
-      return entry.reason.length > 180 ? `${entry.reason.slice(0, 179)}…` : entry.reason
+    if ((entry.result === 'failed' || entry.result === 'network') && teams.includes(entry.team) && entry.reason) {
+      const reason = entry.reason.length > 180 ? `${entry.reason.slice(0, 179)}…` : entry.reason
+      return { reason, network: entry.result === 'network' }
     }
   }
   return null
+}
+
+/** The reason alone. */
+export function lastFailure(history: RenewRecord[], teams: string[]): string | null {
+  return lastProblem(history, teams)?.reason ?? null
 }

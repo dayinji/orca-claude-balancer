@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { RenewRecord } from './renew'
-import { lastFailure, newUnrenewedWatch, storedRenewals, watchUnrenewed, withRenewal } from './renew-watch'
+import { lastFailure, lastProblem, newUnrenewedWatch, storedRenewals, watchUnrenewed, withRenewal } from './renew-watch'
 
 const t0 = Date.parse('2026-12-02T00:00:00Z')
 const min = 60_000
@@ -76,4 +76,17 @@ test('finds why the latest renewal of the named accounts failed', () => {
   assert.equal(lastFailure(history, ['Account A']), '/usage: exit 1: API Error: 500')
   assert.equal(lastFailure(history, ['Account C']), null)
   assert.ok(lastFailure([entry(1, { result: 'failed', reason: 'x'.repeat(500) })], ['Account A'])!.length <= 180)
+})
+
+test('says when the latest problem was the network, not the renewal', () => {
+  const history = [
+    entry(1, { result: 'failed', reason: '/usage: exit 1: API Error: 500' }),
+    entry(2, { result: 'network', reason: 'network not ready: no reply from api.anthropic.com (ENETUNREACH)' })
+  ]
+  assert.deepEqual(lastProblem(history, ['Account A']), {
+    reason: 'network not ready: no reply from api.anthropic.com (ENETUNREACH)',
+    network: true
+  })
+  assert.deepEqual(lastProblem(history.slice(0, 1), ['Account A']), { reason: '/usage: exit 1: API Error: 500', network: false })
+  assert.equal(lastProblem(history, ['Account B']), null)
 })
