@@ -50,6 +50,7 @@ import {
   compactTooltip,
   rank,
   runsOnCredits,
+  shortTeam,
   signInLeft,
   signInsExpiringSoon,
   stageName,
@@ -71,7 +72,7 @@ import {
   type AgentState,
   type StuckIo
 } from './stuck'
-import { stageNotice, waitingLine } from './vm'
+import { panelStatus, type PanelStatus } from './vm'
 
 const STATUS_ITEM = 'usage'
 const SNAPSHOT_KEY = 'snapshot'
@@ -89,6 +90,8 @@ const MODE_KEY = 'mode'
 const LEGACY_FABLE_KEY = 'needFable'
 /** The last 50 default-account switches (time, from, to, reason, kind), to see how often it moves. */
 const SWITCHES_KEY = 'switches'
+/** How many of the latest switches the snapshot carries for the panel ("Recent switches" shows 3). */
+const SWITCHES_SHOWN = 6
 /** "Continue stuck sessions on the new default" (stuck.ts): true only once the person turns it on
  *  in the panel's settings. Kept here rather than in the plugin's settings so the manifest stays
  *  as it is. */
@@ -271,7 +274,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...next,
       prefs: { ...rules.prefs, refreshMinutes: rules.refreshMinutes },
       welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null,
-      continueStuck: continueOn
+      continueStuck: continueOn,
+      switches: switches.slice(-SWITCHES_SHOWN)
     }
     next = snapshot
     orca.panels.post('usage.changed', snapshot)
@@ -285,34 +289,29 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function paintStatusBar(): Promise<void> {
     const rules = await settings()
     const row = current()
+    const now = Date.now()
     const time = snapshot.refreshedAt
       ? new Date(snapshot.refreshedAt).toLocaleTimeString(getLang() === 'zh' ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit' })
       : null
-    const when = time ? tr(`updated ${time}`, `更新 ${time}`) : tr('not refreshed yet', '尚未刷新')
-    const auto = rules.autoSwitch
-      ? tr(`leave at 5h ${rules.leaveFiveHour}% · gap ${rules.switchMarginPercent}%`, `切走5h≥${rules.leaveFiveHour}% · 门槛${rules.switchMarginPercent}%`)
-      : tr('Auto-switch is off', '自动切换已关闭')
-    const stage = activeStage(snapshot.rows, snapshot.currentId, rules)
-    const stageLine = snapshot.rows.length ? stageNotice(snapshot, Date.now()).text : ''
-    const footer = [stageLine, waitingLine(snapshot), auto, `${when} · ${tr('click to refresh', '点击刷新')}`].filter(Boolean).join('\n')
-    const tooltip = compactTooltip(snapshot.rows, snapshot.currentId, rules, Date.now(), footer)
+    const when = time ? tr(`updated ${time}`, `${time} 更新`) : tr('not refreshed yet', '尚未刷新')
+    // The same three lines as the top of the panel: the mode, what happens next, then the time.
+    const status = snapshot.rows.length ? panelStatus(snapshot, now) : null
+    const footer = [status?.mode, status?.headline, rules.autoSwitch ? '' : tr('Auto-switch is off', '自动换号已关'), `${when} · ${tr('click to refresh', '点一下刷新')}`]
+      .filter(Boolean)
+      .join('\n')
+    const tooltip = compactTooltip(snapshot.rows, snapshot.currentId, rules, now, footer)
     let text = tr('Claude quota…', 'Claude 额度…')
-    let tone: 'neutral' | 'warning' | 'danger' = 'neutral'
+    let tone: 'neutral' | 'accent' | 'warning' | 'danger' = 'neutral'
     if (snapshot.platform && snapshot.platform !== 'darwin') {
       text = tr('Claude quota: macOS only', 'Claude 额度：仅支持 macOS')
     } else if (snapshot.error && !row) {
       text = tr('Claude quota: error', 'Claude 额度：出错')
       tone = 'danger'
-    } else if (row) {
-      const system = snapshot.currentIsSystem ? tr(' (system)', '(系统)') : ''
-      text = row.error
-        ? `${displayTeam(row.team)}${system} ${tr('no data', '无数据')}`
-        : `${displayTeam(row.team)}${system} · 5h ${pct(row.fiveHour)} · 7d ${pct(row.sevenDay)}${stageText(row, rules, stage)}`
-      const active = activeRules(snapshot.rows, snapshot.currentId, rules)
-      const paying = stage === 'paid' && creditsUsable(row)
-      const down = stage !== MODES[modeOf(rules)][0]
-      if (paying || stage === null || (row.fiveHour ?? 0) >= 99 || (row.sevenDay ?? 0) >= 99 || (!row.error && !canRunFable(row, active))) tone = 'danger'
-      else if (row.skip || row.error || runsOnCredits(row, rules) || down) tone = 'warning'
+    } else if (row && status) {
+      const name = `${displayTeam(row.team)}${snapshot.currentIsSystem ? tr(' (system)', '(系统)') : ''}`
+      const bar = statusBarTail(row, rules, status)
+      text = row.error ? `${name} ${tr('no data', '无数据')}` : `${name}${bar.text}`
+      tone = row.error ? 'warning' : bar.tone
     } else if (snapshot.refreshedAt && snapshot.rows.length === 0) {
       text = tr('Claude quota: add accounts', 'Claude 额度：先添加账号')
     }
@@ -323,22 +322,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  /** The status bar's stage part: " · Fable 37%" on the Fable stage, " · paying $12/$200" while
-   *  paying with usage credits, why Fable is not counted after a Fable mode moved down to Opus, or
-   *  " · no account" when no stage has one. */
-  function stageText(row: AccountUsage, rules: Rules, stage: Stage | null): string {
-    if (row.error) return ''
-    if (stage === null) return tr(' · no account to switch to', ' · 没有能换的号')
-    if (stage === 'paid') return creditsUsable(row) && row.credits ? tr(` · paying ${creditsSpent(row.credits)}`, ` · 付费中 ${creditsSpent(row.credits)}`) : ''
-    const fableMode = MODES[modeOf(rules)].includes('fable')
-    if (!fableMode) return ''
-    if (runsOnCredits(row, rules)) return tr(' · Fable would pay credits', ' · Fable 会花用量额度')
-    if (stage === 'opus')
-      return fableOutReason(snapshot.rows, rules) === 'used' ? tr(' · Fable out everywhere', ' · Fable 都用完了') : tr(' · no account free for Fable', ' · 暂无账号能跑 Fable')
-    const quota = fableQuota(row)
-    if (quota === undefined) return ''
-    if (quota === null) return tr(' · no Fable', ' · 不能用 Fable')
-    return ` · Fable ${pct(quota.used)}`
+  /** The status bar after the account name: what is left (" · left 5h 66% · 7d 59%"), or the one
+   *  thing that matters more right now (just switched, no account, paying, waiting for idle). */
+  function statusBarTail(row: Snapshot['rows'][number], rules: Settings, status: PanelStatus): { text: string; tone: 'neutral' | 'accent' | 'warning' | 'danger' } {
+    if (status.kind === 'fresh') return { text: tr(' · just switched', ' · 刚换号'), tone: 'accent' }
+    if (status.kind === 'none') return { text: tr(' · no account to switch to', ' · 没号可换'), tone: 'warning' }
+    if (status.kind === 'paying') {
+      return status.money
+        ? { text: tr(` · paying ${status.money}`, ` · 付费中 ${status.money}`), tone: 'danger' }
+        : { text: tr(' · usage credits next', ' · 要花用量额度'), tone: 'danger' }
+    }
+    if (status.kind === 'waiting' && snapshot.waiting) return { text: tr(` · after idle: ${shortTeam(snapshot.waiting.to)}`, ` · 空闲后换 ${shortTeam(snapshot.waiting.to)}`), tone: 'neutral' }
+    const left = (used: number | null) => pct(used === null ? null : Math.max(0, 100 - used))
+    const stage = activeStage(snapshot.rows, snapshot.currentId, rules)
+    const down = stage !== null && stage !== MODES[modeOf(rules)][0]
+    const near = status.kind === 'near' && rules.autoSwitch
+    const credits = runsOnCredits(row, rules)
+    let text = tr(` · left 5h ${left(row.fiveHour)} · 7d ${left(row.sevenDay)}`, ` · 剩 5h ${left(row.fiveHour)} · 7d ${left(row.sevenDay)}`)
+    if (down && stage) text += tr(` · ${stageName(stage)} stage`, ` · ${stageName(stage)} 档`)
+    if (near) text += tr(' · switching soon', ' · 马上换')
+    if (credits) text += tr(' · Fable pays credits', ' · Fable 花用量额度')
+    const active = activeRules(snapshot.rows, snapshot.currentId, rules)
+    const tone =
+      (row.fiveHour ?? 0) >= 99 || (row.sevenDay ?? 0) >= 99 || !canRunFable(row, active)
+        ? 'danger'
+        : down || near || credits || row.skip || row.stale
+          ? 'warning'
+          : 'neutral'
+    return { text, tone }
   }
 
   /** Reads usage (every account, or only the current one on a fast poll) and, when allowed, moves
@@ -1029,7 +1040,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.panels.handle('prefs.set', async (input) => {
     await loaded
-    if (input.style !== undefined) await orca.settings.set('panelStyle', normalizePrefs({ panelStyle: input.style }).style)
     if (input.language !== undefined) await orca.settings.set('language', normalizePrefs({ language: input.language }).language)
     if (input.refreshMinutes !== undefined && (REFRESH_CHOICES as readonly number[]).includes(input.refreshMinutes)) {
       await orca.settings.set('refreshMinutes', input.refreshMinutes)
@@ -1061,7 +1071,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await Promise.all([noteSession(payload), onAgentWaiting(payload), onStopped(payload)])
   })
   orca.settings.onDidChange(({ key }) => {
-    if (key === 'language' || key === 'panelStyle') {
+    if (key === 'language') {
       void applyLanguage().then(() => reword())
     } else if (key === 'refreshMinutes') {
       void schedule().then(() => reword())
@@ -1100,7 +1110,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         welcome = last && Array.isArray(last.rows) ? 'done' : 'pending'
         await orca.storage.set(WELCOME_KEY, welcome)
       }
-      snapshot = { ...snapshot, welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null }
+      snapshot = { ...snapshot, welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null, switches: switches.slice(-SWITCHES_SHOWN) }
     }
   )
   void (async () => {

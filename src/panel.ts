@@ -1,21 +1,25 @@
 // The Claude Balancer sidebar panel: an HTML panel (Orca wraps this module in a page). It draws
-// src/view.ts's markup in the chosen style from the worker's snapshot and turns button presses
-// into worker requests. Data and actions are shared; only the rendering differs per style.
+// src/view.ts's markup from the worker's snapshot, turns button presses into worker requests, and
+// moves what changed: the "in use" frame slides to the new tile on a switch, bars and numbers run
+// from the old value to the new one on a refresh, a new headline slides in. Nothing moves when the
+// system asks for reduced motion.
 import { setLang } from './i18n'
 import { effectiveLang, normalizePrefs } from './prefs'
 import type { Snapshot } from './protocol'
-import { isMode } from './scoring'
-import { hydrateShadowRoots, settingsPage } from './preview'
-import { NUMBER_SETTINGS, SETTINGS_CSS } from './settings-view'
+import { DEFAULT_RULES, isMode, modeOf } from './scoring'
+import { NUMBER_SETTINGS, renderSettings, SETTINGS_CSS } from './settings-view'
 import { panelCss, panelPrefs, renderPanel, type ViewState } from './view'
 
 /** Data younger than this is not re-read when the panel is opened again (avoids 429s). */
 const OPEN_REFRESH_MAX_AGE_MS = 60_000
+const EASE_OUT = 'cubic-bezier(.23,1,.32,1)'
+const EASE_IO = 'cubic-bezier(.645,.045,.355,1)'
 
 let data: Snapshot | null = null
-const state: ViewState = { busy: false, message: null }
+const state: ViewState = { busy: false, message: null, open: null, rulesOpen: false }
 /** The settings page (gear) is open; `values` are the plugin's settings it shows. */
 let settingsOpen = false
+let thresholdsOpen = false
 let values: Record<string, unknown> = {}
 
 const style = document.createElement('style')
@@ -47,6 +51,78 @@ function release(): void {
 document.addEventListener('pointerup', release, true)
 document.addEventListener('pointercancel', release, true)
 
+const reduced = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
+
+type Before = { rects: Map<string, DOMRect>; bars: Map<string, number>; nums: Map<string, number>; swaps: Map<string, { text: string; html: string }> }
+
+/** Where things were and what they said, to move them from there after the redraw. */
+function measure(): Before {
+  const before: Before = { rects: new Map(), bars: new Map(), nums: new Map(), swaps: new Map() }
+  root.querySelectorAll<HTMLElement>('[data-k]').forEach((el) => before.rects.set(el.dataset.k!, el.getBoundingClientRect()))
+  root.querySelectorAll<HTMLElement>('[data-bar]').forEach((el) => before.bars.set(el.dataset.bar!, Number(el.dataset.v)))
+  root.querySelectorAll<HTMLElement>('[data-num]').forEach((el) => before.nums.set(el.dataset.num!, Number(el.dataset.v)))
+  root.querySelectorAll<HTMLElement>('[data-swap]').forEach((el) => before.swaps.set(el.dataset.swap!, { text: el.textContent ?? '', html: el.innerHTML }))
+  return before
+}
+
+/** Moves what changed from its old place or value to the new one. */
+function animate(before: Before): void {
+  root.querySelectorAll<HTMLElement>('[data-k]').forEach((el) => {
+    const was = before.rects.get(el.dataset.k!)
+    if (!was) return
+    const now = el.getBoundingClientRect()
+    const dx = was.left - now.left
+    const dy = was.top - now.top
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return
+    const sel = el.dataset.k === 'sel'
+    if (!sel && Math.abs(dy) > 150) {
+      // A tile that jumps far (accounts added or removed) would slide across the others: fade it in.
+      el.animate([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: 260, delay: 150, easing: EASE_OUT, fill: 'backwards' })
+    } else {
+      el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: sel ? 420 : 360, easing: EASE_IO })
+    }
+  })
+  root.querySelectorAll<HTMLElement>('[data-bar]').forEach((el) => {
+    const from = before.bars.get(el.dataset.bar!)
+    const to = Number(el.dataset.v)
+    if (from === undefined || from === to) return
+    el.animate([{ transform: `scaleY(${from / 100})` }, { transform: `scaleY(${to / 100})` }], { duration: 420, easing: EASE_OUT })
+  })
+  root.querySelectorAll<HTMLElement>('[data-num]').forEach((el) => {
+    const from = before.nums.get(el.dataset.num!)
+    const to = Number(el.dataset.v)
+    if (from === undefined || from === to) return
+    const start = performance.now()
+    const step = (t: number) => {
+      const k = Math.min(1, (t - start) / 420)
+      el.textContent = String(Math.round(from + (to - from) * (1 - Math.pow(1 - k, 3))))
+      if (k < 1 && el.isConnected) requestAnimationFrame(step)
+    }
+    requestAnimationFrame(step)
+  })
+  const box = root.getBoundingClientRect()
+  root.querySelectorAll<HTMLElement>('[data-swap]').forEach((el) => {
+    const was = before.swaps.get(el.dataset.swap!)
+    if (!was || was.text === el.textContent) return
+    // The old line slides up and out above the new one, which comes in from below.
+    const ghost = el.cloneNode(false) as HTMLElement
+    ghost.innerHTML = was.html
+    ghost.removeAttribute('data-swap')
+    ghost.setAttribute('aria-hidden', 'true')
+    const r = el.getBoundingClientRect()
+    Object.assign(ghost.style, { position: 'absolute', left: `${r.left - box.left}px`, top: `${r.top - box.top}px`, width: `${r.width}px`, margin: '0', pointerEvents: 'none' })
+    root.append(ghost)
+    ghost.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-8px)' }], { duration: 160, easing: 'ease', fill: 'forwards' }).onfinish = () => ghost.remove()
+    el.animate([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: 260, delay: 90, easing: EASE_OUT, fill: 'backwards' })
+  })
+}
+
+/** The page last drawn: the panel or the settings page. Only redraws of the same page move. */
+let drawn: 'panel' | 'settings' | null = null
+/** The markup last drawn. Opening a tile or a fold changes the DOM and the state together, so the
+ *  same markup means the same page and nothing needs drawing (a number being typed is kept). */
+let lastHtml = ''
+
 function draw(): void {
   if (pressing) {
     drawPending = true
@@ -56,19 +132,21 @@ function draw(): void {
   const language = settingsOpen ? normalizePrefs(values).language : panelPrefs(data).language
   setLang(effectiveLang(language, orca.locale))
   document.documentElement.lang = language === 'auto' ? orca.locale : language
-  const css = settingsOpen ? SETTINGS_CSS : panelCss(data)
+  const page = settingsOpen ? 'settings' : 'panel'
+  const css = settingsOpen ? SETTINGS_CSS : panelCss()
   if (style.textContent !== css) style.textContent = css
-  // Keep the settings page where it was scrolled to while it redraws.
+  // Keep the page where it was scrolled to while it redraws.
   const y = window.scrollY
-  const html = settingsOpen ? settingsPage(values, data) : renderPanel(data, state, Date.now())
-  // Declarative shadow roots (the style miniatures) need setHTMLUnsafe; older engines get them attached by hand.
-  const target = root as HTMLElement & { setHTMLUnsafe?: (html: string) => void }
-  if (settingsOpen && target.setHTMLUnsafe) target.setHTMLUnsafe(html)
-  else {
-    root.innerHTML = html
-    if (settingsOpen) hydrateShadowRoots(root)
-  }
-  if (settingsOpen) window.scrollTo(0, y)
+  const html = settingsOpen
+    ? renderSettings(values, modeOf(data?.rules ?? DEFAULT_RULES), data?.continueStuck === true, { thresholdsOpen })
+    : renderPanel(data, state, Date.now())
+  if (html === lastHtml && drawn === page) return
+  const before = drawn === page && !settingsOpen && !reduced() ? measure() : null
+  root.innerHTML = html
+  lastHtml = html
+  window.scrollTo(0, y)
+  drawn = page
+  if (before) animate(before)
 }
 
 async function loadValues(): Promise<void> {
@@ -101,8 +179,7 @@ async function busy(task: () => Promise<void>): Promise<void> {
 }
 
 /** Menu choices change only how things look, so they do not lock the panel while saved. */
-async function setPref(input: { style?: string; language?: string; refreshMinutes?: number }): Promise<void> {
-  if (input.style !== undefined) values = { ...values, panelStyle: input.style }
+async function setPref(input: { language?: string; refreshMinutes?: number }): Promise<void> {
   if (input.language !== undefined) values = { ...values, language: input.language }
   if (input.refreshMinutes !== undefined) values = { ...values, refreshMinutes: input.refreshMinutes }
   draw()
@@ -114,6 +191,12 @@ async function setPref(input: { style?: string; language?: string; refreshMinute
   draw()
 }
 
+/** Opens or closes a block in place (its height animates), then keeps it so on the next redraw. */
+function toggleOpen(block: Element | null, open: boolean, control: HTMLElement): void {
+  block?.classList.toggle('open', open)
+  control.setAttribute('aria-expanded', String(open))
+}
+
 root.addEventListener('click', (event) => {
   const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
   if (!button || button.disabled) return
@@ -122,8 +205,26 @@ root.addEventListener('click', (event) => {
     void busy(async () => {
       data = await orca.plugin.request('usage.refresh', undefined, { timeoutMs: 60_000 })
     })
+  } else if (action === 'open' && button.dataset.id) {
+    // A tile's details: one open at a time.
+    const id = button.dataset.id
+    const opening = state.open !== id
+    root.querySelectorAll('.tile.open').forEach((tile) => {
+      tile.classList.remove('open')
+      tile.querySelector('.hit')?.setAttribute('aria-expanded', 'false')
+    })
+    state.open = opening ? id : null
+    toggleOpen(button.closest('.tile'), opening, button)
+  } else if (action === 'rules') {
+    state.rulesOpen = !state.rulesOpen
+    toggleOpen(root.querySelector('#rules'), state.rulesOpen, button)
+  } else if (action === 'thresholds') {
+    thresholdsOpen = !thresholdsOpen
+    button.classList.toggle('on', thresholdsOpen)
+    toggleOpen(root.querySelector('#thBox'), thresholdsOpen, button)
   } else if (action === 'select' && button.dataset.id) {
     const id = button.dataset.id
+    state.open = null
     void busy(async () => {
       data = await orca.plugin.request('account.select', { id })
     })
@@ -142,8 +243,6 @@ root.addEventListener('click', (event) => {
     void busy(async () => {
       data = await orca.plugin.request('welcome.show')
     })
-  } else if (action === 'style' && button.dataset.style) {
-    void setPref({ style: button.dataset.style })
   } else if (action === 'lang' && button.dataset.lang) {
     void setPref({ language: button.dataset.lang })
   } else if (action === 'interval' && button.dataset.minutes) {

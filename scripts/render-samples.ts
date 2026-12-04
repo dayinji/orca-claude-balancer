@@ -1,110 +1,131 @@
-// Renders the panel with neutral sample data into assets/src/sample-*.html, for the store
-// screenshots (scripts/shots.sh captures them). Nothing here reads real accounts.
-import { writeFileSync } from 'node:fs'
-import { setLang, type Lang } from '../src/i18n'
+// Renders the panel with neutral sample data into assets/src/*.html, for the README and store
+// images (see CONTRIBUTING: they are framed by assets/src/shot*.html and captured with headless
+// Chrome). Nothing here reads real accounts. Run:
+//   npx esbuild scripts/render-samples.ts --bundle --platform=node --format=esm --outfile=scripts/.render.tmp.mjs
+//   node scripts/.render.tmp.mjs && rm scripts/.render.tmp.mjs
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { setLang, tr, type Lang } from '../src/i18n'
 import type { Snapshot } from '../src/protocol'
-import { rank, DEFAULT_RULES, type AccountUsage } from '../src/scoring'
-import { STYLE_KEYS } from '../src/prefs'
-import { settingsPage } from '../src/preview'
-import { SETTINGS_CSS } from '../src/settings-view'
-import { panelCss, renderPanel } from '../src/view'
+import type { SwitchRecord } from '../src/quiet'
+import { activeRules, rank, DEFAULT_RULES, type AccountUsage, type Credits } from '../src/scoring'
+import { renderSettings, SETTINGS_CSS } from '../src/settings-view'
+import { panelCss, renderPanel, type ViewState } from '../src/view'
 
 const H = 3_600_000
-const NOW = Date.parse('2026-12-03T15:20:00')
+const MIN = 60_000
+const NOW = Date.parse('2026-12-04T15:20:00')
 
-function account(id: string, team: string, fiveHour: number, sevenDay: number, fiveIn: number, sevenIn: number): AccountUsage {
-  return { id, team, fiveHour, fiveHourResetsAt: NOW + fiveIn * H, sevenDay, sevenDayResetsAt: NOW + sevenIn * H, fetchedAt: NOW }
+const noCredits: Credits = { enabled: false, usable: false, used: null, limit: null, currency: null }
+const credits = (used: number, limit: number): Credits => ({ enabled: true, usable: used < limit, used, limit, currency: 'USD' })
+
+/** An account: 5h used and hours to its reset (null = not started), 7d used and hours to reset,
+ *  Fable used (null = not in the plan). */
+function account(id: string, team: string, fiveHour: number, fiveIn: number | null, sevenDay: number, sevenIn: number, fable: number | null, c: Credits = noCredits): AccountUsage {
+  return {
+    id,
+    team,
+    fiveHour,
+    fiveHourResetsAt: fiveIn === null ? null : NOW + fiveIn * H,
+    sevenDay,
+    sevenDayResetsAt: NOW + sevenIn * H,
+    fetchedAt: NOW,
+    modelQuotas: fable === null ? [] : [{ model: 'claude-fable', used: fable, resetsAt: NOW + sevenIn * H }],
+    credits: c
+  }
 }
 
-function sample(lang: Lang): Snapshot {
-  setLang(lang)
-  const usages = [
-    account('alpha', 'Team Alpha', 34, 41, 2.5, 50),
-    account('personal', 'Personal', 3, 12, 4, 20),
-    account('ext1', 'Claude Extended 1', 0, 28, 5, 86),
-    account('ext2', 'Claude Extended 2', 62, 55, 1.2, 70),
-    account('beta', 'Team Beta', 100, 25, 0.8, 47),
-    account('side', 'Side Project', 0, 66, 5, 130),
-    { ...account('lock', 'Contractor', 10, 30, 5, 110), locked: 'org disabled' }
+const ACCOUNTS = (): AccountUsage[] => [
+  account('alpha', 'Team Alpha', 34, 2.5, 41, 20, 38, credits(0, 200)),
+  account('beta', 'Team Beta', 3, 4, 12, 50, 10),
+  account('gamma', 'Team Gamma', 0, null, 28, 86, 22),
+  account('delta', 'Team Delta', 88, 1.2, 55, 70, 60, credits(12, 100)),
+  account('epsilon', 'Team Epsilon', 100, 0.8, 25, 47, 30),
+  account('zeta', 'Team Zeta', 10, 3, 93, 130, 70, credits(35.2, 200)),
+  account('eta', 'Team Eta', 15, 4.5, 30, 110, null),
+  account('theta', 'Team Theta', 20, 3, 64, 30, 96)
+]
+
+function switches(): SwitchRecord[] {
+  return [
+    { at: NOW - 21.3 * H, from: 'Team Delta', to: 'Team Epsilon', reason: tr('set as default', '设为默认'), kind: 'manual' },
+    { at: NOW - 17.17 * H, from: 'Team Epsilon', to: 'Team Gamma', reason: tr('5h reached 95%', '5h 到了 95%'), kind: 'must' },
+    { at: NOW - 95 * MIN, from: 'Team Gamma', to: 'Team Alpha', reason: tr('30% better, idle 64 min', '高出 30%，空闲了 64 分钟'), kind: 'idle' }
   ]
+}
+
+function sample(lang: Lang, usages = ACCOUNTS(), extra: Partial<Snapshot> = {}): Snapshot {
+  setLang(lang)
+  const rules = { ...DEFAULT_RULES, mode: 'fable-opus-paid' as const }
   return {
-    rows: rank(usages, DEFAULT_RULES, NOW),
+    rows: rank(usages, activeRules(usages, 'alpha', rules), NOW),
     currentId: 'alpha',
     currentIsSystem: false,
-    refreshedAt: NOW - 2 * 60_000,
+    refreshedAt: NOW - 2 * MIN,
     refreshing: false,
     lastDecision: null,
-    lastFailover: { at: NOW - 95 * 60_000, from: 'Team Beta', to: 'Team Alpha', reason: lang === 'zh' ? '5h 已用 95%（切走阈值 95%）' : '5h at 95% (leave threshold 95%)' },
+    lastFailover: null,
     fastPolling: false,
     autoSwitch: true,
     platform: 'darwin',
     error: null,
-    rules: { ...DEFAULT_RULES },
-    prefs: { style: 'classic', language: 'auto', refreshMinutes: 10 }
+    rules,
+    prefs: { language: lang, refreshMinutes: 10 },
+    switches: switches(),
+    ...extra
   }
 }
 
+/** Orca's own light and dark palettes, as the panel receives them. */
 const THEMES = {
-  light: `--orca-background:#fafaf9;--orca-foreground:#1c1917;--orca-card:#ffffff;--orca-border:#e7e5e4;--orca-muted-foreground:#78716c;--orca-accent:#f5f5f4;--orca-ring:#a8a29e;--orca-popover:#fff;--orca-popover-foreground:#1c1917;--orca-primary:#1c1917;--orca-primary-foreground:#fff;`,
-  dark: `--orca-background:#18181b;--orca-foreground:#f4f4f5;--orca-card:#232326;--orca-border:#34343a;--orca-muted-foreground:#a1a1aa;--orca-accent:#2e2e33;--orca-ring:#71717a;--orca-popover:#232326;--orca-popover-foreground:#f4f4f5;--orca-primary:#f4f4f5;--orca-primary-foreground:#18181b;`
+  light:
+    '--orca-background:#ffffff;--orca-foreground:#0a0a0a;--orca-card:#ffffff;--orca-card-foreground:#0a0a0a;--orca-border:#e5e5e5;--orca-input:#e5e5e5;--orca-muted:#f5f5f5;--orca-muted-foreground:#696969;--orca-accent:#f5f5f5;--orca-accent-foreground:#171717;--orca-ring:#a1a1a1;--orca-popover:#fff;--orca-popover-foreground:#0a0a0a;--orca-primary:#171717;--orca-primary-foreground:#fafafa;--orca-destructive:#dc2626;--orca-radius:8px;',
+  dark: '--orca-background:#0a0a0a;--orca-foreground:#f0f0f0;--orca-card:#171717;--orca-card-foreground:#f0f0f0;--orca-border:#ffffff12;--orca-input:#262626;--orca-muted:#262626;--orca-muted-foreground:#acacac;--orca-accent:#404040;--orca-accent-foreground:#fafafa;--orca-ring:#737373;--orca-popover:#171717;--orca-popover-foreground:#fafafa;--orca-primary:#e5e5e5;--orca-primary-foreground:#171717;--orca-destructive:#ef4444;--orca-radius:8px;'
 }
+const FONTS = '--orca-font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",system-ui,sans-serif;--orca-font-mono:ui-monospace,Menlo,monospace;'
 
-function page(name: string, lang: Lang, theme: 'light' | 'dark', width: number, data: Snapshot, openHow = false): void {
-  setLang(lang)
-  let body = renderPanel(data, { busy: false, message: null }, NOW)
-  if (openHow) body = body.replace('<details class="how">', '<details class="how" open>')
+mkdirSync(new URL('../assets/src/', import.meta.url), { recursive: true })
+
+function write(name: string, lang: Lang, theme: 'light' | 'dark', width: number, css: string, body: string): void {
   const html = `<!doctype html><html lang="${lang}" class="${theme}"><head><meta charset="utf-8"><style>
-:root{${THEMES[theme]}--orca-font-sans:"Avenir Next","PingFang SC",system-ui,sans-serif;--orca-font-mono:Menlo,monospace}
-${panelCss(data)}
-body{width:${width}px}
-</style></head><body><main style="container-type:inline-size">${body}</main></body></html>`
+:root{${THEMES[theme]}${FONTS}}
+${css}
+html,body{background:var(--orca-background)} body{width:${width}px} .pn,.set{min-height:0}
+</style></head><body><main>${body}</main></body></html>`
   writeFileSync(new URL(`../assets/src/${name}.html`, import.meta.url), html)
 }
 
-page('sample-wide-en', 'en', 'light', 1240, sample('en'))
-page('sample-narrow-zh', 'zh', 'light', 380, sample('zh'), true)
-page('sample-narrow-en-dark', 'en', 'dark', 380, { ...sample('en'), autoSwitch: false }, true)
-
-// One small light and one dark sample per panel style, for the README's Styles section.
-for (const style of STYLE_KEYS) {
-  for (const theme of ['light', 'dark'] as const) {
-    const data = sample('en')
-    page(`style-${style}-${theme}`, 'en', theme, 380, { ...data, prefs: { style, language: 'en', refreshMinutes: 10 } })
-  }
+function panel(name: string, lang: Lang, theme: 'light' | 'dark', width: number, data: Snapshot, view: Partial<ViewState> = {}): void {
+  setLang(lang)
+  write(name, lang, theme, width, panelCss(), renderPanel(data, { busy: false, message: null, ...view }, NOW))
 }
 
-// The settings page, for the README and review.
-for (const theme of ['light', 'dark'] as const) {
-  for (const [lang, width] of [['en', 380], ['zh', 380], ['en', 1000]] as const) {
-    setLang(lang)
-    const html = `<!doctype html><html lang="${lang}" class="${theme}"><head><meta charset="utf-8"><style>
-:root{${THEMES[theme]}--orca-font-sans:"Avenir Next","PingFang SC",system-ui,sans-serif;--orca-font-mono:Menlo,monospace}
-${SETTINGS_CSS}
-body{width:${width}px}
-</style></head><body><main>${settingsPage({ panelStyle: 'classic', language: 'auto', refreshMinutes: 10 }, sample(lang))}</main></body></html>`
-    writeFileSync(new URL(`../assets/src/settings-${lang}-${width}-${theme}.html`, import.meta.url), html)
-  }
-}
+// The store screenshots: wide in English, the sidebar in Chinese, dark with auto-switch off (the
+// sidebar ones with six accounts, so they fit the frame).
+panel('sample-wide-en', 'en', 'light', 980, sample('en'))
+panel('sample-narrow-zh', 'zh', 'light', 320, sample('zh', ACCOUNTS().slice(0, 6)))
+panel('sample-narrow-en-dark', 'en', 'dark', 320, sample('en', ACCOUNTS().slice(0, 6), { autoSwitch: false }))
 
-// The settings page wearing each style, with its live preview and miniatures (sample data).
-for (const style of STYLE_KEYS) {
-  for (const theme of ['light', 'dark'] as const) {
-    setLang('en')
-    const data = { ...sample('en'), prefs: { style, language: 'en' as const, refreshMinutes: 10 } }
-    const html = `<!doctype html><html lang="en" class="${theme}"><head><meta charset="utf-8"><style>
-:root{${THEMES[theme]}--orca-font-sans:"Avenir Next","PingFang SC",system-ui,sans-serif;--orca-font-mono:Menlo,monospace}
-${SETTINGS_CSS}
-body{width:380px}
-</style></head><body><main>${settingsPage({ panelStyle: style, language: 'en', refreshMinutes: 10 }, data)}</main></body></html>`
-    writeFileSync(new URL(`../assets/src/settings-${style}-${theme}.html`, import.meta.url), html)
-  }
-}
-
-// The first-open welcome card (1.2.0), above three sample accounts, for the README and review.
+// The README: the sidebar light and dark, and waiting for idle chats with a tile opened.
 for (const lang of ['en', 'zh'] as const) {
   for (const theme of ['light', 'dark'] as const) {
-    const data = sample(lang)
-    const keep = new Set(['alpha', 'personal', 'ext1'])
-    page(`welcome-${lang}-${theme}`, lang, theme, 380, { ...data, rows: data.rows.filter((r) => keep.has(r.id)), lastFailover: null, welcome: 'first' })
+    panel(`panel-${lang}-${theme}`, lang, theme, 320, sample(lang))
+  }
+  panel(`waiting-${lang}`, lang, 'light', 320, sample(lang, ACCOUNTS(), { waiting: { toId: 'gamma', to: 'Team Gamma', since: NOW - 23 * MIN } }), { open: 'delta' })
+}
+
+// The first-open welcome card above three sample accounts.
+for (const lang of ['en', 'zh'] as const) {
+  for (const theme of ['light', 'dark'] as const) {
+    const usages = ACCOUNTS().slice(0, 3)
+    panel(`welcome-${lang}-${theme}`, lang, theme, 320, sample(lang, usages, { welcome: 'first', switches: [] }))
+  }
+}
+
+// The settings page, thresholds open.
+const VALUES = { autoSwitch: true, autoFailover: true, autoSelect: true, leaveFiveHour: 95, leaveSevenDay: 100, fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, language: 'auto', refreshMinutes: 10 }
+for (const lang of ['en', 'zh'] as const) {
+  for (const theme of ['light', 'dark'] as const) {
+    setLang(lang)
+    write(`settings-${lang}-${theme}`, lang, theme, 320, SETTINGS_CSS, renderSettings(VALUES, 'fable-opus-paid', false, { thresholdsOpen: true }))
   }
 }

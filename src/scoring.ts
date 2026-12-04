@@ -624,7 +624,7 @@ export function shortTeam(team: string): string {
 }
 
 /** The status bar tooltip: every account in one compact line each, under Orca's 256 limit. With
- *  Fable needed each line also carries Fable's use ("no" when the plan has none, "$" when the
+ *  Fable needed each line also carries what is left of Fable ("no" when the plan has none, "$" when the
  *  current default would pay for it with usage credits). Pass the rules as set. */
 export function compactTooltip(
   rows: readonly AccountUsage[],
@@ -637,17 +637,17 @@ export function compactTooltip(
   const active = activeRules(rows, currentId, rules)
   const lines = rank(rows, active, now).map((row) => {
     const mark = row.id === currentId ? '●' : '·'
-    let usage = row.error ? tr('no data', '无数据') : `${num(row.fiveHour)}/${num(row.sevenDay)}`
+    let usage = row.error ? tr('no data', '无数据') : `${left(row.fiveHour)}/${left(row.sevenDay)}`
     if (fable && !row.error) {
       const quota = fableQuota(row)
-      usage += `/${quota === undefined ? '—' : quota === null ? tr('no', '无') : num(quota.used)}`
+      usage += `/${quota === undefined ? '—' : quota === null ? tr('no', '无') : left(quota.used)}`
     }
     if (row.id === currentId && !row.error && paysNow(row, active, rules)) usage += '$'
     return `${mark}${shortTeam(row.team)} ${usage}${row.stale ? '*' : ''}${row.skip && !row.error ? '✕' : ''}`
   })
   const head = fable
-    ? tr('5h/7d/Fable % (● now ✕ not pickable $ paid * old)', '5h/7d/Fable %（●当前 ✕不可选 $付费 *旧）')
-    : tr('5h/7d % (● current ✕ over limit * old)', '5h/7d %（●当前 ✕超候选上限 *旧）')
+    ? tr('Left 5h/7d/Fable % (● now ✕ not pickable $ paid * old)', '剩余 5h/7d/Fable %（●在用 ✕不可选 $付费 *旧）')
+    : tr('Left 5h/7d % (● now ✕ not pickable * old)', '剩余 5h/7d %（●在用 ✕不可选 *旧）')
   // Too long: drop the footer's lines, the rules summary first, before cutting an account off.
   const tail = footer ? footer.split('\n') : []
   for (let keep = tail.length; keep >= 0; keep--) {
@@ -658,8 +658,9 @@ export function compactTooltip(
   return `${text.slice(0, 255)}…`
 }
 
-function num(value: number | null | undefined): string {
-  return value === null || value === undefined ? '—' : String(Math.round(value))
+/** What is left of a window, as a whole percent without the sign. */
+function left(used: number | null | undefined): string {
+  return used === null || used === undefined ? '—' : String(Math.max(0, Math.round(100 - used)))
 }
 
 /** Whether the current default spends usage credits: it pays in the paid stage, or Fable sessions

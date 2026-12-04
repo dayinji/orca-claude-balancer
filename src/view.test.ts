@@ -1,339 +1,523 @@
 import { assert, test } from 'orca/testing'
 import type { Snapshot } from './protocol'
-import { escapeHtml, level, renderPanel } from './view'
-import { renderSettings } from './settings-view'
+import { escapeHtml, panelCss, renderPanel } from './view'
+import { renderSettings, SETTINGS_CSS } from './settings-view'
 import { setLang } from './i18n'
-import { activeRules, DEFAULT_RULES, rank, type AccountUsage, type Mode } from './scoring'
+import { normalizePrefs, effectiveLang } from './prefs'
+import { panelStatus, pastWhen, shortWhen, tileOrder, tileWhen } from './vm'
+import { activeRules, DEFAULT_RULES, rank, type AccountUsage, type Credits, type Mode } from './scoring'
+import type { SwitchRecord } from './quiet'
 
 // Most cases read the Chinese UI; the English cases switch to 'en' and back.
 setLang('zh')
 
 const H = 3_600_000
-const NOW = Date.parse('2026-12-01T12:00:00Z')
-const row = (id: string, team: string, fiveHour: number, sevenDay: number, skip: string | null = null) => ({
-  id,
-  team,
-  fiveHour,
-  fiveHourResetsAt: NOW + H,
-  sevenDay,
-  sevenDayResetsAt: NOW + 30 * H,
-  score: 1,
-  skip
-})
-const snapshot: Snapshot = {
-  rows: [row('b', 'Claude Extended 4', 5, 30), row('a', 'Team <Alpha>', 90, 50, '5h 已用 90%')],
-  currentId: 'a',
-  currentIsSystem: false,
-  refreshedAt: NOW,
-  refreshing: false,
-  lastDecision: null,
-  error: null
-}
+const MIN = 60_000
+// Local time, so the clock texts below do not depend on the time zone.
+const NOW = new Date(2026, 11, 4, 15, 20).getTime()
 const idle = { busy: false, message: null }
 
-test('colours mean fine, getting used, full', () => {
-  assert.equal(level(10), 'good')
-  assert.equal(level(65), 'warn')
-  assert.equal(level(85), 'full')
-  assert.equal(level(10, true), 'full')
-  assert.equal(level(null), 'none')
+const noCredits: Credits = { enabled: false, usable: false, used: null, limit: null, currency: null }
+const credits = (used: number, limit = 200): Credits => ({ enabled: true, usable: used < limit, used, limit, currency: 'USD' })
+
+/** An account: 5h and 7d used, Fable used (null = not in the plan), resets in hours. */
+function acct(id: string, team: string, fiveHour: number, sevenDay: number, fable: number | null, extra: Partial<AccountUsage> = {}): AccountUsage {
+  return {
+    id,
+    team,
+    fiveHour,
+    fiveHourResetsAt: NOW + 2.5 * H,
+    sevenDay,
+    sevenDayResetsAt: NOW + 20 * H,
+    fetchedAt: NOW,
+    modelQuotas: fable === null ? [] : [{ model: 'Fable', used: fable, resetsAt: NOW + 20 * H }],
+    credits: noCredits,
+    ...extra
+  }
+}
+
+/** The snapshot the worker would publish: rows ranked by the rules that apply right now. */
+function snap(accounts: AccountUsage[], currentId: string | null, extra: Partial<Snapshot> = {}, mode: Mode = 'fable-opus-paid'): Snapshot {
+  const rules = { ...DEFAULT_RULES, mode }
+  return {
+    rows: rank(accounts, activeRules(accounts, currentId, rules), NOW),
+    currentId,
+    currentIsSystem: false,
+    refreshedAt: NOW - 2 * MIN,
+    refreshing: false,
+    lastDecision: null,
+    error: null,
+    autoSwitch: true,
+    platform: 'darwin',
+    rules,
+    ...extra
+  }
+}
+
+const team = () => [
+  acct('a', 'Team Alpha', 34, 41, 38),
+  acct('b', 'Team Beta', 3, 12, 10, { sevenDayResetsAt: NOW + 50 * H }),
+  acct('d', 'Team Delta', 88, 55, 60, { credits: credits(12, 100) }),
+  acct('e', 'Team Epsilon', 100, 25, 30, { fiveHourResetsAt: NOW + 0.8 * H }),
+  acct('g', 'Team Gamma', 0, 28, 22, { fiveHourResetsAt: null }),
+  acct('h', 'Team Eta', 15, 30, null)
+]
+
+/** The markup of one account's tile. */
+function tileOf(html: string, id: string): string {
+  const at = html.indexOf(`data-k="row:${id}"`)
+  assert.ok(at >= 0, `tile ${id}`)
+  const next = html.indexOf('data-k="row:', at + 10)
+  return html.slice(at, next < 0 ? html.indexOf('<footer', at) : next)
+}
+
+// ---- the tiles ---------------------------------------------------------------------------------
+
+test('one tile per account in a fixed order by name, whatever the ranking', () => {
+  const html = renderPanel(snap(team(), 'a'), idle, NOW)
+  const order = [...html.matchAll(/data-k="row:(\w+)"/g)].map((m) => m[1])
+  assert.deepEqual(order, ['a', 'b', 'd', 'e', 'h', 'g'], 'Alpha, Beta, Delta, Epsilon, Eta, Gamma')
+  assert.deepEqual(
+    tileOrder(snap([acct('2', 'Claude Extended 10', 0, 0, 0), acct('1', 'Claude Extended 2', 0, 0, 0), acct('3', 'beta', 0, 0, 0)], '1').rows).map((r) => r.id),
+    ['3', '1', '2'],
+    'the "Claude " prefix is dropped, case is ignored and numbers sort as numbers'
+  )
 })
 
-test('one card per team with full names, a ring and meters beside their values', () => {
-  const html = renderPanel(snapshot, idle, NOW)
-  assert.equal((html.match(/<article class="card/g) ?? []).length, 2)
-  assert.match(html, /<h3>Extended 4<\/h3>/)
-  assert.match(html, /Team &#60;Alpha&#62;/, 'team names are escaped')
-  assert.match(html, /class="ring good"[\s\S]*?<b>70<\/b>/, '7d left is the primary number')
-  assert.match(html, /已超候选上限，继续用到 5h 95% 再切走/)
-  assert.match(html, /class="grid"/)
+test('each tile draws 5h, 7d and Fable as bars of what is left, with the number and reset under each', () => {
+  const html = renderPanel(snap(team(), 'a'), idle, NOW)
+  const alpha = tileOf(html, 'a')
+  assert.match(alpha, /data-bar="a:5" data-v="66" style="transform:scaleY\(0\.660\)"/)
+  assert.match(alpha, /data-bar="a:7" data-v="59"/)
+  assert.match(alpha, /data-bar="a:f" data-v="62"/)
+  assert.match(alpha, /<em>5h<\/em><span data-num="a:5" data-v="66">66<\/span><\/span><span class="r">17:50<\/span>/)
+  assert.match(alpha, /<em>7d<\/em><span data-num="a:7" data-v="59">59<\/span><\/span><span class="r"><span class="rs">明天<\/span><span class="rl">明天 11:20<\/span><\/span>/, 'short in the sidebar, full when wide')
+  assert.match(alpha, /<em>F<\/em><span data-num="a:f" data-v="62">62<\/span><\/span><span class="r"><\/span>/, 'Fable shows no reset while it has some left')
+  assert.match(alpha, /aria-label="Team Alpha（在用）：剩余 5h 66%，7d 59%，Fable 62%"/)
+  assert.match(html, /柱 = 剩余 · 5h \/ 7d \/ Fable/)
 })
 
-test('current default is a status tag; set-as-default is a separate text action', () => {
-  const html = renderPanel(snapshot, idle, NOW)
-  const current = html.slice(html.indexOf('data-id="a"'))
-  assert.match(current, /tag current">✓ 当前默认/)
-  assert.ok(!current.slice(0, current.indexOf("</article>")).includes("data-action=\"select\""))
-  assert.match(html, /<button class="link" data-action="select" data-id="b">设为默认<\/button>/)
-  assert.match(html, /★ 推荐/)
+test('the current default wears the "in use" frame; the next account and the money spent are a word each', () => {
+  const html = renderPanel(snap(team(), 'a'), idle, NOW)
+  assert.match(tileOf(html, 'a'), /^data-k="row:a"><span class="selbox" data-k="sel" aria-hidden="true"><\/span>/)
+  assert.match(tileOf(html, 'a'), /<span class="tags"><span class="acc">在用<\/span><\/span>/)
+  assert.equal((html.match(/class="selbox"/g) ?? []).length, 1)
+  assert.match(html, /class="tile cur"/)
+  assert.match(tileOf(html, 'g'), /<span class="tags">下一个<\/span>/, 'Gamma has its 5h untouched')
+  assert.ok(!tileOf(html, 'b').includes('class="tags"'))
+  assert.match(tileOf(html, 'd'), /<span class="tags"><span class="money">\$<\/span>12<\/span>/)
+  // The current default's spend is in the lines on top, not next to its name.
+  const paying = renderPanel(snap(team().map((r) => (r.id === 'a' ? { ...r, credits: credits(42.5) } : r)), 'a'), idle, NOW)
+  assert.ok(!/\$<\/span>4[23]/.test(tileOf(paying, 'a')))
 })
 
-test('empty, error and failed-action message states', () => {
-  assert.match(renderPanel(null, { busy: true, message: null }, NOW), /正在读取额度/)
-  assert.match(renderPanel({ ...snapshot, error: 'orca CLI failed' }, idle, NOW), /刷新失败/)
-  assert.match(renderPanel(snapshot, { busy: false, message: 'boom' }, NOW), /出错了<\/b> boom/)
+test('a low bar turns amber, a used-up window bolds when it comes back, a plan without Fable is hatched', () => {
+  const html = renderPanel(snap(team(), 'a'), idle, NOW)
+  assert.match(tileOf(html, 'd'), /<i class="vbar low"><b data-bar="d:5" data-v="12"/, '12% left is low')
+  assert.match(tileOf(html, 'h'), /<i class="vbar"><b data-bar="h:5" data-v="85"/, '85% left is not')
+  const eps = tileOf(html, 'e')
+  assert.match(eps, /<i class="vbar zero"><b data-bar="e:5" data-v="0"/)
+  assert.match(eps, /<span class="v zero"><em>5h<\/em>/)
+  assert.match(eps, /<span class="r back">16:08<\/span>/, 'the time 5h comes back, in bold')
+  assert.match(eps, /^data-k="row:e"[^>]*>|class="tile off"/)
+  assert.match(html, /<div class="tile off" data-k="row:e">/, 'an account at its leave threshold is drawn quieter')
+  const eta = tileOf(html, 'h')
+  assert.match(eta, /<i class="vbar none"><\/i><span class="nf">无 Fable<\/span>/)
+  assert.match(eta, /Fable 套餐不含|套餐不含 Fable/)
+  // Fable used up: its reset shows, bold.
+  const out = renderPanel(snap([acct('a', 'Team Alpha', 10, 10, 100), acct('b', 'Team Beta', 10, 10, 20)], 'b'), idle, NOW)
+  assert.match(tileOf(out, 'a'), /<em>F<\/em><span data-num="a:f" data-v="0">0<\/span><\/span><span class="r back"><span class="rs">明天<\/span>/)
+})
+
+test('a 5h window that has not started shows no reset; its details say so', () => {
+  const html = renderPanel(snap(team(), 'a'), idle, NOW)
+  const gamma = tileOf(html, 'g')
+  assert.match(gamma, /<em>5h<\/em><span data-num="g:5" data-v="100">100<\/span><\/span><span class="r"><\/span>/)
+  assert.match(gamma, /<p>5h 还没开始计时<\/p>/)
+})
+
+test('a tile opens to its full resets, usage credits, advice and Set as default; the current one has no button', () => {
+  const closed = renderPanel(snap(team(), 'a'), idle, NOW)
+  assert.match(closed, /<div class="tile" data-k="row:d">/)
+  assert.match(tileOf(closed, 'd'), /aria-expanded="false"/)
+  const html = renderPanel(snap(team(), 'a'), { ...idle, open: 'd' }, NOW)
+  const delta = tileOf(html, 'd')
+  assert.match(html, /<div class="tile open" data-k="row:d">/)
+  assert.match(delta, /data-action="open" data-id="d" aria-expanded="true"/)
+  assert.match(delta, /<p>5h <b>17:50<\/b> 重置<\/p><p>7d <b>明天 11:20<\/b> 重置<\/p><p>Fable <b>明天 11:20<\/b> 重置<\/p>/)
+  assert.match(delta, /<p>用量付费开着：本月 <span class="money">\$12<\/span> \/ \$100<\/p>/)
+  assert.match(delta, /5 小时已用 88%，先歇一会儿，17:50 恢复/)
+  assert.match(delta, /<button class="btn" data-action="select" data-id="d">设为默认<\/button>/)
+  assert.match(tileOf(html, 'b'), /<p>没开用量付费<\/p>/)
+  assert.ok(!/data-action="select"/.test(tileOf(html, 'a')), 'the current default has nothing to set')
+  // While a refresh runs the button waits.
+  assert.match(renderPanel({ ...snap(team(), 'a'), refreshing: true }, { ...idle, open: 'd' }, NOW), /data-action="select" data-id="d" disabled>设为默认/)
+})
+
+test('an account without numbers keeps its tile: empty bars, a word on why, the reason in its details', () => {
+  const rows = team()
+  rows[1] = { ...rows[1], fiveHour: null, sevenDay: null, fiveHourResetsAt: null, sevenDayResetsAt: null, error: 'HTTP 429', errorKind: 'rate' }
+  rows[2] = { ...rows[2], fiveHour: null, sevenDay: null, fiveHourResetsAt: null, sevenDayResetsAt: null, modelQuotas: undefined, credits: undefined, error: '登录已过期', errorKind: 'expired' }
+  rows[0] = { ...rows[0], modelQuotas: undefined, stale: '14:20 的数据' }
+  const html = renderPanel(snap(rows, 'a'), { ...idle, open: 'b' }, NOW)
+  const beta = tileOf(html, 'b')
+  assert.match(beta, /class="tile err"/)
+  assert.match(beta, /<span class="tags">读不到<\/span>/)
+  assert.equal((beta.match(/<i class="vbar"><\/i>/g) ?? []).length, 3)
+  assert.match(beta, /<p>读不到用量：HTTP 429<\/p>/)
+  assert.match(beta, /data-action="select" data-id="b" disabled/)
+  assert.match(tileOf(html, 'd'), /<span class="tags">要登录<\/span>/)
+  assert.match(html, /需要重新登录: <b>Team Delta<\/b>/, 'the sign-in guide stays')
+  const alpha = tileOf(html, 'a')
+  assert.match(alpha, /<em>F<\/em>—/, 'Fable unknown')
+  assert.match(alpha, /在用<\/span> · 旧/)
+  assert.match(alpha, /<p>旧数据：14:20 的数据<\/p>/)
+})
+
+test('long names are escaped and cut in the tile, whole in its title and label', () => {
+  const long = 'Claude Extended Research <Platform> Team (Europe)'
+  const html = renderPanel(snap([acct('x', long, 10, 10, 10), acct('y', 'Team Beta', 50, 50, 50)], 'x'), idle, NOW)
+  assert.match(html, /<span class="nm" title="Extended Research &#60;Platform&#62; Team \(Europe\)">Extended Research &#60;Platform&#62; Team \(Europe\)<\/span>/)
+  assert.match(html, /aria-label="Extended Research &#60;Platform&#62; Team \(Europe\)（在用）/)
+  assert.ok(!html.includes('<Platform>'))
+  assert.match(panelCss(), /\.nm \{ flex:1 1 auto; min-width:0;[^}]*text-overflow:ellipsis/)
   assert.equal(escapeHtml(`<a href="x">'`), '&#60;a href=&#34;x&#34;&#62;&#39;')
 })
 
-test('summary names the current default, then suggests the recommended team with an action', () => {
-  const html = renderPanel(snapshot, idle, NOW)
-  assert.match(html, /现在用 <b>Team &#60;Alpha&#62;<\/b>/)
-  assert.match(html, /建议换到 <b>Extended 4<\/b><span class="muted"> · 当前账号5h 已用 90%<\/span><button class="link" data-action="select" data-id="b">设为默认/)
-  const settled = renderPanel({ ...snapshot, currentId: 'b' }, idle, NOW)
-  assert.match(settled, /现在用 <b>Extended 4<\/b>/)
-  assert.ok(!settled.includes('建议换到'))
+test('one, three or twelve accounts: one tile each, two columns in the sidebar and four when wide', () => {
+  for (const n of [1, 3, 12]) {
+    const accounts = Array.from({ length: n }, (_, i) => acct(`t${i}`, `Team ${String(i).padStart(2, '0')}`, i * 5, i * 6, i * 7))
+    const html = renderPanel(snap(accounts, 't0'), idle, NOW)
+    assert.equal((html.match(/data-k="row:/g) ?? []).length, n)
+  }
+  const css = panelCss()
+  assert.match(css, /\.grid \{ display:grid; grid-template-columns:repeat\(2, minmax\(0, 1fr\)\)/)
+  assert.match(css, /@container \(min-width: 600px\) \{[^]*\.grid \{ grid-template-columns:repeat\(4, minmax\(0, 1fr\)\)/)
+  const one = renderPanel(snap([acct('a', 'Team Alpha', 10, 10, 10)], 'a'), idle, NOW)
+  assert.match(one, /只有 Team Alpha 一个号/)
+  assert.match(one, /<h2>只有一个账号<\/h2>/, 'with the command to add another')
 })
 
-test('footer shows the last automatic failover and fast polling', () => {
-  const html = renderPanel(
-    {
-      ...snapshot,
-      fastPolling: true,
-      lastFailover: { at: NOW - 5 * 60_000, from: 'Claude Extended 4', to: 'Personal', reason: '5h 已用 99%' }
-    },
-    idle,
-    NOW
-  )
-  assert.match(html, /上次自动切换 \d\d:\d\d: Extended 4 → <b>Personal<\/b><span class="muted"> · 5h 已用 99%/)
-  assert.match(html, /每分钟检查/)
+// ---- the three lines on top: seven states ------------------------------------------------------
+
+/** The status block's text, tags removed. */
+const top = (html: string) =>
+  html
+    .slice(html.indexOf('<section class="st"'), html.indexOf('</section>', html.indexOf('<section class="st"')))
+    .replace(/<[^>]+>/g, '|')
+    .replace(/\s*\|[\s|]*/g, '|')
+
+test('normal: the mode line, the next account, and until when the current one goes on', () => {
+  const data = snap(team(), 'a')
+  const html = renderPanel(data, idle, NOW)
+  assert.match(html, /<section class="st" data-kind="next">/)
+  assert.match(html, /<button class="modeb" data-action="settings"[^>]*>Fable 优先 · 现在按 Fable 换 <svg/)
+  assert.match(top(html), /\|下一个 Team Gamma\|Team Alpha 用到 5h 95% 再换\|/)
+  assert.equal(panelStatus(data, NOW).kind, 'next')
+  // On the best account already: it says so.
+  assert.match(top(renderPanel(snap(team(), 'g'), idle, NOW)), /\|Team Gamma 现在最合适，5h 用到 95% 再换\|/)
 })
 
-test('explains the three rules in plain words, and a busy current default keeps going', () => {
-  const busy = { ...snapshot, rules: { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100 } }
-  const html = renderPanel(busy, idle, NOW)
+test('near the limit: an amber dot and what happens at the leave threshold', () => {
+  const rows = team().map((r) => (r.id === 'a' ? { ...r, fiveHour: 91 } : r))
+  const html = renderPanel(snap(rows, 'a'), idle, NOW)
+  assert.match(html, /data-kind="near"/)
+  assert.match(html, /<p class="hl" data-swap="hl"><span class="dot" aria-hidden="true"><\/span>马上换到 Team Gamma<\/p>/)
+  assert.match(top(html), /Team Alpha 的 5h 已用 91%，到 95% 就换/)
+})
+
+test('just switched: when, to whom, which kind and why; it fades back to normal after ten minutes', () => {
+  const switches: SwitchRecord[] = [
+    { at: NOW - 20 * H, from: 'Team Delta', to: 'Team Epsilon', reason: '手动设为默认', kind: 'manual' },
+    { at: NOW - 60_000, from: 'Team Alpha', to: 'Team Beta', reason: '5h 已用 96%（切走阈值 95%）', kind: 'must' }
+  ]
+  const data = snap(team(), 'b', { switches })
+  let html = renderPanel(data, idle, NOW)
+  assert.match(html, /data-kind="fresh"/)
+  assert.match(top(html), /\|15:19 换到了 Team Beta\|必须换 · Team Alpha 5h 已用 96%（切走阈值 95%）\|/)
+  html = renderPanel(data, idle, NOW + 11 * MIN)
+  assert.match(html, /data-kind="next"/)
+  // A manual switch says where from.
+  const manual = renderPanel(snap(team(), 'b', { switches: [{ at: NOW - MIN, from: 'Team Alpha', to: 'Team Beta', reason: '手动设为默认', kind: 'manual' }] }), idle, NOW)
+  assert.match(top(manual), /手动换 · 从 Team Alpha 换过来/)
+})
+
+test('waiting for idle chats: says so with how long, and offers Switch now; never while auto-switch is off', () => {
+  const data = snap(team(), 'a', { waiting: { toId: 'b', to: 'Team Beta', since: NOW - 23 * MIN } })
+  const html = renderPanel(data, idle, NOW)
+  assert.match(html, /data-kind="waiting"/)
+  assert.match(top(html), /\|Team Beta 更合适，等聊天空闲再换\|已等 23 分钟。本机聊天都空闲满 1 小时就换，免得正在聊的会话重读一遍\|/)
+  assert.match(html, /<button class="btn" data-action="select" data-id="b">现在就换<\/button>/)
+  assert.match(tileOf(html, 'b'), /<span class="tags">下一个<\/span>/, 'the account it waits for is next')
+  assert.ok(!tileOf(html, 'g').includes('class="tags"'))
+  // Even right after a switch: Switch now matters more than "just switched".
+  const after = renderPanel({ ...data, switches: [{ at: NOW - 2 * MIN, from: 'Team Delta', to: 'Team Alpha', reason: '5h 已用 96%', kind: 'must' }] }, idle, NOW)
+  assert.match(after, /data-kind="waiting"/)
+  const off = renderPanel({ ...data, autoSwitch: false }, idle, NOW)
+  assert.ok(!off.includes('现在就换') && !off.includes('等聊天空闲'))
+  assert.match(tileOf(off, 'g'), /<span class="tags">下一个<\/span>/)
+})
+
+test('down to Opus: why, when Fable comes back, and the Fable bars count for nothing now', () => {
+  const rows = team().map((r) => ({ ...r, modelQuotas: r.modelQuotas?.length ? [{ model: 'Fable', used: 100, resetsAt: NOW + 20 * H }] : [] }))
+  const html = renderPanel(snap(rows, 'a'), idle, NOW)
+  assert.match(html, /data-kind="down"/)
+  assert.match(html, /Fable 优先 · 现在按 Opus 换/)
+  assert.match(top(html), /\|Fable 都用完了，先按 Opus 换\|明天 11:20 Team \w+ 的 Fable 回来 · 下一个 Team Gamma\|/)
+  assert.match(html, /<span>Fable 现在不计<\/span>/)
+  assert.match(html, /<span class="col dim">/)
+  // With usage credits on the default, Fable there costs money: said in one short clause.
+  const paying = rows.map((r) => (r.id === 'a' ? { ...r, credits: credits(10) } : r))
+  assert.match(renderPanel(snap(paying, 'a'), idle, NOW), /在 Team Alpha 上跑 Fable <span class="money">会花钱<\/span>/)
+})
+
+test('paying with usage credits: says so, how much this month in the money colour, and when plan quota is back', () => {
+  const rows = [
+    acct('p', 'Team Pay', 100, 62, 70, { fiveHourResetsAt: NOW + H, credits: credits(42.5) }),
+    acct('q', 'Team Quiet', 100, 40, 45, { fiveHourResetsAt: NOW + 3.2 * H }),
+    acct('r', 'Team Rest', 60, 100, 100, { credits: credits(200) })
+  ]
+  const html = renderPanel(snap(rows, 'p'), idle, NOW)
+  assert.match(html, /data-kind="paying"/)
+  assert.match(html, /Fable 优先 · 现在花用量额度/)
+  assert.match(top(html), /\|套餐额度都用完了，在花用量额度\|Team Pay 本月\|\$42\.50\|\/ \$200 · 16:20 Team Pay 恢复后换回\|/)
+  assert.match(html, /<span class="money">\$42\.50<\/span>/)
+})
+
+test('no account anywhere: nothing switches, and the first comeback is named', () => {
+  const rows = [acct('a', 'Team Alpha', 100, 40, 100, { fiveHourResetsAt: NOW + H }), acct('b', 'Team Beta', 99, 20, null, { fiveHourResetsAt: NOW + 3 * H })]
+  const html = renderPanel(snap(rows, 'a'), idle, NOW)
+  assert.match(html, /data-kind="none"/)
+  assert.match(html, /Fable 优先 · 每一级都没有号/)
+  assert.match(top(html), /\|没有能换的号\|最早 16:20 Team Alpha 恢复\|/)
+  assert.ok(!html.includes('class="dot"'), 'calm, not red')
+})
+
+test('only the current account can go on: it says what comes after its leave threshold', () => {
+  const rows = [acct('c', 'Team C', 10, 10, 96), acct('x', 'Claude Extended 5', 10, 5, null)]
+  const html = renderPanel(snap(rows, 'c'), idle, NOW)
+  assert.match(top(html), /\|只剩 Team C 还能用\|到切走线后改按 Opus 换\|/)
+})
+
+test('auto-switch off: the toggle shows it and the reason says suggestions only', () => {
+  const on = renderPanel(snap(team(), 'a'), idle, NOW)
+  assert.match(on, /<button class="auto" data-action="autoswitch" data-on="false" role="switch" aria-checked="true"[^>]*>自动换号 <span class="tg on"><\/span><\/button>/)
+  const off = renderPanel(snap(team(), 'a', { autoSwitch: false }), idle, NOW)
+  assert.match(off, /data-action="autoswitch" data-on="true" role="switch" aria-checked="false"/)
+  assert.match(top(off), /\|自动换号已关，只给建议 · Team Alpha 用到 5h 95% 再换\|/)
+})
+
+// ---- the footer --------------------------------------------------------------------------------
+
+test('recent switches: the last three, newest first, with their kind; chats continued are not default switches', () => {
+  const switches: SwitchRecord[] = [
+    { at: NOW - 70 * H, from: 'Team Old', to: 'Team Older', reason: 'x', kind: 'idle' },
+    { at: NOW - 21 * H, from: 'Team Delta', to: 'Team Epsilon', reason: '手动设为默认', kind: 'manual' },
+    { at: NOW - 17 * H, from: 'Team Epsilon', to: 'Team Gamma', reason: '5h 已用 95%', kind: 'must' },
+    { at: NOW - 95 * MIN, from: 'Team Gamma', to: 'Team Alpha', reason: '高出 30%', kind: 'idle' },
+    { at: NOW - 30 * MIN, from: 'Team Alpha', to: 'Team Alpha', reason: 'chat x: resumed', kind: 'continue' }
+  ]
+  const html = renderPanel(snap(team(), 'a', { switches }), idle, NOW)
+  const log = html.slice(html.indexOf('<div class="lg">'), html.indexOf('<div class="ft">'))
+  assert.deepEqual([...log.matchAll(/<span class="k (\w+)">/g)].map((m) => m[1]), ['idle', 'must', 'manual'])
+  assert.match(log, /<span class="t">13:45<\/span><span class="k idle">空闲时换<\/span><span class="w" title="高出 30%">Team Gamma → Team Alpha <i>高出 30%<\/i><\/span>/)
+  assert.match(log, /<span class="t">昨天 22:20<\/span><span class="k must">必须换<\/span>/)
+  assert.ok(!log.includes('resumed') && !log.includes('Team Older'))
+  assert.match(renderPanel(snap(team(), 'a'), idle, NOW), /<span class="none">还没换过号<\/span>/)
+  // A snapshot from before the history was kept still shows its last automatic switch.
+  const legacy = renderPanel(snap(team(), 'a', { lastFailover: { at: NOW - 2 * H, from: 'Team Beta', to: 'Team Alpha', reason: '5h 已用 99%' } }), idle, NOW)
+  assert.match(legacy, /<span class="k must">必须换<\/span><span class="w"[^>]*>Team Beta → Team Alpha/)
+})
+
+test('the footer says when it was updated, polling every minute, and opens the rules in plain words', () => {
+  let html = renderPanel(snap(team(), 'a', { fastPolling: true }), idle, NOW)
+  assert.match(html, /<span>15:18 更新 · 每分钟查一次<\/span><button class="lnk" data-action="rules" aria-expanded="false">换号规则<\/button>/)
+  assert.match(html, /<div class="more" id="rules">/)
   assert.match(html, /候选上限：5h &#60; 80%/)
   assert.match(html, /切走阈值：当前账号 5h 到 95%/)
-  assert.match(html, /切换门槛：其余时候，最优账号评分要比当前高 30% 才换/)
-  // Team a is current at 90%: over the candidate limit, under the leave threshold.
-  assert.match(html, /已超候选上限，继续用到 5h 95% 再切走/)
-  assert.match(html, /tag warn"[^>]*>超候选上限/)
+  assert.match(html, /换号模式「Fable 优先」：Fable → Opus → 用量付费/)
+  html = renderPanel(snap(team(), 'a'), { ...idle, rulesOpen: true }, NOW)
+  assert.match(html, /<div class="more open" id="rules">/)
 })
 
-test('English UI when the locale is not Chinese', () => {
-  setLang('en')
-  try {
-    const html = renderPanel(snapshot, idle, NOW)
-    assert.match(html, /Claude quota/)
-    assert.match(html, /✓ Current default/)
-    assert.match(html, /Suggest switching to <b>Extended 4<\/b>/)
-    assert.match(html, /How switching works/)
-    assert.match(html, /Candidate limit: only accounts under 80% of 5h/)
-    assert.ok(!/[\u4e00-\u9fff]/.test(html.replace(/5h 已用 90%/g, '').replace(/简体中文/g, '')), 'no Chinese text besides worker-made reasons and the language name')
-  } finally {
-    setLang('zh')
-  }
-})
+// ---- around the panel --------------------------------------------------------------------------
 
-const empty: Snapshot = { ...snapshot, rows: [], currentId: null }
+test('empty, error and failed-action message states', () => {
+  assert.match(renderPanel(null, { busy: true, message: null }, NOW), /正在读取额度/)
+  assert.match(renderPanel(snap(team(), 'a', { error: 'orca CLI failed' }), idle, NOW), /<div class="banner"><b>刷新失败<\/b> orca CLI failed<\/div>/)
+  assert.match(renderPanel(snap(team(), 'a'), { busy: false, message: 'boom' }, NOW), /出错了<\/b> boom/)
+  const busy = renderPanel(snap(team(), 'a', { refreshing: true }), idle, NOW)
+  assert.match(busy, /data-action="refresh"[^>]*disabled><svg class="spin"/)
+})
 
 test('first run: explains each missing piece with the exact next step', () => {
-  const unsupported = renderPanel({ ...empty, platform: 'linux' }, idle, NOW)
-  assert.match(unsupported, /暂时只支持 macOS/)
+  const empty = snap([], null)
+  assert.match(renderPanel({ ...empty, platform: 'linux' }, idle, NOW), /暂时只支持 macOS/)
   const none = renderPanel(empty, idle, NOW)
   assert.match(none, /先把 Claude 账号加进 Orca/)
   assert.match(none, /<code>orca account add --agent claude<\/code>/)
-  assert.match(none, /data-action="refresh"/)
-  const cliFailed = renderPanel({ ...empty, error: 'spawn orca ENOENT' }, idle, NOW)
-  assert.match(cliFailed, /没能列出你的 Claude 账号/)
-  const one = renderPanel({ ...snapshot, rows: [snapshot.rows[0]], currentId: 'b' }, idle, NOW)
-  assert.match(one, /只有一个账号/)
-  assert.match(one, /class="card/, 'one account still shows its card')
-  const expired = renderPanel(
-    {
-      ...snapshot,
-      rows: [snapshot.rows[0], { ...snapshot.rows[1], error: '登录已过期', errorKind: 'expired' as const, fiveHour: null, sevenDay: null }]
-    },
-    idle,
-    NOW
-  )
-  assert.match(expired, /需要重新登录: <b>Team &#60;Alpha&#62;<\/b>/)
+  assert.match(none, /<button class="btn" data-action="refresh">刷新<\/button>/)
+  assert.ok(!none.includes('data-action="autoswitch"'), 'no toggle before there is anything to switch')
+  assert.match(renderPanel({ ...empty, error: 'spawn orca ENOENT' }, idle, NOW), /没能列出你的 Claude 账号/)
+  // The guide counts from the real clock; the tile from the panel's.
+  const t = Date.now()
+  const lapsing = renderPanel(snap(team().map((r) => (r.id === 'b' ? { ...r, signInExpiresAt: t + 30 * H } : r)), 'a'), { ...idle, open: 'b' }, t)
+  assert.match(lapsing, /登录即将到期: <b>Team Beta<\/b>（30 小时后）/)
+  assert.match(tileOf(lapsing, 'b'), /<p>登录 30 小时后到期<\/p>/)
 })
 
-test('auto-switch toggle reflects the master switch, with a hint when off', () => {
-  const on = renderPanel(snapshot, idle, NOW)
-  assert.match(on, /class="toggle on" role="switch" aria-checked="true" data-action="autoswitch" data-on="false"/)
-  assert.ok(!on.includes('自动切换已关闭'))
-  const off = renderPanel({ ...snapshot, autoSwitch: false }, idle, NOW)
-  assert.match(off, /aria-checked="false" data-action="autoswitch" data-on="true"/)
-  assert.match(off, /自动切换已关闭：不会自动换号/)
-  assert.match(off, /data-action="select"/, 'set-as-default stays available')
+test('the system sign-in: the current tile says so, and a default outside the managed accounts is named', () => {
+  const twin = renderPanel(snap(team(), 'a', { currentIsSystem: true }), { ...idle, open: 'a' }, NOW)
+  assert.match(tileOf(twin, 'a'), /<p>Claude 用的是这个 team 的系统登录<\/p>/)
+  const outside = renderPanel(snap(team(), null, { currentIsSystem: true }), idle, NOW)
+  assert.match(top(outside), /\|Claude 用的是系统登录\|不在托管账号里 · 下一个 Team Gamma\|/)
+  assert.ok(!outside.includes('class="selbox"'))
 })
 
 test('first open: the welcome card, its toggle writes the same setting, Got it hides it', () => {
-  const first = { ...snapshot, autoSwitch: true, welcome: 'first' as const }
+  const first = snap(team(), 'a', { welcome: 'first' })
   let html = renderPanel(first, idle, NOW)
   assert.match(html, /欢迎使用 Claude Balancer/)
+  assert.match(html, /5 小时、7 天和 Fable 额度/)
   assert.match(html, /自动切换已开启<\/b>，会更改你的默认 Claude 账号/)
   assert.match(html, /在你点「知道了」之前，它不会动你的默认账号/)
   assert.match(html, /data-action="welcome-dismiss">知道了/)
-  // The card's switch is the same control as the header's: it turns the `autoSwitch` setting off.
+  assert.match(html, /换号规则和语言：右上角的齿轮/)
   const card = html.slice(html.indexOf('class="welcome'), html.indexOf('</section>', html.indexOf('class="welcome')))
   assert.match(card, /class="wl-tg on" role="switch" aria-checked="true" data-action="autoswitch" data-on="false"/)
-  // Every style shows it, in the same neutral look.
-  for (const style of ['party', 'bit', 'cockpit', 'race', 'quiet', 'mono'] as const) {
-    assert.match(renderPanel({ ...first, prefs: { style, language: 'auto', refreshMinutes: 10 } }, idle, NOW), /class="welcome is-on"/)
-  }
-  // Off: the card says so and drops the waiting line.
   html = renderPanel({ ...first, autoSwitch: false }, idle, NOW)
   assert.match(html, /自动切换已关闭<\/b>/)
   assert.ok(!/它不会动你的默认账号/.test(html))
-  // Dismissed (welcome null) or not yet loaded: no card.
   assert.ok(!/class="welcome/.test(renderPanel({ ...first, welcome: null }, idle, NOW)))
   assert.ok(!/class="welcome/.test(renderPanel({ ...first, rows: [], refreshedAt: null }, idle, NOW)))
-  // One account: the card carries the hint, and the separate note is not repeated.
-  html = renderPanel({ ...first, rows: [first.rows[0]], currentId: 'b' }, idle, NOW)
+  html = renderPanel({ ...first, rows: [first.rows[0]], currentId: first.rows[0].id }, idle, NOW)
   assert.match(html, /加了第二个账号后/)
-  assert.match(html, /现在只有一个账号/)
-  assert.ok(!/<h2>只有一个账号/.test(html))
-  setLang('en')
-  html = renderPanel(first, idle, NOW)
-  assert.match(html, /Auto-switch is on.<\/b> It will change your default Claude account/)
-  assert.match(html, />Got it</)
-  setLang('zh')
-})
-
-test('settings page offers Show the welcome again', () => {
-  assert.match(renderSettings({}), /data-action="welcome-show">重新显示欢迎页/)
-})
-
-// ---- Fable and the switch modes ------------------------------------------------------------------
-
-const fableRow = (id: string, team: string, fable: number | null, extra: Record<string, unknown> = {}) => ({
-  ...row(id, team, 0, 40),
-  modelQuotas: fable === null ? [] : [{ model: 'Fable', used: fable, resetsAt: NOW + 30 * H }],
-  credits: { enabled: false, usable: false, used: null, limit: null, currency: null },
-  ...extra
-})
-const credits = (used: number) => ({ enabled: true, usable: used < 200, used, limit: 200, currency: 'USD' })
-const fableSnap = (rows: Snapshot['rows'], currentId: string, mode: Mode = 'fable-opus-paid'): Snapshot => ({
-  ...snapshot,
-  rows,
-  currentId,
-  rules: { fiveHourSkip: 80, sevenDaySkip: 95, switchMarginPercent: 30, leaveFiveHour: 95, leaveSevenDay: 100, mode }
-})
-
-test('every card has a Fable line under 7d; a plan without Fable says it cannot use it and is not recommended', () => {
-  const data = fableSnap(
-    [
-      { ...fableRow('b', 'Claude Extended 2', 57), score: 1.04 },
-      { ...fableRow('a', 'Claude Extended 5', null), score: 0, skip: '不能用 Fable' }
-    ],
-    'a'
-  )
-  const html = renderPanel(data, idle, NOW)
-  const cardB = html.slice(html.indexOf('data-id="b"'), html.indexOf('</article>', html.indexOf('data-id="b"')))
-  assert.match(cardB, /7d<\/span>[\s\S]*?<span class="meter-label">Fable<\/span>[\s\S]*?<span class="meter-value">57% · /, 'Fable comes right after 7d')
-  assert.match(cardB, /★ 推荐/)
-  const cardA = html.slice(html.indexOf('data-id="a"'))
-  assert.match(cardA, /<span class="tag full"[^>]*>不能用 Fable<\/span>/)
-  assert.ok(!/超候选上限<\/span>/.test(cardA.slice(0, cardA.indexOf('</article>'))), 'says why, not just "over limit"')
-  assert.match(cardA, /<span class="meter-value">不能用<\/span>/)
-  assert.match(cardA, /不能用 Fable：套餐不含 Fable</)
-  assert.match(html, /现在用 <b>Extended 5<\/b>[^<]*<span class="muted">[^<]*· 不能用 Fable/)
-  assert.match(html, /建议换到 <b>Extended 2<\/b><span class="muted"> · 当前账号不能用 Fable/)
-  assert.match(html, /<p class="suggest mode good"><span class="dot good"><\/span><span>Fable 优先 · 现在按 Fable 换号<\/span>/)
-})
-
-/** The snapshot the worker would publish: rows ranked by the rules that apply right now. */
-const judged = (rows: AccountUsage[], currentId: string, mode: Mode = 'fable-opus-paid'): Snapshot =>
-  fableSnap(rank(rows, activeRules(rows, currentId, { ...DEFAULT_RULES, mode }), NOW), currentId, mode)
-
-test('mode 1 fallen back to Opus: the top line names the mode, the stage, why, and when Fable comes back', () => {
-  const html = renderPanel(judged([fableRow('x', 'Claude Extended 5', null), fableRow('y', 'Team Y', 100)], 'x'), idle, NOW)
-  assert.match(html, /<p class="suggest mode warn">[^]*?Fable 优先 · 现在按 Opus 换号：所有账号的 Fable 都用完了，最早 [^<；，]*\d\d:\d\d Team Y 恢复 Fable。</)
-  assert.ok(!html.includes('只剩当前账号'))
-  assert.ok(!/<span class="tag full"[^>]*>不能用 Fable/.test(html), 'no account is singled out: none can run Fable')
-  assert.ok(!html.includes('超候选上限</span>'))
-  // Cards keep their Fable line; the advice and score are the 5h/7d ones.
-  assert.match(html, /<span class="meter-label">Fable<\/span>[\s\S]*?<span class="meter-value">100% · /)
-  assert.match(html, /评分 2\.00 = 7d 剩余 60% ÷ 1天6小时/)
-  assert.ok(!html.includes('注意：'), 'no usage credits anywhere: no money warning')
+  assert.ok(!/<h2>只有一个账号/.test(html), 'the card carries the one-account hint')
   setLang('en')
   try {
-    const en = renderPanel(judged([fableRow('x', 'Claude Extended 5', null), fableRow('y', 'Team Y', 100)], 'x'), idle, NOW)
-    assert.match(en, /Fable first · switching by Opus: every account’s Fable is used up; Fable comes back first on Team Y, [^.<]*\d\d:\d\d\./)
+    html = renderPanel(first, idle, NOW)
+    assert.match(html, /Auto-switch is on.<\/b> It will change your default Claude account/)
+    assert.match(html, />Got it</)
   } finally {
     setLang('zh')
   }
 })
 
-test('mode 1 on Opus with usage credits on the default: warns that Fable there is charged by Anthropic', () => {
-  const out = [fableRow('e', 'Platform', 100, { credits: credits(120.5) }), fableRow('x', 'Claude Extended 5', null, { sevenDay: 30 })]
-  const html = renderPanel(judged(out, 'e'), idle, NOW)
-  assert.match(html, /现在按 Opus 换号：所有账号的 Fable 都用完了，最早 [^<；，]*\d\d:\d\d Platform 恢复 Fable。注意：Platform 开着用量额度，在它上面跑 Fable 会由 Anthropic 自动扣用量额度（本月 \$120\.50 \/ \$200），插件管不了。/)
-  assert.match(html, /<p class="suggest mode full">/, 'shown as an alert')
-  assert.match(html, /<span class="tag credits warn"[^>]*>用量额度付费 \$120\.50 \/ \$200<\/span>/)
-  assert.match(html, /在这里跑 Fable 会花用量额度（真钱）：本月 \$120\.50 \/ \$200/)
-  // From the account without credits, the one with credits is suggested by its 5h/7d, and says what Fable would cost there.
-  const better = [fableRow('e', 'Platform', 100, { credits: credits(120.5), sevenDay: 10 }), fableRow('x', 'Claude Extended 5', null, { sevenDay: 60 })]
-  const from = renderPanel(judged(better, 'x'), idle, NOW)
-  assert.match(from, /建议换到 <b>Platform<\/b><span class="muted"> · [^<]*先用掉不浪费；它开着用量额度，在它上面跑 Fable 会花真钱/)
-  assert.ok(!from.includes('注意：'), 'the default itself does not pay')
-  // Credits on but plan Fable left: the spend, nothing more.
-  const plain = renderPanel(judged([fableRow('p', 'Product', 0, { credits: credits(0) })], 'p'), idle, NOW)
-  assert.match(plain, /<span class="tag credits"[^>]*>用量额度 \$0 \/ \$200<\/span>/)
-  assert.ok(!plain.includes('注意：') && !plain.includes('tag credits warn'))
-})
-
-test('the paid stage says loudly that real money is being spent, by whom and how much', () => {
-  const spent = { fiveHour: 100 }
-  const rows = [
-    fableRow('p', 'Platform', 100, { ...spent, credits: credits(42.6) }),
-    fableRow('r', 'Research', 100, { ...spent, credits: credits(10) }),
-    fableRow('x', 'Claude Extended 5', null, spent)
-  ]
-  const html = renderPanel(judged(rows, 'p'), idle, NOW)
-  assert.match(html, /<p class="suggest mode full">[^]*?Fable 优先 · 正在花用量额度（真钱）：Platform，本月 \$42\.60 \/ \$200。所有账号的 Fable 都用完了；所有账号的 5h\/7d 都用完了，最早 [^<]*\d\d:\d\d [^<]*恢复 5h\/7d 额度。</)
-  assert.match(html, /<span class="tag credits warn"[^>]*>用量额度付费 \$42\.60 \/ \$200<\/span>/)
-  assert.match(html, /正在花用量额度（真钱）：本月 \$42\.60 \/ \$200/)
-  assert.ok(!html.includes('Fable 会花用量额度'), 'the line on top says it once')
-  assert.ok(!html.includes('建议换到'), 'no switching between paying accounts')
-  // Not paying yet: the account with credits is suggested for its money, and says it costs money.
-  const from = renderPanel(judged(rows, 'x'), idle, NOW)
-  assert.match(from, /Fable 优先 · 改用用量额度付费（真钱）。/)
-  assert.match(from, /建议换到 <b>Research<\/b><span class="muted"> · 当前账号[^<]*；它会花用量额度（真钱），本月还剩 \$190</)
-  // Mode 3 reads the same, without Fable.
-  const mode3 = renderPanel(judged(rows, 'p', 'opus-paid'), idle, NOW)
-  assert.match(mode3, /Opus 为主 · 正在花用量额度（真钱）：Platform，本月 \$42\.60 \/ \$200。所有账号的 5h\/7d 都用完了/)
-})
-
-test('with no stage left the panel says nothing switches, why, and when the first account comes back', () => {
-  const rows = [fableRow('a', 'Team A', 100, { fiveHour: 100 }), fableRow('b', 'Team B', null, { fiveHour: 99 })]
-  const html = renderPanel(judged(rows, 'a'), idle, NOW)
-  assert.match(html, /Fable 优先 · 没有能用的账号，不换号：所有账号的 Fable 都用完了；所有账号的 5h\/7d 都用完了；没有能付费的用量额度（没开或到了上限），最早 [^<]*\d\d:\d\d Team [AB] 恢复 (5h\/7d 额度|Fable)。/)
-  assert.ok(!html.includes('建议换到'))
-})
-
-test('while only the current account can run Fable, it keeps going and the panel says what comes next', () => {
-  const rows = [fableRow('c', 'Team C', 96), fableRow('x', 'Claude Extended 5', null, { sevenDay: 5 })]
-  const html = renderPanel(judged(rows, 'c'), idle, NOW)
-  assert.match(html, /Fable 优先 · 现在按 Fable 换号：只剩当前账号还能用，到切走阈值后改按 Opus 换号。/)
-  assert.ok(!html.includes('建议换到'))
-  assert.ok(!html.includes('只剩当前账号还能接着用'), 'said once')
-  assert.match(html, /Fable 已超候选上限，继续用到 Fable 100% 再切走/)
-})
-
-test('the rules explain the mode, the Fable score and the paid stage, in English too', () => {
-  const data = fableSnap([fableRow('b', 'B', 10)], 'b')
-  let html = renderPanel(data, idle, NOW)
-  assert.match(html, /换号模式「Fable 优先」：Fable → Opus → 用量付费/)
-  assert.match(html, /Fable 阶段里 Fable 周额度也这样算一个，取小的那个/)
-  assert.match(html, /用量付费阶段按本月剩下的用量额度排/)
+test('English throughout when the language is English', () => {
   setLang('en')
   try {
-    html = renderPanel(fableSnap([fableRow('b', 'B', 10), { ...fableRow('a', 'A', null), skip: 'cannot use Fable' }], 'b'), idle, NOW)
-    assert.match(html, />Cannot use Fable</)
-    assert.match(html, /the smaller counts/)
-    assert.match(html, /Mode “Fable first”: Fable → Opus → usage credits/)
+    const switches: SwitchRecord[] = [{ at: NOW - 95 * MIN, from: 'Team Gamma', to: 'Team Alpha', reason: 'scores 30% higher', kind: 'idle' }]
+    const html = renderPanel(snap(team(), 'a', { switches, waiting: { toId: 'b', to: 'Team Beta', since: NOW - 23 * MIN } }), { ...idle, open: 'd' }, NOW)
+    assert.match(html, /Claude quota/)
+    assert.match(html, />Auto-switch <span class="tg on">/)
+    assert.match(html, /Fable first · switching by Fable/)
+    assert.match(html, /Team Beta fits better: switching once chats are idle/)
+    assert.match(html, />Switch now</)
+    assert.match(html, /Bars = left · 5h \/ 7d \/ Fable/)
+    assert.match(html, /<span class="acc">in use<\/span>/)
+    assert.match(html, /<span class="tags">next<\/span>/)
+    assert.match(html, /<span class="rs">tmrw<\/span><span class="rl">tmrw 11:20<\/span>/)
+    assert.match(html, />no Fable</)
+    assert.match(html, /Usage credits on: <span class="money">\$12<\/span> \/ \$100 this month/)
+    assert.match(html, />Set as default</)
+    assert.match(html, /Recent switches/)
+    assert.match(html, /<span class="k idle">when idle<\/span>/)
+    assert.match(html, /How switching works/)
+    assert.ok(!/[一-鿿]/.test(html.replace(/简体中文/g, '')), 'no Chinese text')
   } finally {
     setLang('zh')
   }
 })
 
-test('settings page: the switch mode is one radio group, one line per mode with its order', () => {
+test('one look: Orca theme colours, light and dark, no style left over, motion that can be turned off', () => {
+  const css = panelCss()
+  assert.ok(!/party|cockpit|race|sk-/.test(css))
+  assert.match(css, /background:var\(--orca-background\); color:var\(--orca-foreground\)/)
+  assert.match(css, /html\.dark \{\n  --bar:#6f98ff;/)
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/)
+  assert.match(css, /\.vbar > b \{[^}]*transform-origin:center bottom/)
+  // An old panel style in the snapshot or the settings changes nothing.
+  const data = snap(team(), 'a')
+  const old = { ...data, prefs: { style: 'race', language: 'auto', refreshMinutes: 10 } } as unknown as Snapshot
+  assert.equal(renderPanel(old, idle, NOW), renderPanel(data, idle, NOW))
+  assert.deepEqual(normalizePrefs({ panelStyle: 'cockpit', language: 'xx' } as never), { language: 'auto' })
+  assert.deepEqual(normalizePrefs({ language: 'zh' }), { language: 'zh' })
+  assert.equal(effectiveLang('auto', 'zh-CN'), 'zh')
+  assert.equal(effectiveLang('auto', 'de-DE'), 'en')
+  assert.equal(effectiveLang('en', 'zh-CN'), 'en')
+})
+
+test('time words: short resets for narrow tiles, past times for the switch log', () => {
+  assert.equal(shortWhen(NOW + 2 * H, NOW), '17:20')
+  assert.equal(shortWhen(NOW + 20 * H, NOW), '明天')
+  assert.equal(shortWhen(NOW + 50 * H, NOW), '周日')
+  assert.equal(shortWhen(null, NOW), '—')
+  assert.equal(tileWhen(NOW + 20 * H, NOW), '明天 11:20')
+  assert.equal(tileWhen(NOW + 50 * H, NOW), '周日 17:20')
+  assert.equal(pastWhen(NOW - H, NOW), '14:20')
+  assert.equal(pastWhen(NOW - 20 * H, NOW), '昨天 19:20')
+  assert.equal(pastWhen(NOW - 60 * H, NOW), '周三 03:20')
+  assert.equal(pastWhen(NOW - 10 * 24 * H, NOW), '11/24')
+})
+
+// ---- the settings page -------------------------------------------------------------------------
+
+test('settings page: mode, switching, stuck sessions, thresholds, refresh, language; no Appearance', () => {
   const html = renderSettings({})
-  assert.match(html, /<h2>换号模式<\/h2><div class="modes" role="radiogroup" aria-label="换号模式">/)
+  const sections = [...html.matchAll(/<h2>([^<]+)<\/h2>/g)].map((m) => m[1])
+  assert.deepEqual(sections, ['换号模式', '自动换号', '停在上限的会话', '什么时候换', '自动刷新', '语言'])
+  assert.ok(!/外观|面板样式|data-action="style"|Appearance/.test(html))
+  assert.match(html, /<button class="back" data-action="back" aria-label="返回">/)
+  assert.match(html, /data-action="welcome-show">重新显示欢迎页/)
+  assert.match(SETTINGS_CSS, /--orca-background/)
+})
+
+test('settings page: the switch mode is one radio group, one line per mode with its order and meaning', () => {
+  const html = renderSettings({})
+  assert.match(html, /<div role="radiogroup" aria-label="换号模式">/)
   assert.equal((html.match(/data-action="mode"/g) ?? []).length, 3)
-  const chain = (mode: string) => {
+  const text = (mode: string) => {
     const at = html.indexOf(`data-mode="${mode}"`)
     return html.slice(html.indexOf('>', at) + 1, html.indexOf('</button>', at)).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
   }
-  assert.equal(chain('fable-opus-paid'), 'Fable 优先 默认 Fable → Opus → $ 用量付费')
-  assert.equal(chain('fable-paid-opus'), '坚持 Fable Fable → $ 用量付费 → Opus')
-  assert.equal(chain('opus-paid'), 'Opus 为主 Opus → $ 用量付费')
-  assert.match(html, /class="mode on" role="radio" aria-checked="true" data-action="mode" data-mode="fable-opus-paid"/, 'mode 1 by default')
-  assert.match(renderSettings({}, undefined, 'opus-paid'), /class="mode on" role="radio" aria-checked="true" data-action="mode" data-mode="opus-paid"/)
-  assert.equal((renderSettings({}, undefined, 'opus-paid').match(/class="mode on"/g) ?? []).length, 1)
-  assert.match(html, /「换号模式」只在这里/)
-  assert.ok(!html.includes('data-action="fable"') && !html.includes('要用 Fable'), 'the old toggle is gone')
+  assert.equal(text('fable-opus-paid'), 'Fable 优先 Fable → Opus → 用量付费 Fable 用完了先退到 Opus，Opus 也没了才花钱 默认')
+  assert.equal(text('fable-paid-opus'), '坚持 Fable Fable → 用量付费 → Opus 宁可花用量额度也要 Fable，最后才退到 Opus')
+  assert.equal(text('opus-paid'), 'Opus 为主 Opus → 用量付费 不看 Fable，只按 5h / 7d 换')
+  assert.match(html, /<span class="pay">用量付费<\/span>/)
+  assert.match(html, /class="rad on" role="radio" aria-checked="true" data-action="mode" data-mode="fable-opus-paid"/)
+  const three = renderSettings({}, 'opus-paid')
+  assert.match(three, /class="rad on" role="radio" aria-checked="true" data-action="mode" data-mode="opus-paid"/)
+  assert.equal((three.match(/class="rad on"/g) ?? []).length, 1)
+})
+
+test('settings page: the switches write their settings; the stuck-session switch keeps its 1.3.13 wording', () => {
+  const html = renderSettings({ autoSelect: false })
+  assert.match(html, /<b>自动换号<\/b><span class="d">总开关；关掉后只给建议，不会自己换<\/span><\/span><button class="tgb" data-action="setting" data-key="autoSwitch" data-value="false" role="switch" aria-checked="true"/)
+  assert.match(html, /data-key="autoFailover" data-value="false" role="switch" aria-checked="true"/)
+  assert.match(html, /data-key="autoSelect" data-value="true" role="switch" aria-checked="false"/)
+  assert.match(html, /<b>停在上限的会话换到新默认号接着跑<\/b><span class="d">会结束停在上限的会话进程，并替你发「继续」。靠的是 Orca 的内部行为，Orca 升级后可能失效；会话里没跑完的后台命令会丢，派 worker 的 bot 会收到一条「worker 退出」提醒。<\/span>/)
+  assert.match(html, /data-action="continue-stuck" data-on="true" role="switch" aria-checked="false"/)
+  assert.match(renderSettings({}, 'fable-opus-paid', true), /data-action="continue-stuck" data-on="false" role="switch" aria-checked="true"/)
+  setLang('en')
+  try {
+    assert.match(renderSettings({}), /<b>Continue stuck sessions on the new default<\/b><span class="d">Ends the process of a session stuck at the limit and sends it “Continue” for you\./)
+  } finally {
+    setLang('zh')
+  }
+})
+
+test('settings page: thresholds fold away behind one line; refresh and language are one choice each', () => {
+  const closed = renderSettings({ leaveFiveHour: 90 })
+  assert.match(closed, /<button class="exp" data-action="thresholds" aria-expanded="false" aria-controls="thBox">/)
+  assert.match(closed, /<div class="more" id="thBox">/)
+  assert.match(closed, /data-setting="leaveFiveHour" min="1" max="100" step="1" value="90"/)
+  assert.equal((closed.match(/data-setting=/g) ?? []).length, 5)
+  assert.match(closed, /「换号模式」只在这里/)
+  assert.match(renderSettings({}, 'fable-opus-paid', false, { thresholdsOpen: true }), /<div class="more open" id="thBox">/)
+  const refresh = renderSettings({ refreshMinutes: 15 })
+  assert.deepEqual([...refresh.matchAll(/data-minutes="(\d+)"/g)].map((m) => Number(m[1])), [0, 1, 5, 10, 15, 30])
+  assert.match(refresh, /class="on" role="radio" aria-checked="true" data-action="interval" data-minutes="15"/)
+  const lang = renderSettings({ language: 'en' })
+  assert.equal((lang.match(/aria-checked="true" data-action="lang"/g) ?? []).length, 1)
+  assert.match(lang, /aria-checked="true" data-action="lang" data-lang="en">English/)
 })

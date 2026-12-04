@@ -10,7 +10,7 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
 
 ## What it does
 
-- **Quota panel and status bar.** One card per account, with a ring for the share of the week left and coloured 5h / 7d bars: green under 50% used, amber 50–80%, red above 80%. The status bar shows the current default; hover it for every account.
+- **Quota panel and status bar.** One tile per account, with three bars for what is left of its 5h, 7d and Fable quota: the longer, the better. A bar turns amber below 15% left. The status bar shows the current default and what it has left; hover it for every account.
 - **Picks the freest account.** Score = share of the 7-day quota left ÷ hours until it resets, so quota that is about to reset gets used first.
 - **Switch modes for Fable, Opus and usage credits.** The plugin cannot see which model a session runs, so on the settings page you pick the order to go through. It uses the first stage that still has an account, falls back one stage at a time, and goes back as soon as an earlier stage has an account again:
 
@@ -22,7 +22,7 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
 
   - *Fable stage:* only accounts with Fable left on their own plan (some plans have none), under the candidate limits. The score is the smaller of the 7d rate and the same rate for Fable. The current account is left when its Fable reaches the 7d leave threshold or its plan has no Fable.
   - *Opus stage:* Fable does not count; the 5h/7d candidate limits, score and leave thresholds.
-  - *Usage credits stage (real money):* only accounts whose usage credits can pay (on, under the monthly limit, not blocked), the most money left this month first. The current account stays while it can pay; paying accounts are not swapped for one another. The panel says in red that it is paying, with the account and this month's spend.
+  - *Usage credits stage (real money):* only accounts whose usage credits can pay (on, under the monthly limit, not blocked), the most money left this month first. The current account stays while it can pay; paying accounts are not swapped for one another. The panel says that it is paying, with the account and this month's spend in the money colour.
   - *Going back:* from paying to plan quota at once; from Opus to Fable at once when the current account cannot run Fable, otherwise by the switch gap. When no stage has an account, nothing switches, and the panel says why and which account comes back first.
   - In Fable first's Opus stage, Fable sessions on a default account with usage credits on are charged by Anthropic on its own; the panel warns about it, as the plugin cannot stop it.
   - Updating from 1.3.8: “Sessions use Fable” off becomes Opus first; on (or never set) becomes Fable first.
@@ -33,7 +33,7 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
 - **Auto-switch master toggle.** One switch at the top of the panel (also in Settings and the command palette) turns all automatic switching off. The plugin then only suggests, and **Set as default** is one click away.
 - **Notifications** when it switches, and when a waiting Claude session's account is out of 5-hour quota (with how to carry on with another account).
 - **Continue stuck sessions on the new default** (off by default): ends the process of a Chat or worker stuck at an old account's limit and sends it “Continue”, so Orca resumes it on the default. See [below](#continue-stuck-sessions-on-the-new-default-off-by-default) for exactly when it acts and what it costs.
-- **Seven panel styles** and a **language switch** (Auto, English, 简体中文); light and dark themes.
+- **One look that follows Orca:** its light and dark theme, and a **language switch** (Auto, English, 简体中文).
 - **Refreshes when you open the panel** (if the data is over a minute old), and on a timer you choose: off, 1, 5, 10 or 30 minutes.
 
 ![Narrow sidebar and the three rules](assets/screenshot-2.png)
@@ -47,7 +47,7 @@ After a switch, an open chat may show this:
 Each Claude team is its own organization. When the default account changes, Orca moves every open chat to the new account on its next message. Claude may only reuse its earlier thinking in the organization that wrote it ([Anthropic's rule](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)), and the prompt cache is kept per organization too, so the chat has to reread the whole session on the new account. That rereading costs quota, which is what the plugin is meant to save. The message comes from Anthropic; no setting turns it off, and the plugin cannot hide it. What the plugin can do is switch less, and at the cheapest moment:
 
 - **Switches that cannot wait still happen at once:** the current account reaches its leave threshold or is locked, it cannot run Fable in the Fable stage, or paying with usage credits can stop because plan quota is back.
-- **Switches that can wait, wait for idle chats.** When the current account still has quota and another one only scores better by the switch gap, the plugin switches once every Claude session on this computer has been quiet for an hour. The prompt cache lasts an hour, so after that a chat rereads wherever it goes on, and the switch costs nothing extra. Until then the panel says, for example, “Team Beta fits better; switching once chats are idle for an hour, so ongoing chats need not reread”, and checks again at each refresh.
+- **Switches that can wait, wait for idle chats.** When the current account still has quota and another one only scores better by the switch gap, the plugin switches once every Claude session on this computer has been quiet for an hour. The prompt cache lasts an hour, so after that a chat rereads wherever it goes on, and the switch costs nothing extra. Until then the panel says, for example, “Team Beta fits better: switching once chats are idle”, how long it has waited, and offers **Switch now**; it checks again at each refresh.
 - **How it tells chats are quiet.** Orca tells the plugin each time a Claude session works, stops or finishes: Chats, orchestration workers and `claude` run in an Orca terminal. Before switching, the plugin also asks Orca whether any of them is working. And when the default account's 5h or 7d usage went up since the last refresh, something is using it. Right after the plugin starts (Orca restarted, the plugin updated) it cannot know the hour before, so that counts as busy. Claude run outside Orca (another terminal app, an editor) is not seen.
 - **Set as default** and **Pick the freest account now** still switch at once.
 - **Every switch is kept** so you can see how often it happens: the last 50 (time, from, to, reason, and whether it was `must`, `idle` or `manual`) under `switches` in the plugin's `storage.json`, and a `switch […]` line in `orca plugin logs`.
@@ -77,33 +77,37 @@ Sign-in tokens are used only in memory, only to call Anthropic's usage endpoint.
 
 1. Open the **Claude Quota** panel in the right sidebar (gauge icon). If something is missing (no managed accounts, only one account, an expired sign-in), the panel says what to do next.
 2. The first time, a **welcome card** sits at the top: what the plugin does, where the panel and settings are, and a clear note that **auto-switch is on and will change your default Claude account**, with its toggle right on the card (the same setting as the toggle in the header). Until you press **Got it**, the plugin never changes your default account on its own; after that, auto-switch works if it is on. The card does not come back after a restart or an update; **Settings → Show the welcome again** brings it back.
-3. Check the cards. The status bar now shows the current default account.
+3. Check the tiles. The status bar now shows the current default account and what it has left.
 
-<img src="assets/styles/welcome-en.png" width="300" alt="The welcome card above the quota panel: three sentences on what the plugin does, an amber row saying auto-switch is on with its toggle, and a Got it button">
+<img src="assets/readme/welcome-en.png" width="300" alt="The welcome card above the quota panel: three sentences on what the plugin does, an amber row saying auto-switch is on with its toggle, and a Got it button">
 
 People updating from 1.1 or older do not see the card: their auto-switch keeps working as before.
 
-## Styles
+## The panel
 
-Pick a look from the gear in the panel header → **Settings → Appearance**. Every style shows the same data and every control (auto-switch, refresh, set as default, how switching works), works in narrow and wide sidebars, and follows Orca's light and dark themes. **Classic** is the default.
+<img src="assets/readme/panel-en.png" width="720" alt="Three sidebar panels side by side: light, dark, and waiting for idle chats with one tile opened to its resets, usage credits and a Set as default button">
 
-| Classic | The Party (RPG) | 8-Bit | Cockpit (sci-fi) | Grand Prix (racing) | Quiet | Mono Line |
-| --- | --- | --- | --- | --- | --- | --- |
-| <img src="assets/styles/classic.png" width="150" alt="Classic"> | <img src="assets/styles/party.png" width="150" alt="The Party (RPG)"> | <img src="assets/styles/bit.png" width="150" alt="8-Bit"> | <img src="assets/styles/cockpit.png" width="150" alt="Cockpit (sci-fi)"> | <img src="assets/styles/race.png" width="150" alt="Grand Prix (racing)"> | <img src="assets/styles/quiet.png" width="150" alt="Quiet"> | <img src="assets/styles/mono.png" width="150" alt="Mono Line"> |
+- **On top, three lines:** the switch mode and the stage it switches by (click it for the settings), then what is going on and why. Seven states: normal (the next account, and until when the current one goes on), about to switch, just switched, waiting for idle chats (with **Switch now**), down to Opus, paying with usage credits, and no account to switch to.
+- **One tile per account**, in a fixed order by name. Each has three bars for what is left of 5h, 7d and Fable, with the number under each and, under that, when it resets. A bar turns amber below 15% left; a used-up window shows in bold when it comes back. A plan without Fable shows a hatched bar and “no Fable”. The current default has a blue frame and “in use”; the next account says “next”; an account with usage credits on shows this month's spend.
+- **Click a tile** for its full reset times, usage credits, why it is or is not picked, and **Set as default**.
+- **At the bottom:** the last three switches (when, from and to, why, and whether it had to, waited for idle chats or was by hand), when the numbers were read, and **How switching works**.
+- In a wide sidebar the tiles go four to a row and the switches sit beside the three lines. Colours come from Orca's theme; the bar blue, the amber and the money colour are the plugin's own, in a light and a dark shade. Movement (the frame sliding to the new default, bars and numbers easing to new values, tiles opening) is off when the system asks for reduced motion.
 
 ## Settings
 
 The gear in the panel header opens a settings page with six sections. Apart from the switch mode and **Stuck sessions**, they are the same settings as Orca → Settings → Plugins → Claude Balancer, kept in sync both ways.
 
-<img src="assets/styles/settings-en.png" width="300" alt="The settings page: Appearance tiles, Language, Refresh and Switching">
+<img src="assets/readme/settings-en.png" width="300" alt="The settings page: switch mode, the auto-switch toggles, stuck sessions, the thresholds, refresh interval and language">
 
-- **Appearance:** the panel style (default Classic).
-- **Show the welcome again** (a link at the bottom) brings back the first-open card.
-- **Language:** Auto (follows Orca), English or 简体中文, for the panel, the status bar and notifications. Command palette titles are fixed in the plugin manifest, so they stay bilingual.
-- **Refresh:** off (manual only), 1, 5, 10 (default) or 30 minutes. Very short intervals can hit Anthropic's rate limit; near the leave threshold the current account is still checked every minute, whatever this is set to. Opening the panel also refreshes when the data is more than a minute old.
 - **Switch mode:** one line per mode with its order (Fable first, Stick to Fable, Opus first; see above). Only on this page.
+- **Switching:** the auto-switch master toggle, leaving at once when the current account runs out, and switching when another account is clearly better.
 - **Stuck sessions:** **Continue stuck sessions on the new default**, off by default (see [below](#continue-stuck-sessions-on-the-new-default-off-by-default)). Only on this page.
-- **Switching:**
+- **When to switch:** the leave thresholds, candidate limits and switch gap, folded away behind one line.
+- **Refresh:** off (manual only), 1, 5, 10 (default) or 30 minutes. Very short intervals can hit Anthropic's rate limit; near the leave threshold the current account is still checked every minute, whatever this is set to. Opening the panel also refreshes when the data is more than a minute old.
+- **Language:** Auto (follows Orca), English or 简体中文, for the panel, the status bar and notifications. Command palette titles are fixed in the plugin manifest, so they stay bilingual.
+- **Show the welcome again** (a link at the bottom) brings back the first-open card.
+
+All the settings and their defaults:
 
 | Setting | Default |
 | --- | --- |
@@ -116,6 +120,8 @@ The gear in the panel header opens a settings page with six sections. Apart from
 | Notify when a waiting Claude session is out of quota (Orca Settings only) | on |
 | Switch mode (this settings page only) | Fable first |
 | Continue stuck sessions on the new default (this settings page only) | off |
+
+Orca's own settings list still shows **Panel style** from earlier versions. Since 1.3.14 the panel has one look, and that setting does nothing.
 
 The plugin cannot see which model a session runs (Orca's plugin API does not say, and each Chat or agent picks its own), so the **switch mode** is yours to set. It and the stuck-sessions switch are kept in the plugin's own storage rather than in Orca's settings.
 
@@ -155,7 +161,7 @@ In tests on Orca 1.4.287, a Chat restarted with its conversation intact about 3 
 - If a Claude Code update stops taking one of the options the plugin passes (`--safe-mode`, `--strict-mcp-config`, `--no-session-persistence`, `--tools ""`, `--no-chrome`), the plugin leaves that option out and tries again, down to `claude -p /usage --output-format json`, and logs what it dropped. Without those options the run can load your hooks, plugins and MCP servers and can leave a transcript; it still runs in the empty temporary directory, never in a project.
 - When a renewal does not take, the plugin first asks Anthropic's API something that needs no sign-in. No reply, or an HTTP 403 without Anthropic's request id, means the network is not up yet (just after a wake, a VPN still reconnecting): the plugin makes no model call, logs `network not ready` and tries `/usage` again in a minute; after ten such tries in a row, every ten minutes.
 - If an account's quota stays unreadable for 30 minutes because its sign-in is not getting renewed, you get one notification naming the accounts and the reason (again after 6 hours if it lasts). The last 100 renewal outcomes are kept under `renewals` in the plugin's `storage.json` (in Orca's `plugins-data/dayinji.claude-balancer/` folder): time, account, result, method, reason; never a token.
-- Anthropic's usage endpoint rate-limits bursts (HTTP 429). The plugin retries, backs off, and keeps the last good numbers for up to an hour, marked “old data”.
+- Anthropic's usage endpoint rate-limits bursts (HTTP 429). The plugin retries, backs off, and keeps the last good numbers for up to an hour, marked “old”.
 
 ## Privacy
 

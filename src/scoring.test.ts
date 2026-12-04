@@ -519,12 +519,12 @@ test('the status bar tooltip carries Fable for eight long names within 256 chara
   const rows = names.map((team, i) => ({ ...fab(`id${i}`, i === 3 ? null : 100, { fiveHour: 100 }, 100), team }))
   const tooltip = compactTooltip(rows, 'id1', DEFAULT_RULES, NOW, '切走5h≥95% · 门槛30%\n更新 18:50 · 点击刷新')
   assert.ok(tooltip.length <= 256, `${tooltip.length}`)
-  assert.match(tooltip, /^5h\/7d\/Fable %/)
-  assert.match(tooltip, /●Studio Systems 100\/100\/100✕/)
-  assert.match(tooltip, /·Extended 5 100\/100\/无✕/)
+  assert.match(tooltip, /^剩余 5h\/7d\/Fable %/)
+  assert.match(tooltip, /●Studio Systems 0\/0\/0✕/)
+  assert.match(tooltip, /·Extended 5 0\/0\/无✕/)
   assert.match(tooltip, /\n更新 18:50 · 点击刷新$/, 'the update line stays; the rules line gives way')
-  // Longest names (16) with every number at 100 cannot fit: the footer goes first, then it is cut.
-  const long = rows.map((r, i) => ({ ...r, team: `Sixteen chars ${i}x` }))
+  // Longest names (16) with everything left (100) cannot fit: the footer goes first, then it is cut.
+  const long = rows.map((r, i) => ({ ...r, team: `Sixteen chars ${i}x`, fiveHour: 0, sevenDay: 0, modelQuotas: r.modelQuotas?.map((q) => ({ ...q, used: 0 })) }))
   const longest = compactTooltip(long, 'id1', DEFAULT_RULES, NOW, '切走5h≥95% · 门槛30%\n更新 18:50 · 点击刷新')
   assert.ok(longest.length <= 256 && !longest.includes('更新'), longest)
   assert.ok(!compactTooltip(rows, 'id1', MODE3, NOW, '').includes('Fable'))

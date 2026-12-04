@@ -68,8 +68,14 @@ test('refresh auto-selects a clearly better account once every chat is idle, and
   assert.equal(snapshot.currentId, 'b')
   assert.equal(snapshot.rows[0].id, 'b')
   const bar = worker.host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
-  assert.match(bar.text, /Team b · 5h 5% · 7d 30%/)
-  assert.match(bar.tooltip, /Team a/)
+  // Just switched: the status bar says so for a few minutes, then shows what is left again.
+  assert.equal(bar.text, 'Team b · 刚换号')
+  assert.equal((bar as { tone?: string }).tone, 'accent')
+  assert.match(bar.tooltip, /^剩余 5h\/7d\/Fable %/)
+  assert.match(bar.tooltip, /\n●Team b 95\/70\/—\n/)
+  assert.match(bar.tooltip, /\n·Team a 10\/50\/—✕\n/)
+  await later(72 * MIN, () => w.request('usage.refresh'))
+  assert.equal((worker.host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Team b · 剩 5h 95% · 7d 70%')
   assert.ok(worker.logs.every((line) => !/Bearer|accessToken/.test(line)))
   assert.deepEqual(worker.refusals, [])
 })
@@ -107,7 +113,8 @@ test('just started counts as busy: a switch that can wait waits an hour, and the
   assert.equal(snapshot.waiting?.to, 'Team b')
   assert.equal(snapshot.waiting?.toId, 'b')
   assert.ok(w.logs.some((line) => /^auto-select: Team a -> Team b waits until every Claude session has been idle 60 min \(.*; last activity 0 min ago: plugin start\)$/.test(line)))
-  assert.match(lastBar(w).tooltip, /\nTeam b 更合适，等聊天都空闲 1 小时后再换，免得正在进行的聊天重读一遍\n/)
+  assert.match(lastBar(w).tooltip, /\nTeam b 更合适，等聊天空闲再换\n/)
+  assert.equal(lastBar(w).text, 'Team a · 空闲后换 Team b')
   snapshot = await later(59 * MIN, () => w.request('usage.refresh'))
   assert.deepEqual(selected, [], '59 minutes is not an hour')
   const since = snapshot.waiting?.since
@@ -461,15 +468,16 @@ test('the panel locale switches worker text to English', async () => {
   await worker.request('locale.set', { locale: 'zh-CN' })
 })
 
-test('style, language and refresh interval persist in settings and reach the snapshot', async () => {
+test('language and refresh interval persist in settings and reach the snapshot; an old panel style is ignored', async () => {
   fakeBackend({ a: { fiveHour: 10 }, b: {} }, 'a')
-  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false } }) })
-  let snap = await worker.request('prefs.set', { style: 'race', language: 'en', refreshMinutes: 0 })
+  // A style chosen before 1.3.14 stays in the settings, untouched; nothing reads it any more.
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false, panelStyle: 'race' } }) })
+  let snap = await worker.request('prefs.set', { language: 'en', refreshMinutes: 0 })
   const settings = worker.host.data().settings
   assert.equal(settings.panelStyle, 'race')
   assert.equal(settings.language, 'en')
   assert.equal(settings.refreshMinutes, 0)
-  assert.deepEqual(snap.prefs, { style: 'race', language: 'en', refreshMinutes: 0 })
+  assert.deepEqual(snap.prefs, { language: 'en', refreshMinutes: 0 })
   // English wins over Orca's Chinese locale while the setting is English...
   await worker.request('locale.set', { locale: 'zh-CN' })
   assert.equal(await worker.command('claude-balancer.autoSwitchOn'), 'Auto-switch is on')
@@ -478,8 +486,8 @@ test('style, language and refresh interval persist in settings and reach the sna
   assert.equal(snap.prefs?.language, 'auto')
   assert.equal(await worker.command('claude-balancer.autoSwitchOn'), '自动切换已开启')
   // Unknown values are ignored rather than stored.
-  await worker.request('prefs.set', { style: 'nope', refreshMinutes: 7 })
-  assert.equal(worker.host.data().settings.panelStyle, 'classic')
+  await worker.request('prefs.set', { language: 'fr', refreshMinutes: 7 })
+  assert.equal(worker.host.data().settings.language, 'auto')
   assert.equal(worker.host.data().settings.refreshMinutes, 0)
 })
 
@@ -649,10 +657,10 @@ test('mode 1 by default: moves off an account whose plan has no Fable at once, a
   assert.equal(snapshot.lastFailover?.reason, '不能用 Fable（套餐不含 Fable）')
   assert.match(snapshot.lastDecision ?? '', /Team ext5 不能用 Fable（套餐不含 Fable），已自动切到 Team ext2$/)
   const bar = lastBar(worker)
-  assert.match(bar.text, /Team ext2 · 5h 0% · 7d 49% · Fable 57%/)
-  assert.equal(bar.tone, 'neutral')
-  assert.match(bar.tooltip, /5h\/7d\/Fable %/)
-  assert.match(bar.tooltip, /\nFable 优先 · 现在按 Fable 换号\n/)
+  assert.equal(bar.text, 'Team ext2 · 刚换号')
+  assert.equal(bar.tone, 'accent')
+  assert.match(bar.tooltip, /^剩余 5h\/7d\/Fable %/)
+  assert.match(bar.tooltip, /\nFable 优先 · 现在按 Fable 换\n\d\d:\d\d 换到了 Team ext2\n/)
   const notes = worker.host.callsOf('notifications.show') as { title: string; body: string }[]
   assert.ok(notes.some((n) => /不能用 Fable/.test(n.body)))
   assert.equal(snapshot.rules?.mode, 'fable-opus-paid')
@@ -710,9 +718,15 @@ test('mode 1 with no Fable anywhere and no usage credits: 5h at 95% still moves 
   assert.equal(snapshot.lastFailover?.reason, '5h 已用 95%（切走阈值 95%）')
   assert.ok(worker.logs.some((line) => line === 'stage: start -> opus (mode fable-opus-paid)'))
   const bar = lastBar(worker)
-  assert.match(bar.text, /Team ext2 · 5h 0% · 7d 30% · Fable 都用完了/)
-  assert.equal(bar.tone, 'warning')
-  assert.match(bar.tooltip, /\nFable 优先 · 现在按 Opus 换号：所有账号的 Fable 都用完了，最早 [^\n]*Team ext[12] 恢复 Fable。\n/)
+  assert.equal(bar.text, 'Team ext2 · 刚换号')
+  assert.match(bar.tooltip, /\nFable 优先 · 现在按 Opus 换\n/)
+  // Past the few minutes of "just switched": what is left, and that switching is down to Opus.
+  const later11 = await later(11 * MIN, () => worker!.request('usage.refresh'))
+  assert.equal(later11.currentId, 'ext2')
+  const calm = lastBar(worker)
+  assert.equal(calm.text, 'Team ext2 · 剩 5h 100% · 7d 70% · Opus 档')
+  assert.equal(calm.tone, 'warning')
+  assert.match(calm.tooltip, /\nFable 优先 · 现在按 Opus 换\nFable 都用完了，先按 Opus 换\n/)
 })
 
 test('mode 1 on the Opus stage balances by 5h/7d and never moves for usage credits', async () => {
@@ -743,9 +757,9 @@ test('on the Opus stage, a default with usage credits on warns that Fable would 
   await worker.request('usage.refresh')
   assert.deepEqual(selected, [], 'paying is no reason to leave, and ext1 is no better by 5h/7d')
   const bar = lastBar(worker)
-  assert.match(bar.text, /Team platform · 5h 0% · 7d 20% · Fable 会花用量额度/)
+  assert.equal(bar.text, 'Team platform · 剩 5h 100% · 7d 80% · Opus 档 · Fable 花用量额度')
   assert.equal(bar.tone, 'warning')
-  assert.match(bar.tooltip, /●Team platform 0\/20\/100\$/)
+  assert.match(bar.tooltip, /●Team platform 100\/80\/0\$/)
 })
 
 test('mode 1 pays with usage credits only once 5h/7d are used up, says so, and goes back to plan quota at once', async () => {
@@ -762,9 +776,9 @@ test('mode 1 pays with usage credits only once 5h/7d are used up, says so, and g
   const notes = worker.host.callsOf('notifications.show') as { title: string }[]
   assert.ok(notes.some((n) => n.title === 'Claude 默认账号已切到 Team pay（用量付费，花真钱）'))
   let bar = lastBar(worker)
-  assert.match(bar.text, /Team pay · 5h 100% · 7d 60% · 付费中 \$42\.60 \/ \$200/)
+  assert.equal(bar.text, 'Team pay · 付费中 $42.60')
   assert.equal(bar.tone, 'danger')
-  assert.match(bar.tooltip, /\nFable 优先 · 正在花用量额度（真钱）：Team pay，本月 \$42\.60 \/ \$200。/)
+  assert.match(bar.tooltip, /\nFable 优先 · 现在花用量额度\n套餐额度都用完了，在花用量额度\n/)
   assert.ok(worker.logs.some((line) => line === 'stage: start -> paid (mode fable-opus-paid)'))
   // b's 5h resets: plan quota again, so it moves at once, whatever the score.
   usage.b = { ...usage.b, fiveHour: 0, sevenDay: 90 }
@@ -790,7 +804,7 @@ test('mode 2 goes to usage credits before Opus; mode 3 never counts Fable', asyn
   let snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, ['pay'])
   assert.equal(snapshot.lastFailover?.reason, 'Fable 已用满')
-  assert.match(lastBar(worker).text, /付费中 \$50 \/ \$200/)
+  assert.match(lastBar(worker).text, /付费中 \$50$/)
   await worker.deactivate()
   selected = fakeBackend(
     {
@@ -806,7 +820,8 @@ test('mode 2 goes to usage credits before Opus; mode 3 never counts Fable', asyn
   assert.equal(snapshot.rules?.mode, 'opus-paid')
   const bar = lastBar(worker)
   assert.ok(!/Fable/.test(bar.text), bar.text)
-  assert.match(bar.tooltip, /Opus 为主 · 正在花用量额度（真钱）：Team ext5/)
+  assert.match(bar.tooltip, /\nOpus 为主 · 现在花用量额度\n套餐额度都用完了，在花用量额度\n/)
+  assert.match(bar.tooltip, /●Team ext5 0\/80\$/)
 })
 
 test('mode 1: when an account gets its Fable back, the next refresh moves Fable sessions there, then stays', async () => {
@@ -826,7 +841,9 @@ test('mode 1: when an account gets its Fable back, the next refresh moves Fable 
   assert.ok(worker.logs.some((line) => line === 'stage: opus -> fable (mode fable-opus-paid)'))
   snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, ['ext1'], 'no way back: fresh is out of Fable')
-  assert.match(lastBar(worker).text, /Team ext1 · 5h 0% · 7d 60% · Fable 0%/)
+  assert.equal(lastBar(worker).text, 'Team ext1 · 刚换号')
+  await later(11 * MIN, () => worker!.request('usage.refresh'))
+  assert.equal(lastBar(worker).text, 'Team ext1 · 剩 5h 100% · 7d 40%')
 })
 
 test('with no stage left nothing switches, and the status bar says so', async () => {
@@ -836,9 +853,9 @@ test('with no stage left nothing switches, and the status bar says so', async ()
   assert.deepEqual(selected, [])
   assert.match(snapshot.lastDecision ?? '', /Team a 5h 已用 99%（切走阈值 95%），但按「Fable 优先」没有可切换的账号/)
   const bar = lastBar(worker)
-  assert.match(bar.text, /Team a · 5h 99% · 7d 0% · 没有能换的号/)
-  assert.equal(bar.tone, 'danger')
-  assert.match(bar.tooltip, /Fable 优先 · 没有能用的账号，不换号/)
+  assert.equal(bar.text, 'Team a · 没号可换')
+  assert.equal(bar.tone, 'warning')
+  assert.match(bar.tooltip, /\nFable 优先 · 每一级都没有号\n没有能换的号\n/)
 })
 
 test('near its Fable leave threshold the current account is polled every minute', async () => {

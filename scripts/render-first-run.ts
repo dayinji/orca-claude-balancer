@@ -1,13 +1,12 @@
 // Builds design/first-run.html: what a new user sees in each first-run situation, drawn by the
-// real panel code (src/view.ts, the settings page) from neutral sample snapshots, at 380 px, in
+// real panel code (src/view.ts, the settings page) from neutral sample snapshots, at 320 px, in
 // light and dark, in English and Chinese. Each panel sits in its own shadow root so its stylesheet
 // stays isolated. Run: npx esbuild scripts/render-first-run.ts --bundle --platform=node
 // --format=esm --outfile=scripts/.fr.tmp.mjs && node scripts/.fr.tmp.mjs && rm scripts/.fr.tmp.mjs
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { setLang, tr, type Lang } from '../src/i18n'
-import { settingsPage } from '../src/preview'
 import type { Snapshot } from '../src/protocol'
-import { SETTINGS_CSS } from '../src/settings-view'
+import { renderSettings, SETTINGS_CSS } from '../src/settings-view'
 import { DEFAULT_RULES, rank, type AccountUsage } from '../src/scoring'
 import { panelCss, renderPanel } from '../src/view'
 
@@ -15,10 +14,11 @@ const H = 3_600_000
 const NOW = Date.now()
 
 const THEMES = {
-  light: '--orca-background:#fafaf9;--orca-foreground:#1c1917;--orca-card:#ffffff;--orca-border:#e7e5e4;--orca-muted-foreground:#78716c;--orca-accent:#f5f5f4;--orca-ring:#a8a29e;--orca-popover:#fff;--orca-popover-foreground:#1c1917;--orca-primary:#1c1917;--orca-primary-foreground:#fff;',
-  dark: '--orca-background:#18181b;--orca-foreground:#f4f4f5;--orca-card:#232326;--orca-border:#34343a;--orca-muted-foreground:#a1a1aa;--orca-accent:#2e2e33;--orca-ring:#71717a;--orca-popover:#232326;--orca-popover-foreground:#f4f4f5;--orca-primary:#f4f4f5;--orca-primary-foreground:#18181b;'
+  light:
+    '--orca-background:#ffffff;--orca-foreground:#0a0a0a;--orca-card:#ffffff;--orca-border:#e5e5e5;--orca-input:#e5e5e5;--orca-muted:#f5f5f5;--orca-muted-foreground:#696969;--orca-accent:#f5f5f5;--orca-ring:#a1a1a1;--orca-popover:#fff;--orca-popover-foreground:#0a0a0a;--orca-primary:#171717;--orca-primary-foreground:#fafafa;--orca-destructive:#dc2626;--orca-radius:8px;',
+  dark: '--orca-background:#0a0a0a;--orca-foreground:#f0f0f0;--orca-card:#171717;--orca-border:#ffffff12;--orca-input:#262626;--orca-muted:#262626;--orca-muted-foreground:#acacac;--orca-accent:#404040;--orca-ring:#737373;--orca-popover:#171717;--orca-popover-foreground:#fafafa;--orca-primary:#e5e5e5;--orca-primary-foreground:#171717;--orca-destructive:#ef4444;--orca-radius:8px;'
 }
-const FONTS = '--orca-font-sans:"Avenir Next","PingFang SC",system-ui,sans-serif;--orca-font-mono:Menlo,monospace;'
+const FONTS = '--orca-font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;--orca-font-mono:ui-monospace,Menlo,monospace;'
 
 function account(id: string, team: string, fiveHour: number | null, sevenDay: number | null, extra: Partial<AccountUsage> = {}): AccountUsage {
   return { id, team, fiveHour, fiveHourResetsAt: NOW + 3 * H, sevenDay, sevenDayResetsAt: NOW + 40 * H, fetchedAt: NOW, ...extra }
@@ -38,7 +38,7 @@ function snapshot(rows: AccountUsage[], extra: Partial<Snapshot> = {}): Snapshot
     platform: 'darwin',
     error: null,
     rules: { ...DEFAULT_RULES },
-    prefs: { style: 'classic', language: 'auto', refreshMinutes: 10 },
+    prefs: { language: 'auto', refreshMinutes: 10 },
     ...extra
   }
 }
@@ -92,7 +92,7 @@ const STATES: State[] = [
     key: '5s',
     title: () => tr('5b · Settings page (gear)', '5b · 设置页（齿轮）'),
     when: () => tr('Opened from the gear in the header in state 5.', '在状态 5 里点右上角齿轮打开。'),
-    todo: () => tr('Pick a style, language and refresh interval; switching rules are here too.', '可选样式、语言和刷新间隔；换号规则也在这里。'),
+    todo: () => tr('Pick the switch mode, thresholds, refresh interval and language.', '可选换号模式、切走线和门槛、刷新间隔和语言。'),
     data: () => snapshot(healthy()),
     settings: true
   },
@@ -142,14 +142,6 @@ const STATES: State[] = [
     data: () => snapshot([account('alpha', 'Team Alpha', 22, 35)], { welcome: 'first' }),
     welcome: true
   },
-  {
-    key: '9c',
-    title: () => tr('9c · Welcome card in a style (8-Bit)', '9c · 风格里的欢迎卡片（8-Bit）'),
-    when: () => tr('The card keeps Orca\'s own colours in every style, so it reads the same whichever is chosen.', '卡片在所有风格里都用 Orca 自己的配色，选哪个风格都一样好读。'),
-    todo: () => tr('Same as 9.', '同 9。'),
-    data: () => snapshot(healthy(), { welcome: 'first', prefs: { style: 'bit', language: 'auto', refreshMinutes: 10 } }),
-    welcome: true
-  }
 ]
 
 /** A stylesheet made to work in a shadow root whose host carries the theme class. */
@@ -167,17 +159,15 @@ function cell(state: State, lang: Lang, theme: 'light' | 'dark'): string {
   let html: string
   let css: string
   if (state.settings) {
-    html = settingsPage({ panelStyle: 'classic', language: 'auto', refreshMinutes: 10 }, data).replace(/:host-context\(html\.dark\)/g, ':host-context(.dark)')
-    css = scoped(SETTINGS_CSS) + '.pv .settings { min-height:0; }'
+    html = renderSettings({ language: 'auto', refreshMinutes: 10 }, 'fable-opus-paid', false)
+    css = scoped(SETTINGS_CSS) + '.pv .set { min-height:0; }'
   } else {
-    html = renderPanel(data, { busy: false, message: null }, NOW)
-    if (state.openHow) html = html.replace('<details class="how">', '<details class="how" open>')
-    css = scoped(panelCss(data))
+    html = renderPanel(data, { busy: false, message: null, rulesOpen: state.openHow }, NOW)
+    css = scoped(panelCss()) + '.pv .pn { min-height:0; }'
   }
   return `<div class="host ${theme}" style="${THEMES[theme]}${FONTS}"><template shadowrootmode="open"><style>${css}
-:host { display:block; width:380px; }
+:host { display:block; width:320px; }
 .pv { margin:0; min-height:0; }
-.pv .sk { min-height:0; }
 </style><div class="pv">${html}</div></template></div>`
 }
 
@@ -203,7 +193,7 @@ body { margin:0; background:#ecebe7; color:#1c1917; font:14px/1.5 -apple-system,
 .lang { display:flex; border:1px solid #cfcac2; border-radius:9px; overflow:hidden; }
 .lang button { border:0; background:#fff; padding:6px 14px; font:inherit; cursor:pointer; }
 .lang button.on { background:#1c1917; color:#fff; }
-main { padding:8px 28px 60px; display:grid; grid-template-columns:repeat(auto-fill, minmax(840px, 1fr)); gap:18px 28px; }
+main { padding:8px 28px 60px; display:grid; grid-template-columns:repeat(auto-fill, minmax(720px, 1fr)); gap:18px 28px; }
 .state { background:#f7f6f3; border:1px solid #dcd8d1; border-radius:14px; padding:14px 16px 16px; }
 .state.welcome-state { border-color:#e3b66b; background:#fffaf0; }
 .state h2 { margin:0 0 4px; font-size:15px; }
@@ -217,7 +207,7 @@ body[data-lang="zh"] .state[data-lang="en"], body[data-lang="en"] .state[data-la
 </style></head>
 <body data-lang="zh">
 <div class="top"><h1>Claude Balancer · 首次使用的各种情况 / first-run states</h1>
-<p>真实面板代码（src/view.ts 与设置页）用中性示例数据渲染，宽 380 px，浅色与深色。#9 是 1.2.0 的欢迎卡片。Real panel output with neutral sample data at 380 px, light and dark. #9 is the welcome card (1.2.0).</p>
+<p>真实面板代码（src/view.ts 与设置页）用中性示例数据渲染，宽 320 px，浅色与深色。#9 是欢迎卡片。Real panel output with neutral sample data at 320 px, light and dark. #9 is the welcome card.</p>
 <div class="lang"><button class="on" data-l="zh">中文</button><button data-l="en">English</button></div></div>
 <main>${body}</main>
 <script>
@@ -234,4 +224,5 @@ document.querySelectorAll('template[shadowrootmode]').forEach((t) => {
 </script>
 </body></html>`
 
+mkdirSync(new URL('../design/', import.meta.url), { recursive: true })
 writeFileSync(new URL('../design/first-run.html', import.meta.url), page)

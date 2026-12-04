@@ -27,13 +27,17 @@ git config --local user.email 8064068+dayinji@users.noreply.github.com
 | `src/quiet.ts` | When a switch that can wait may run (every Claude session quiet for an hour, the prompt cache's lifetime), and the stored history of switches. Pure rules |
 | `src/stuck.ts` | "Continue stuck sessions on the new default" (off by default): which Claude process runs a stopped Chat, whether to end it, and the steps (SIGTERM, wait, “Continue”, check the restart). Pure rules; processes and the CLI come in through `StuckIo` |
 | `src/procs.ts` | The real `StuckIo`: `ps`, SIGTERM after checking the pid is still the same process, `orca agent send` |
-| `src/view.ts` | The panel's markup and styles as pure functions of the worker's snapshot (first-run guides and the welcome card included) |
-| `src/panel.ts` | The HTML panel: draws `view.ts`, wires buttons to worker requests |
+| `src/vm.ts` | What the panel says, as pure functions of the snapshot: the three lines on top (seven states), the next account, tile order, recent switches, time words |
+| `src/view.ts` | The panel's markup and styles: the three lines, one tile per account with its 5h / 7d / Fable bars of what is left, recent switches, first-run guides and the welcome card |
+| `src/settings-view.ts` | The settings page (the gear): switch mode, switching toggles, stuck sessions, thresholds, refresh, language |
+| `src/theme.ts` | What both pages share: Orca's theme variables, the plugin's few colour tokens (bar blue, amber, money) in light and dark, icons, small controls, reduced motion |
+| `src/panel.ts` | The HTML panel: draws `view.ts` or the settings page, wires buttons to worker requests, animates redraws (the current-default frame, bars, numbers) unless reduced motion is on |
 | `src/i18n.ts` | `tr(english, chinese)`; the panel passes Orca's locale to the worker |
 | `src/protocol.ts` | The panel ↔ worker contract |
-| `scripts/render-samples.ts` | Renders the panel with neutral sample data for the store screenshots and the welcome card images |
+| `scripts/render-samples.ts` | Renders the panel and settings page with neutral sample data into `assets/src/` (not committed) for the images |
+| `scripts/images.py` | Captures those pages, frames the store images with `scripts/frames/`, builds the README images, compresses them |
 | `scripts/render-first-run.ts` | Builds `design/first-run.html`: every first-run state, welcome card included (not committed) |
-| `assets/` | Icon, cover and screenshots for the manifest; `assets/styles/` holds the README's style and settings images |
+| `assets/` | Icon, cover and screenshots for the manifest; `assets/readme/` holds the README's panel, welcome and settings images |
 
 ## Loop
 
@@ -53,21 +57,17 @@ Tests use a fake backend (`globalThis.__claudeBalancerBackend`) and fake process
 
 ## Store images
 
-Everything committed ships: an install copies the whole repository at the version tag, and the plugin directory sends large plugins to manual review. So the image sources and design drafts are not committed: `design/` and `assets/src/` are in `.gitignore`. The last commit that has them is tag `v1.3.5`; bring the hand-written ones back to work on the images:
+Everything committed ships: an install copies the whole repository at the version tag, and the plugin directory sends large plugins to manual review. So the rendered pages and design drafts are not committed: `design/` and `assets/src/` are in `.gitignore`. The hand-written frames for the cover and store screenshots are small and live in `scripts/frames/`. To rebuild every image (needs Google Chrome, Python with Pillow, `pngquant` and `oxipng`):
 
 ```sh
-git checkout v1.3.5 -- assets/src/cover.html assets/src/icon.html assets/src/frame.css 'assets/src/shot*.html'
-git restore --staged assets/src           # keep them out of the next commit
 npx esbuild scripts/render-samples.ts --bundle --platform=node --format=esm --outfile=scripts/.render.tmp.mjs
 node scripts/.render.tmp.mjs && rm scripts/.render.tmp.mjs
-# then capture assets/src/*.html with headless Chrome, e.g.
-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --hide-scrollbars \
-  --window-size=1600,1000 --screenshot=assets/cover.png "file://$PWD/assets/src/cover.html"
+python3 scripts/images.py
 ```
 
-Sample pages are captured at `--force-device-scale-factor=2` (`sample-wide-en` at 1240 wide, the narrow ones at 380), then framed by `shot1.html`–`shot3.html` at 1600×1000. Use sample data only: no real account names, emails or ids in any image.
+Sample pages are captured at 2x (`sample-wide-en` at 980 wide, the sidebar ones at 320, Orca's own light and dark palettes), then framed by `shot1.html`–`shot3.html` and `cover.html` at 1600×1000. Use sample data only: no real account names, emails or ids in any image.
 
-Compress every PNG before committing (`pngquant --quality=80-95 --speed 1 --strip`, then `oxipng -o 4 --strip safe`) and keep each one well under 1 MB.
+`images.py` compresses every PNG it writes (`pngquant --quality=80-95 --speed 1 --strip`, then `oxipng -o 4 --strip safe`); keep each one well under 1 MB.
 
 ## Release
 
