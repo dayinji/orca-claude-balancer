@@ -6,6 +6,20 @@ import { realBackend, setBackendLog, type Backend } from './backend'
 import { getLang, langOf, setLang, tr, type Lang } from './i18n'
 import { effectiveLang, normalizePrefs, REFRESH_CHOICES, type Prefs } from './prefs'
 import type { Snapshot } from './protocol'
+import {
+  isQuiet,
+  listedActivity,
+  noteActivity,
+  quietFor,
+  startWatching,
+  storedSwitches,
+  SWITCHES_KEPT,
+  usageRose,
+  withSwitch,
+  type Activity,
+  type SwitchKind,
+  type SwitchRecord
+} from './quiet'
 import type { RenewRecord } from './renew'
 import { lastFailure, newUnrenewedWatch, storedRenewals, watchUnrenewed, withRenewal } from './renew-watch'
 import {
@@ -46,7 +60,7 @@ import {
   type Rules,
   type Stage
 } from './scoring'
-import { stageNotice } from './vm'
+import { stageNotice, waitingLine } from './vm'
 
 const STATUS_ITEM = 'usage'
 const SNAPSHOT_KEY = 'snapshot'
@@ -62,6 +76,8 @@ const MODE_KEY = 'mode'
 /** 1.3.8's "Sessions use Fable" (true/false). Read once to pick the mode when none is stored:
  *  off becomes Opus first, on or missing becomes Fable first. */
 const LEGACY_FABLE_KEY = 'needFable'
+/** The last 50 default-account switches (time, from, to, reason, kind), to see how often it moves. */
+const SWITCHES_KEY = 'switches'
 type WelcomeState = 'pending' | 'again' | 'done'
 /** Re-check the current account at most this often when an agent stops for a person. */
 const LIMIT_CHECK_MS = 2 * 60_000
@@ -73,6 +89,14 @@ const SIGN_IN_NOTICE_MS = 24 * 60 * 60_000
 const STARTUP_FRESH_MS = 3 * 60_000
 /** Tell the person about one session's limit at most this often. */
 const LIMIT_NOTICE_MS = 30 * 60_000
+/** Ask Orca which agent runs in a workspace's sessions at most this often per workspace. */
+const KIND_LOOKUP_MS = 60_000
+/** Workspaces whose agents are listed again before a switch that waited: those with a status
+ *  change within this long, the most recent first, at most WORKSPACES_LISTED of them. */
+const WORKSPACE_SEEN_MS = 24 * 60 * 60_000
+const WORKSPACES_LISTED = 20
+/** Forget which agent runs where past this many sessions (they come back on the next status). */
+const KINDS_KEPT = 1000
 
 type Settings = Rules & {
   /** The master switch: off means the plugin never runs `account select` on its own. */
@@ -139,6 +163,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   let mode: Mode = storedMode(undefined, undefined)
   /** The stage the last refresh switched by, to log when it changes. */
   let stageWas: Stage | null | undefined = undefined
+  /** The latest sign of a Claude session at work; starting counts as one (the hour before is unknown). */
+  let activity: Activity = startWatching(Date.now())
+  /** The agent (claude, codex, …) of each session Orca reported, by terminal or session id. */
+  const agentKinds = new Map<string, string | null>()
+  /** When each workspace last reported a status, and when its agents were last listed. */
+  const workspaceSeenAt = new Map<string, number>()
+  const workspaceListedAt = new Map<string, number>()
+  /** The switch history, kept in storage. */
+  let switches: SwitchRecord[] = []
   backend().onRenewal?.((entry) => {
     if (mine !== generation) return
     renewals = withRenewal(renewals, entry)
@@ -211,7 +244,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       : tr('Auto-switch is off', '自动切换已关闭')
     const stage = activeStage(snapshot.rows, snapshot.currentId, rules)
     const stageLine = snapshot.rows.length ? stageNotice(snapshot, Date.now()).text : ''
-    const footer = [stageLine, auto, `${when} · ${tr('click to refresh', '点击刷新')}`].filter(Boolean).join('\n')
+    const footer = [stageLine, waitingLine(snapshot), auto, `${when} · ${tr('click to refresh', '点击刷新')}`].filter(Boolean).join('\n')
     const tooltip = compactTooltip(snapshot.rows, snapshot.currentId, rules, Date.now(), footer)
     let text = tr('Claude quota…', 'Claude 额度…')
     let tone: 'neutral' | 'warning' | 'danger' = 'neutral'
@@ -309,13 +342,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       // Moving to an account to pay with its usage credits says so: it is real money.
       const pays = activeStage(usages, currentId, rules) === 'paid' ? tr(' (pays with usage credits: real money)', '（用量付费，花真钱）') : ''
+      // The current default's usage went up since the last reading: a session is at work on it.
+      if (currentId && usageRose(previous.get(currentId), fetched.get(currentId))) activity = noteActivity(activity, now, 'usage')
+      // A switch that can wait and is waiting for every session to be quiet; kept over refreshes
+      // that do not run auto-select (fast polls, the check when a session stops).
+      const keepsWaiting = options.currentOnly === true || options.autoSelect === false
+      let waiting: Snapshot['waiting'] = mayAct && keepsWaiting ? (snapshot.waiting ?? null) : null
       if (ranOut?.switchTo && mayAct) {
         const from = usages.find((u) => u.id === currentId)?.team ?? tr('system sign-in', '系统账号')
         const to = ranOut.switchTo.team
         await backend().selectAccount(ranOut.switchTo.id)
         lastFailover = { at: now, from, to, reason: ranOut.reason }
         lastDecision = tr(`${displayTeam(from)}: ${ranOut.reason}; switched to ${displayTeam(to)}${pays}`, `${displayTeam(from)} ${ranOut.reason}，已自动切到 ${displayTeam(to)}${pays}`)
-        orca.log(`failover: ${from} -> ${to} (${ranOut.reason})${pays ? ' [usage credits]' : ''}`)
+        waiting = null
+        recordSwitch({ at: now, from, to, reason: ranOut.reason, kind: 'must' }, pays ? 'usage credits' : '')
         void notify(
           tr(`Claude default switched to ${displayTeam(to)}${pays}`, `Claude 默认账号已切到 ${displayTeam(to)}${pays}`),
           tr(
@@ -332,16 +372,29 @@ export default function activate(orca: OrcaWorkerApi): void {
           `${from} ${ranOut.reason}，但按「${modeName(mode)}」没有可切换的账号`
         )
         orca.log(`failover: current account ${ranOut.reason}, but no candidate to switch to`)
+        waiting = null
       } else if (!ranOut && mayAct && (options.autoSelect ?? rules.autoSelect) && !options.currentOnly && usages.length > 0) {
         const decision = decide(usages, currentId, rules, now)
-        if (decision.switchTo) {
+        // "Pick now" is the person asking: it never waits.
+        const manual = options.autoSelect === true
+        const from = usages.find((u) => u.id === currentId)?.team ?? tr('system sign-in', '系统账号')
+        if (decision.switchTo && !decision.urgent && !manual && !(await sessionsQuiet(now))) {
+          // Better only by the switch gap: moving every open chat now would make them reread on
+          // the new account. Ask again on the next refresh.
+          const to = decision.switchTo
+          waiting = { toId: to.id, to: to.team, since: snapshot.waiting?.toId === to.id ? snapshot.waiting.since : now }
+          orca.log(
+            `auto-select: ${from} -> ${to.team} waits until every Claude session has been idle 60 min (${decision.reason}; ${activityText(now)})`
+          )
+        } else if (decision.switchTo) {
           await backend().selectAccount(decision.switchTo.id)
-          const from = usages.find((u) => u.id === currentId)?.team ?? tr('system sign-in', '系统账号')
           lastDecision = tr(
             `Switched to ${displayTeam(decision.switchTo.team)}${pays}: ${decision.reason}`,
             `已自动切到 ${displayTeam(decision.switchTo.team)}${pays}：${decision.reason}`
           )
-          orca.log(`auto-select: ${from} -> ${decision.switchTo.team} (${decision.reason})`)
+          const kind: SwitchKind = manual ? 'manual' : decision.urgent ? 'must' : 'idle'
+          const idle = kind === 'idle' ? `every Claude session idle ${Math.round(quietFor(activity, now) / 60_000)} min` : ''
+          recordSwitch({ at: now, from, to: decision.switchTo.team, reason: decision.reason, kind }, idle)
           currentId = decision.switchTo.id
           currentIsSystem = false
         } else {
@@ -370,13 +423,80 @@ export default function activate(orca: OrcaWorkerApi): void {
         autoSwitch: rules.autoSwitch,
         platform: process.platform,
         error: null,
-        rules: snapshotRules(rules)
+        rules: snapshotRules(rules),
+        waiting
       })
     } catch (error) {
       const message = error instanceof Error ? error.message.split('\n')[0] : String(error)
       orca.log(`refresh failed: ${message}`)
       return await publish({ ...snapshot, refreshing: false, error: message })
     }
+  }
+
+  /** Whether every Claude session has been quiet for an hour: no status from one, and no rise in
+   *  the default's usage, since then (nor since the worker started). Before saying yes, ask Orca
+   *  once more what its sessions are doing, in case a status went unheard. */
+  async function sessionsQuiet(now: number): Promise<boolean> {
+    if (!isQuiet(activity, now)) return false
+    const recent = [...workspaceSeenAt]
+      .filter(([, at]) => now - at < WORKSPACE_SEEN_MS)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, WORKSPACES_LISTED)
+      .map(([id]) => id)
+    for (const workspaceId of [undefined, ...recent]) {
+      try {
+        const { agents } = await orca.host.call('agents.list', workspaceId ? { workspaceId } : undefined)
+        const at = listedActivity(agents, now)
+        if (at !== null) activity = noteActivity(activity, at, 'session')
+      } catch {
+        // The workspace may be gone.
+      }
+    }
+    return isQuiet(activity, now)
+  }
+
+  /** "last activity 12 min ago (a session)" for the log. */
+  function activityText(now: number): string {
+    const minutes = Math.round(quietFor(activity, now) / 60_000)
+    const what = activity.source === 'start' ? 'plugin start' : activity.source === 'usage' ? 'default account usage rose' : 'a Claude session'
+    return `last activity ${minutes} min ago: ${what}`
+  }
+
+  /** A Claude session reported a status (working, waiting, done): it is at work now. Sessions of
+   *  other agents do not count once their kind is known; Orca is asked at most once a minute per
+   *  workspace which agent runs where. */
+  async function noteSession(payload: { workspaceId: string | null; terminalId?: string; sessionId?: string }): Promise<void> {
+    const now = Date.now()
+    if (payload.workspaceId) workspaceSeenAt.set(payload.workspaceId, now)
+    const key = payload.terminalId ?? payload.sessionId
+    const kind = key ? agentKinds.get(key) : undefined
+    if (kind && kind !== 'claude') return
+    activity = noteActivity(activity, now, 'session')
+    if (kind === undefined && key && payload.workspaceId) await learnKinds(payload.workspaceId, now)
+  }
+
+  async function learnKinds(workspaceId: string, now: number): Promise<void> {
+    if (now - (workspaceListedAt.get(workspaceId) ?? Number.NEGATIVE_INFINITY) < KIND_LOOKUP_MS) return
+    workspaceListedAt.set(workspaceId, now)
+    try {
+      const { agents } = await orca.host.call('agents.list', { workspaceId })
+      if (agentKinds.size > KINDS_KEPT) agentKinds.clear()
+      for (const agent of agents) {
+        const key = agent.terminalId ?? agent.sessionId
+        if (key) agentKinds.set(key, agent.agent)
+      }
+    } catch {
+      // The workspace may be gone; its sessions keep counting as Claude.
+    }
+  }
+
+  /** Keeps one switch in the history (storage) and logs it, with `note` after it in the log. */
+  function recordSwitch(entry: SwitchRecord, note = ''): void {
+    switches = withSwitch(switches, entry)
+    orca.log(`switch [${entry.kind}]: ${entry.from} -> ${entry.to} (${entry.reason})${note ? ` · ${note}` : ''}`)
+    void orca.storage
+      .set(SWITCHES_KEY, switches)
+      .catch((error) => orca.log(`switch history not saved: ${error instanceof Error ? error.message : String(error)}`))
   }
 
   /** Logs when the stage switching goes by changes (Fable, Opus, usage credits, or none). */
@@ -531,14 +651,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function select(id: string): Promise<Snapshot> {
     await backend().selectAccount(id)
     const team = snapshot.rows.find((row) => row.id === id)?.team ?? id
-    orca.log(`manual select: ${team}`)
+    const from = current()?.team ?? tr('system sign-in', '系统账号')
+    if (id !== snapshot.currentId) recordSwitch({ at: Date.now(), from, to: team, reason: tr('Set as default', '手动设为默认'), kind: 'manual' })
+    else orca.log(`manual select: ${team} (already the default)`)
     // Whether Fable counts can depend on the default (it may still run Fable), so rank again.
     return await publish({
       ...snapshot,
       rows: rerank(snapshot.rows, id, await settings()),
       currentId: id,
       currentIsSystem: false,
-      lastDecision: tr(`Set ${displayTeam(team)} by hand`, `已手动切到 ${displayTeam(team)}`)
+      lastDecision: tr(`Set ${displayTeam(team)} by hand`, `已手动切到 ${displayTeam(team)}`),
+      waiting: null
     })
   }
 
@@ -717,7 +840,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     await setAutoSwitch(false)
     return tr('Auto-switch is off: the plugin will only suggest switches', '自动切换已关闭：插件只给建议，不会自己切换')
   })
-  orca.events.on('agent.status.changed', (payload) => onAgentWaiting(payload))
+  orca.events.on('agent.status.changed', async (payload) => {
+    await Promise.all([noteSession(payload), onAgentWaiting(payload)])
+  })
   orca.settings.onDidChange(({ key }) => {
     if (key === 'language' || key === 'panelStyle') {
       void applyLanguage().then(() => reword())
@@ -736,10 +861,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.storage.get(WELCOME_KEY),
     orca.storage.get(RENEWALS_KEY),
     orca.storage.get(MODE_KEY),
-    orca.storage.get(LEGACY_FABLE_KEY)
+    orca.storage.get(LEGACY_FABLE_KEY),
+    orca.storage.get(SWITCHES_KEY)
   ]).then(
-    async ([stored, locale, seen, history, storedModeKey, legacyFable]) => {
+    async ([stored, locale, seen, history, storedModeKey, legacyFable, switchHistory]) => {
       mode = storedMode(storedModeKey, legacyFable)
+      // Switches made before this read come after the stored ones.
+      switches = [...storedSwitches(switchHistory), ...switches].slice(-SWITCHES_KEPT)
       // Outcomes that arrived before this read come after the stored ones.
       renewals = [...storedRenewals(history), ...renewals].slice(-100)
       if (locale === 'en' || locale === 'zh') orcaLang = locale

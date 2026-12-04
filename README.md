@@ -29,13 +29,27 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
 - **Switches by three plain rules** (all adjustable in Settings):
   - **Candidate limit** (default 5h 80%, 7d 95%): accounts at or above it are never picked as the new default.
   - **Leave threshold** (default 5h 95%, 7d 100%): when the current default reaches it, or the account is locked, the plugin switches at once, whatever the score gap. In the Fable stage, also when its Fable reaches the 7d threshold or its plan has no Fable; in the usage credits stage, when its credits stop paying. From 10 points below the 5h threshold (5 below the Fable one) it checks the current account every minute.
-  - **Switch gap** (default 30%): otherwise it switches only when another account scores at least that much higher. Going over the candidate limit alone never moves the current account.
+  - **Switch gap** (default 30%): otherwise it switches only when another account scores at least that much higher, and only once every Claude session has been idle for an hour (see [Why it switches as little as possible](#why-it-switches-as-little-as-possible)). Going over the candidate limit alone never moves the current account.
 - **Auto-switch master toggle.** One switch at the top of the panel (also in Settings and the command palette) turns all automatic switching off. The plugin then only suggests, and **Set as default** is one click away.
 - **Notifications** when it switches, and when a waiting Claude session's account is out of 5-hour quota (with how to carry on with another account).
 - **Seven panel styles** and a **language switch** (Auto, English, 简体中文); light and dark themes.
 - **Refreshes when you open the panel** (if the data is over a minute old), and on a timer you choose: off, 1, 5, 10 or 30 minutes.
 
 ![Narrow sidebar and the three rules](assets/screenshot-2.png)
+
+## Why it switches as little as possible
+
+After a switch, an open chat may show this:
+
+> Claude can't use thinking from another organization — Claude's earlier thinking was written while you were signed in to another organization, so Claude can't use it now. … Claude's next responses may be slower and use more tokens because it has to reread this session and generate new thinking.
+
+Each Claude team is its own organization. When the default account changes, Orca moves every open chat to the new account on its next message. Claude may only reuse its earlier thinking in the organization that wrote it ([Anthropic's rule](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)), and the prompt cache is kept per organization too, so the chat has to reread the whole session on the new account. That rereading costs quota, which is what the plugin is meant to save. The message comes from Anthropic; no setting turns it off, and the plugin cannot hide it. What the plugin can do is switch less, and at the cheapest moment:
+
+- **Switches that cannot wait still happen at once:** the current account reaches its leave threshold or is locked, it cannot run Fable in the Fable stage, or paying with usage credits can stop because plan quota is back.
+- **Switches that can wait, wait for idle chats.** When the current account still has quota and another one only scores better by the switch gap, the plugin switches once every Claude session on this computer has been quiet for an hour. The prompt cache lasts an hour, so after that a chat rereads wherever it goes on, and the switch costs nothing extra. Until then the panel says, for example, “Team Beta fits better; switching once chats are idle for an hour, so ongoing chats need not reread”, and checks again at each refresh.
+- **How it tells chats are quiet.** Orca tells the plugin each time a Claude session works, stops or finishes: Chats, orchestration workers and `claude` run in an Orca terminal. Before switching, the plugin also asks Orca whether any of them is working. And when the default account's 5h or 7d usage went up since the last refresh, something is using it. Right after the plugin starts (Orca restarted, the plugin updated) it cannot know the hour before, so that counts as busy. Claude run outside Orca (another terminal app, an editor) is not seen.
+- **Set as default** and **Pick the freest account now** still switch at once.
+- **Every switch is kept** so you can see how often it happens: the last 50 (time, from, to, reason, and whether it was `must`, `idle` or `manual`) under `switches` in the plugin's `storage.json`, and a `switch […]` line in `orca plugin logs`.
 
 ## Requirements
 

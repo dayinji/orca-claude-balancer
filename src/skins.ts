@@ -331,7 +331,7 @@ function quiet(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     ${message(vm, 'msg')}
     ${notes}
     ${vm.allFull ? '' : `<p class="modeline mode${modeCls(vm)}">${esc(vm.notice.text)}</p>`}
-    <p class="sentence">${sentence}${next} ${tr(`${vm.headroom} accounts’ worth of quota remain this week.`, `本周一共还剩 ${vm.headroom} 个账号的额度。`)}${vm.autoSwitch ? '' : `<span class="offhint">${esc(L.offHint)}</span>`}</p>
+    <p class="sentence">${sentence}${next} ${tr(`${vm.headroom} accounts’ worth of quota remain this week.`, `本周一共还剩 ${vm.headroom} 个账号的额度。`)}${vm.waiting ? `<span class="waithint">${esc(vm.waiting)}</span>` : ''}${vm.autoSwitch ? '' : `<span class="offhint">${esc(L.offHint)}</span>`}</p>
     <div class="list">${vm.accounts.map(row).join('')}</div>
     <details class="how"><summary>${esc(L.how)}</summary><p>${vm.rules.map(esc).join(' ')}</p></details>
     <p class="status">${statusLine(vm)}</p>
@@ -371,6 +371,7 @@ function mono(vm: ViewModel, prefs: MenuPrefs, notes = ''): string {
     <div class="spark"><div class="lab">${tr('7d left', '7d 剩余')}<b class="n">${vm.headroom}</b>${esc(L.accountsWord)}</div>${spark}</div>
     <div class="sum">${vm.allFull ? '' : `<div class="modeline mode${modeCls(vm)}">${esc(vm.notice.text)}</div>`}${vm.current ? `<div><span class="k">${esc(L.using)}</span><span>${esc(vm.current.name)}</span><span class="n">5h ${num(vm.current.f5)} · 7d ${num(vm.current.f7)}${vm.current.fable ? ` · ${esc(vm.current.fable)}` : ''}</span></div>` : ''}
       ${vm.suggestion ? `<div><span class="k">${esc(L.next)}</span><span>${esc(vm.suggestion.name)}</span><span class="n">${vm.suggestion.left7}% · ${esc(vm.suggestion.in7)}</span>${selectBtn(vm.suggestion.id, L.setDefault.toLowerCase(), 'acc', vm)}</div>` : vm.allFull ? `<div>${esc(L.allFull)}</div>` : ''}
+      ${vm.waiting ? `<div class="waithint">${esc(vm.waiting)}</div>` : ''}
       ${vm.autoSwitch ? '' : `<div class="offhint">${esc(L.offHint)}</div>`}</div>
     <table><thead><tr><th>${tr('Account', '账号')}</th><th>5h %</th><th>7d %</th><th>Fable %</th><th class="hidew">${tr('Cycle', '周期')}</th><th class="hidew">${tr('5h back', '5h 恢复')}</th><th class="hidew">${tr('7d resets', '7d 重置')}</th><th></th></tr></thead><tbody>${rows}</tbody></table>
     <details class="how"><summary>${esc(L.how)}</summary><ol>${rulesList(vm)}</ol></details>
@@ -593,6 +594,7 @@ html.dark .sk-quiet { --bg:#111111; --ink:#ececec; --sub:#7d7d7d; --hair:#262626
 .sk-quiet .sentence b { font-weight:600; } .sk-quiet .sentence .cur { color:var(--accent); }
 .sk-quiet .inl { border:0; background:transparent; padding:0; font:inherit; color:var(--ink); text-decoration:underline; text-decoration-color:var(--sub); text-underline-offset:3px; }
 .sk-quiet .offhint { display:block; margin-top:8px; font-size:12px; color:var(--red); }
+.sk-quiet .waithint { display:block; margin-top:8px; font-size:12px; color:var(--sub); }
 .sk-quiet .modeline { margin:18px 0 -14px; font-size:12px; color:var(--sub); }
 .sk-quiet .modeline.warn { color:var(--red); }
 .sk-quiet .modeline.danger { font-weight:600; }
@@ -646,6 +648,7 @@ html.dark .sk-mono { --bg:#000; --ink:#fff; --sub:#8c8c8c; --hair:#232323; --acc
 .sk-mono .sum div { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
 .sk-mono .sum .k { width:62px; color:var(--sub); font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; flex:none; }
 .sk-mono .sum .offhint { color:var(--acc); }
+.sk-mono .sum .waithint { color:var(--sub); }
 .sk-mono .sum .modeline { color:var(--sub); font-size:11.5px; }
 .sk-mono .sum .modeline.warn { color:var(--acc); }
 .sk-mono .sum .modeline.danger { font-weight:700; }

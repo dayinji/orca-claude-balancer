@@ -385,7 +385,10 @@ export function fableOutReason(rows: readonly AccountUsage[], rules: Rules): 'us
   return left ? 'busy' : 'used'
 }
 
-export type Decision = { switchTo: Ranked | null; reason: string }
+/** `urgent`: the current default cannot go on (locked, no Fable in the Fable stage, usage credits
+ *  that cannot pay, or it is not a managed account), so the switch runs at once. Otherwise another
+ *  account is only better by the switch gap, and the switch can wait until every session is quiet. */
+export type Decision = { switchTo: Ranked | null; reason: string; urgent: boolean }
 
 /** Whether to move new sessions from `currentId` to the best account. */
 export function decide(
@@ -401,9 +404,10 @@ export function decide(
   const best = ranked.find((row) => !row.skip) ?? null
   if (!best) {
     // A stage in use without a candidate: only the current default still serves it, so it stays.
-    if (!found) return { switchTo: null, reason: tr('no candidate account', '没有可选的账号') }
+    if (!found) return { switchTo: null, reason: tr('no candidate account', '没有可选的账号'), urgent: false }
     return {
       switchTo: null,
+      urgent: false,
       reason:
         stage === 'fable'
           ? tr('no other account can run Fable; the current one keeps it', '没有别的账号能跑 Fable，留在当前账号')
@@ -412,37 +416,38 @@ export function decide(
             : tr('no other account has 5h/7d quota; the current one keeps going', '没有别的账号有 5h/7d 额度，留在当前账号')
     }
   }
-  if (best.id === currentId) return { switchTo: null, reason: tr('current account is already the best', '当前账号已是最优') }
+  if (best.id === currentId) return { switchTo: null, reason: tr('current account is already the best', '当前账号已是最优'), urgent: false }
   const current = ranked.find((row) => row.id === currentId)
-  if (!current) return { switchTo: best, reason: tr('current account is not in the list', '当前账号不在列表里') }
+  if (!current) return { switchTo: best, reason: tr('current account is not in the list', '当前账号不在列表里'), urgent: true }
   // Missing data (rate limit, network) says nothing about the account: wait for the next refresh.
-  if (current.error) return { switchTo: null, reason: tr(`no data for the current account (${current.error})`, `当前账号没有数据（${current.error}）`) }
+  if (current.error) return { switchTo: null, reason: tr(`no data for the current account (${current.error})`, `当前账号没有数据（${current.error}）`), urgent: false }
   // Over the candidate limit is no reason to leave: the current account keeps working up to its
   // leave threshold (failover). A locked one cannot work at all, so move even without failover.
-  if (current.locked) return { switchTo: best, reason: tr(`current account is locked (${current.locked})`, `当前账号已锁定（${current.locked}）`) }
+  if (current.locked) return { switchTo: best, reason: tr(`current account is locked (${current.locked})`, `当前账号已锁定（${current.locked}）`), urgent: true }
   // Likewise one that cannot serve the stage at all: no Fable on its plan in the Fable stage...
   if (!canRunFable(current, active)) {
-    return { switchTo: best, reason: tr(`current account cannot run Fable; ${displayTeam(best.team)} can`, `当前账号不能用 Fable，${displayTeam(best.team)} 能用`) }
+    return { switchTo: best, reason: tr(`current account cannot run Fable; ${displayTeam(best.team)} can`, `当前账号不能用 Fable，${displayTeam(best.team)} 能用`), urgent: true }
   }
   if (stage === 'paid') {
     // ...or usage credits that cannot pay. One paying account is as good as another: no ping-pong.
     if (!creditsUsable(current)) {
-      return { switchTo: best, reason: tr(`current account cannot pay with usage credits; ${displayTeam(best.team)} can`, `当前账号的用量额度不能付费，${displayTeam(best.team)} 能`) }
+      return { switchTo: best, reason: tr(`current account cannot pay with usage credits; ${displayTeam(best.team)} can`, `当前账号的用量额度不能付费，${displayTeam(best.team)} 能`), urgent: true }
     }
-    return { switchTo: null, reason: tr('the current account pays with usage credits; no switching between paying accounts', '当前账号在用用量额度付费，不在付费账号之间来回换') }
+    return { switchTo: null, reason: tr('the current account pays with usage credits; no switching between paying accounts', '当前账号在用用量额度付费，不在付费账号之间来回换'), urgent: false }
   }
   const needed = current.score * (1 + rules.switchMarginPercent / 100)
   if (best.score >= needed) {
     const what = needsFable(active) && fableQuota(best) ? tr('score (7d and Fable)', '评分（7d 和 Fable）') : tr('score', '评分')
     return {
       switchTo: best,
+      urgent: false,
       reason: tr(
         `${displayTeam(best.team)} ${what} ${best.score.toFixed(2)}, over ${rules.switchMarginPercent}% above the current ${current.score.toFixed(2)}`,
         `${displayTeam(best.team)} ${what} ${best.score.toFixed(2)}，比当前 ${current.score.toFixed(2)} 高出 ${rules.switchMarginPercent}% 以上`
       )
     }
   }
-  return { switchTo: null, reason: tr(`gap under ${rules.switchMarginPercent}%`, `差距不到 ${rules.switchMarginPercent}%`) }
+  return { switchTo: null, reason: tr(`gap under ${rules.switchMarginPercent}%`, `差距不到 ${rules.switchMarginPercent}%`), urgent: false }
 }
 
 /** Why the current default must be left by its 5h/7d numbers (切走阈值 reached, or locked), or null. */
@@ -548,7 +553,7 @@ export function rulesText(rules: Rules): string {
 }
 
 /** The rules, one sentence each: the mode and its stages, candidate limit, leave threshold, switch
- *  gap, usage credits. Pass the rules as set. */
+ *  gap (and why it waits for idle sessions), usage credits. Pass the rules as set. */
 export function rulesLines(rules: Rules): string[] {
   const r = effectiveRules(rules)
   const mode = modeOf(r)
@@ -570,8 +575,12 @@ export function rulesLines(rules: Rules): string[] {
       `切走阈值：当前账号 5h 到 ${r.leaveFiveHour}%、${seven}或被锁定时立即切走${fable ? `；Fable 阶段里${fableLeave}或套餐不含 Fable 也立即切走` : ''}；用量付费阶段里用量额度不能再付费时切走。从用量付费回到套餐额度也是立即换（${polls} 起每分钟检查）。`
     ),
     tr(
-      `Switch gap: otherwise, switch only when another account scores ${r.switchMarginPercent}% higher; paying accounts are not swapped for one another.`,
-      `切换门槛：其余时候，最优账号评分要比当前高 ${r.switchMarginPercent}% 才换；付费账号之间不来回换。`
+      `Switch gap: otherwise, switch only when another account scores ${r.switchMarginPercent}% higher, and only once every Claude session on this computer has been idle for an hour; paying accounts are not swapped for one another.`,
+      `切换门槛：其余时候，最优账号评分要比当前高 ${r.switchMarginPercent}% 才换，而且要等本机所有 Claude 会话都空闲满 1 小时再换；付费账号之间不来回换。`
+    ),
+    tr(
+      'Why it waits: each Claude team is its own organization. After a switch, open chats move to the new account on their next message, and there Claude cannot use its earlier thinking or the prompt cache, so it rereads the whole session (the chat says “Claude can’t use thinking from another organization”). That is Anthropic’s rule; the plugin cannot hide it. After an hour idle the cache has expired anyway, so switching then costs nothing extra.',
+      '为什么要等：每个 Claude team 是一个单独的组织。换号后，开着的聊天在下一条消息时改用新号，在那边用不上之前的思考和提示缓存，要把整个会话重读一遍（聊天里会出现「Claude can’t use thinking from another organization」）。这是 Anthropic 的规则，插件去不掉。空闲满 1 小时后缓存本来就过期了，这时再换不多花额度。'
     ),
     tr(
       `Usage credits are real money: only the paid stage picks an account for them, the one with the most left this month first.${fable ? ' In the Opus stage, Fable sessions on a default account with usage credits on are still charged by Anthropic on its own; the plugin cannot stop that.' : ''}`,

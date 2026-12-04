@@ -1,6 +1,7 @@
 // Runs src/worker.ts's activate(orca) over a mock host with a fake keychain/CLI/network.
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { Backend } from './backend'
+import type { SwitchRecord } from './quiet'
 import type { AccountUsage } from './scoring'
 import * as main from './worker'
 import { setLang } from './i18n'
@@ -9,6 +10,7 @@ import { setLang } from './i18n'
 setLang('zh')
 
 const H = 3_600_000
+const MIN = 60_000
 
 function fakeBackend(usage: Record<string, Partial<AccountUsage>>, selectedId: string | null) {
   const selected: string[] = []
@@ -51,13 +53,16 @@ afterEach(async () => {
   worker = undefined
 })
 
-test('refresh auto-selects a clearly better account and paints the status bar', async () => {
+test('refresh auto-selects a clearly better account once every chat is idle, and paints the status bar', async () => {
   const selected = fakeBackend(
     { a: { fiveHour: 90, sevenDay: 50 }, b: { fiveHour: 5, sevenDay: 30, sevenDayResetsAt: Date.now() + 5 * H } },
     'a'
   )
   worker = await mountWorker(main, { host: seenHost() })
-  const snapshot = await worker.request('usage.refresh')
+  const w = worker
+  await w.request('usage.refresh')
+  assert.deepEqual(selected, [], 'just started: the hour before is unknown')
+  const snapshot = await later(61 * MIN, () => w.request('usage.refresh'))
   assert.deepEqual(selected, ['b'])
   assert.equal(snapshot.currentId, 'b')
   assert.equal(snapshot.rows[0].id, 'b')
@@ -74,6 +79,169 @@ test('auto-select off keeps the current account', async () => {
   const snapshot = await worker.request('usage.refresh')
   assert.deepEqual(selected, [])
   assert.equal(snapshot.currentId, 'a')
+})
+
+const lastBar = (w: TestWorker) => w.host.callsOf('statusBar.update').at(-1) as { text: string; tone: string; tooltip: string }
+
+/** Team b is better than the current Team a by the switch gap only: a switch that can wait. */
+function gapBackend(usage: Record<string, Partial<AccountUsage>> = {}) {
+  return fakeBackend(
+    { a: { fiveHour: 20, sevenDay: 50 }, b: { fiveHour: 5, sevenDay: 30, sevenDayResetsAt: Date.now() + 5 * H }, ...usage },
+    'a'
+  )
+}
+
+const working = { workspaceId: 'w1', paneKey: 'p1', state: 'working' as const, receivedAt: 1, sessionId: 's1' }
+
+function switchHistory(w: TestWorker): SwitchRecord[] {
+  return (w.host.data().storage.switches as SwitchRecord[] | undefined) ?? []
+}
+
+test('just started counts as busy: a switch that can wait waits an hour, and the panel says why', async () => {
+  const selected = gapBackend()
+  worker = await mountWorker(main, { host: seenHost() })
+  const w = worker
+  let snapshot = await w.request('usage.refresh')
+  assert.deepEqual(selected, [])
+  assert.equal(snapshot.waiting?.to, 'Team b')
+  assert.equal(snapshot.waiting?.toId, 'b')
+  assert.ok(w.logs.some((line) => /^auto-select: Team a -> Team b waits until every Claude session has been idle 60 min \(.*; last activity 0 min ago: plugin start\)$/.test(line)))
+  assert.match(lastBar(w).tooltip, /\nTeam b 更合适，等聊天都空闲 1 小时后再换，免得正在进行的聊天重读一遍\n/)
+  snapshot = await later(59 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(selected, [], '59 minutes is not an hour')
+  const since = snapshot.waiting?.since
+  snapshot = await later(60 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(selected, ['b'])
+  assert.equal(snapshot.waiting, null)
+  assert.ok(since && since < Date.now() + 60 * MIN, 'the wait kept the time it began')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('a switch that can wait does not run while a Claude session is at work, and runs an hour after it', async () => {
+  const selected = gapBackend()
+  worker = await mountWorker(main, { host: seenHost() })
+  const w = worker
+  // An hour after the start, a chat reports it is working: nothing moves.
+  let snapshot = await later(61 * MIN, async () => {
+    await w.emit('agent.status.changed', working)
+    return await w.request('usage.refresh')
+  })
+  assert.deepEqual(selected, [])
+  assert.equal(snapshot.waiting?.to, 'Team b')
+  assert.ok(w.logs.some((line) => /waits until every Claude session has been idle 60 min .*last activity 0 min ago: a Claude session\)$/.test(line)))
+  // 59 minutes after its last status: still waiting.
+  snapshot = await later(120 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(selected, [])
+  // An hour after it: the switch runs and is kept as one that waited for idle chats.
+  snapshot = await later(122 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(selected, ['b'])
+  assert.equal(snapshot.waiting, null)
+  const history = switchHistory(w)
+  assert.equal(history.length, 1)
+  assert.equal(history[0].kind, 'idle')
+  assert.equal(history[0].from, 'Team a')
+  assert.equal(history[0].to, 'Team b')
+  assert.match(history[0].reason, /Team b 评分 .*高出 30% 以上/)
+  assert.ok(w.logs.some((line) => /^switch \[idle\]: Team a -> Team b \(Team b 评分 .*\) · every Claude session idle 61 min$/.test(line)))
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('usage rising on the default account counts as a session at work', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = {
+    a: { fiveHour: 20, sevenDay: 50 },
+    b: { fiveHour: 5, sevenDay: 30, sevenDayResetsAt: Date.now() + 5 * H }
+  }
+  const selected = fakeBackend(usage, 'a')
+  worker = await mountWorker(main, { host: seenHost() })
+  const w = worker
+  await w.request('usage.refresh')
+  usage.a = { fiveHour: 24, sevenDay: 50 }
+  await later(61 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(selected, [], 'Team a went from 20% to 24%: someone is using it')
+  assert.ok(w.logs.some((line) => /last activity 0 min ago: default account usage rose\)$/.test(line)))
+  await later(122 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(selected, ['b'], 'no change for an hour')
+})
+
+test('a Claude session Orca lists as working holds the switch; another agent does not', async () => {
+  const selected = gapBackend()
+  const host = seenHost({
+    results: { 'agents.list': { agents: [{ terminalId: 't1', title: 'claude', agent: 'claude', state: 'working', stateStartedAt: 1, sessionId: null }] } }
+  })
+  worker = await mountWorker(main, { host })
+  const w = worker
+  await later(61 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(selected, [], 'checked once more before switching: a terminal Claude is working')
+  assert.ok(host.callsOf('agents.list').length > 0)
+  host.respond('agents.list', { agents: [{ terminalId: 't2', title: 'codex', agent: 'codex', state: 'working', stateStartedAt: 1, sessionId: null }] })
+  await later(122 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(selected, ['b'], 'a working Codex does not hold Claude')
+})
+
+test('statuses of another agent stop counting once Orca says which agent it is', async () => {
+  const selected = gapBackend()
+  const host = seenHost({
+    results: { 'agents.list': { agents: [{ terminalId: 't9', title: 'codex', agent: 'codex', state: 'working', stateStartedAt: 1, sessionId: null }] } }
+  })
+  worker = await mountWorker(main, { host })
+  const w = worker
+  const codex = { workspaceId: 'w1', paneKey: 'p9', terminalId: 't9', state: 'working' as const, receivedAt: 1 }
+  // Not known yet, so it counts, and the worker asks Orca which agent runs there.
+  await w.emit('agent.status.changed', codex)
+  await later(61 * MIN, async () => {
+    await w.emit('agent.status.changed', codex)
+    await w.request('usage.refresh')
+  })
+  assert.deepEqual(selected, ['b'])
+})
+
+test('a switch the current account needs runs at once, even while a chat is at work', async () => {
+  const selected = fakeBackend({ a: { fiveHour: 96 }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: seenHost() })
+  await worker.emit('agent.status.changed', working)
+  await worker.request('usage.refresh')
+  assert.deepEqual(selected, ['b'])
+  const history = switchHistory(worker)
+  assert.deepEqual(history.map((e) => [e.kind, e.from, e.to, e.reason]), [['must', 'Team a', 'Team b', '5h 已用 96%（切走阈值 95%）']])
+  assert.ok(worker.logs.includes('switch [must]: Team a -> Team b (5h 已用 96%（切走阈值 95%）)'))
+  await worker.deactivate()
+  // With failover off, a locked default is still left at once.
+  const again = fakeBackend({ a: { locked: 'org_disabled' }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoFailover: false } }) })
+  await worker.emit('agent.status.changed', working)
+  await worker.request('usage.refresh')
+  assert.deepEqual(again, ['b'])
+  assert.equal(switchHistory(worker)[0].kind, 'must')
+})
+
+test('Pick now and Set as default never wait, and are kept as manual', async () => {
+  const selected = gapBackend()
+  worker = await mountWorker(main, { host: seenHost() })
+  await worker.emit('agent.status.changed', working)
+  await worker.command('claude-balancer.pickNow')
+  assert.deepEqual(selected, ['b'])
+  const snapshot = await worker.request('account.select', { id: 'a' })
+  assert.deepEqual(selected, ['b', 'a'])
+  assert.equal(snapshot.waiting, null)
+  assert.deepEqual(
+    switchHistory(worker).map((e) => [e.kind, e.from, e.to]),
+    [
+      ['manual', 'Team a', 'Team b'],
+      ['manual', 'Team b', 'Team a']
+    ]
+  )
+  assert.equal(switchHistory(worker)[1].reason, '手动设为默认')
+})
+
+test('the switch history keeps the last 50, after the stored ones', async () => {
+  const old: SwitchRecord[] = Array.from({ length: 50 }, (_, i) => ({ at: i, from: 'Team x', to: 'Team y', reason: `old ${i}`, kind: 'idle' }))
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { switches: old } }) })
+  await worker.request('usage.refresh')
+  const history = switchHistory(worker)
+  assert.equal(history.length, 50)
+  assert.equal(history[0].reason, 'old 1')
+  assert.deepEqual([history[49].kind, history[49].to], ['must', 'Team b'])
 })
 
 test('a waiting Claude on a full account gets a notification, once', async () => {
@@ -464,7 +632,6 @@ const fable = (used: number | null) => ({
 })
 const noCredits = { credits: { enabled: false, usable: false, used: null, limit: null, currency: null } }
 const credits = (used: number) => ({ credits: { enabled: true, usable: used < 200, used, limit: 200, currency: 'USD' } })
-const lastBar = (w: TestWorker) => w.host.callsOf('statusBar.update').at(-1) as { text: string; tone: string; tooltip: string }
 
 test('mode 1 by default: moves off an account whose plan has no Fable at once, and says Fable in the status bar', async () => {
   const selected = fakeBackend(
@@ -606,6 +773,7 @@ test('mode 1 pays with usage credits only once 5h/7d are used up, says so, and g
   assert.ok(worker.logs.some((line) => line === 'stage: paid -> opus (mode fable-opus-paid)'))
   bar = lastBar(worker)
   assert.ok(!bar.text.includes('付费中'))
+  assert.deepEqual(switchHistory(worker).map((e) => e.kind), ['must', 'must'], 'both moves are urgent: out of quota, then back to plan quota')
 })
 
 test('mode 2 goes to usage credits before Opus; mode 3 never counts Fable', async () => {

@@ -34,6 +34,10 @@ export type Snapshot = {
   /** The thresholds the rows were judged by, for the panel's wording, with `mode` (the panel's switch
    *  mode, kept in the plugin's storage). Snapshots from 1.3.8 carry `needFable` instead. */
   rules?: Rules
+  /** Another account is better by the switch gap, but the switch waits until every Claude session
+   *  has been quiet for an hour, so open chats need not reread on the new account. `since`: when
+   *  this wait began. Null or absent when nothing waits. */
+  waiting?: { toId: string; to: string; since: number } | null
 }
 
 declare module 'orca' {

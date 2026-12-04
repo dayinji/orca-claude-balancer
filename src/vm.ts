@@ -103,8 +103,28 @@ export function recommendedRow(data: Snapshot): UsageRow | null {
   return best
 }
 
-/** Why to move to the recommended account, in one clause. */
+/** The account a switch that can wait is waiting for, while auto-switch is on; else null. */
+function waitingFor(data: Snapshot): NonNullable<Snapshot['waiting']> | null {
+  return data.autoSwitch !== false && data.waiting ? data.waiting : null
+}
+
+/** "Team B fits better; it waits until chats are idle for an hour…", or '' when nothing waits. */
+export function waitingLine(data: Snapshot): string {
+  const waiting = waitingFor(data)
+  if (!waiting) return ''
+  const team = displayTeam(waiting.to)
+  return tr(
+    `${team} fits better; switching once chats are idle for an hour, so ongoing chats need not reread`,
+    `${team} 更合适，等聊天都空闲 1 小时后再换，免得正在进行的聊天重读一遍`
+  )
+}
+
+/** Why to move to the recommended account, in one clause. While a switch to it waits for idle
+ *  chats, that wait instead. */
 export function suggestionReason(data: Snapshot, recommended: UsageRow, now: number): string {
+  if (waitingFor(data)?.toId === recommended.id) {
+    return tr('switching once chats are idle for an hour, so ongoing chats need not reread', '等聊天都空闲 1 小时后再换，免得正在进行的聊天重读一遍')
+  }
   const rules = data.rules ?? DEFAULT_RULES
   const active = snapshotActiveRules(data)
   const current = data.rows.find((row) => row.id === data.currentId) ?? null
@@ -279,6 +299,9 @@ export type ViewModel = {
   total: number
   current: { name: string; f5: number | null; f7: number | null; left7: number | null; system: boolean; error: string | null; fable: string } | null
   suggestion: { id: string; name: string; in7: string; left7: number; reason: string } | null
+  /** A switch that waits for idle chats, in one line; '' when nothing waits. Styles whose
+   *  suggestion shows no reason show this instead. */
+  waiting: string
   allFull: boolean
   /** The mode and the stage switching runs by now, for the top of the panel. */
   notice: StageNotice
@@ -422,6 +445,7 @@ export function buildVM(data: Snapshot, state: { busy: boolean; message: string 
         }
       : null,
     suggestion,
+    waiting: waitingLine(data),
     allFull: !recommended,
     notice,
     mode: modeOf(rules),

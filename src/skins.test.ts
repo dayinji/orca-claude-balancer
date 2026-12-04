@@ -134,6 +134,25 @@ test('every style shows the auto-switch-off hint and Chinese text', () => {
   setLang('en')
 })
 
+test('every style says when a switch waits for idle chats, and only while auto-switch is on', () => {
+  setLang('zh')
+  for (const style of STYLE_KEYS) {
+    const waiting: Snapshot = { ...sample(style), waiting: { toId: 'personal', to: 'Personal', since: NOW - H } }
+    const html = renderPanel(waiting, idle, NOW)
+    assert.match(html, /等聊天都空闲 1 小时后再换，免得正在进行的聊天重读一遍/, `${style}: waiting`)
+    assert.ok(!renderPanel({ ...waiting, autoSwitch: false }, idle, NOW).includes('等聊天都空闲'), `${style}: not while auto-switch is off`)
+    assert.ok(!renderPanel(sample(style), idle, NOW).includes('等聊天都空闲'), `${style}: nothing waits`)
+  }
+  assert.match(
+    renderPanel({ ...sample('classic'), waiting: { toId: 'personal', to: 'Personal', since: NOW } }, idle, NOW),
+    /建议换到 <b>Personal<\/b><span class="muted"> · 等聊天都空闲 1 小时后再换，免得正在进行的聊天重读一遍<\/span>/
+  )
+  setLang('en')
+  const vm = buildVM({ ...sample('quiet'), waiting: { toId: 'personal', to: 'Personal', since: NOW } }, idle, NOW)
+  assert.equal(vm.waiting, 'Personal fits better; switching once chats are idle for an hour, so ongoing chats need not reread')
+  assert.equal(vm.suggestion?.reason, 'switching once chats are idle for an hour, so ongoing chats need not reread')
+})
+
 test('the view model marks current, recommended, over-limit and locked', () => {
   setLang('en')
   const vm = buildVM(sample('quiet'), idle, NOW)

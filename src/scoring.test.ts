@@ -82,6 +82,18 @@ test('switches only past the margin; over the candidate limit alone is no reason
   assert.equal(decide([busy], 'cur', DEFAULT_RULES, NOW).switchTo, null)
 })
 
+test('only a switch by the score gap can wait; one the current account needs is urgent', () => {
+  const current = acct('cur', 0, 50, 50)
+  const much = acct('much', 0, 40, 20)
+  const gap = decide([current, much], 'cur', DEFAULT_RULES, NOW)
+  assert.equal(gap.switchTo?.id, 'much')
+  assert.equal(gap.urgent, false, 'the current account still has quota: this can wait')
+  const locked = decide([{ ...current, locked: 'org_disabled' }, much], 'cur', DEFAULT_RULES, NOW)
+  assert.equal(locked.urgent, true)
+  assert.equal(decide([current, much], 'gone', DEFAULT_RULES, NOW).urgent, true, 'the default is not a managed account')
+  assert.equal(decide([current, acct('slightly', 0, 45, 50)], 'cur', DEFAULT_RULES, NOW).urgent, false, 'no switch')
+})
+
 test('recognizes Claude Code limit messages', () => {
   assert.ok(looksLimited(['', "  ⎿  You've hit your limit · resets 5pm (Asia/Shanghai)"]))
   assert.ok(looksLimited(['Claude usage limit reached. Your limit will reset at 5pm']))
@@ -260,6 +272,7 @@ test('Extended 5 (no Fable in its plan) is left at once in modes 1 and 2, kept i
     assert.equal(out?.reason, '不能用 Fable（套餐不含 Fable）')
     assert.equal(out?.switchTo?.id, 'ext2')
     assert.equal(decide(rows, 'ext5', rules, NOW).switchTo?.id, 'ext2', 'even with failover off')
+    assert.equal(decide(rows, 'ext5', rules, NOW).urgent, true, 'no Fable in the Fable stage cannot wait')
   }
   assert.equal(failover(rows, 'ext5', MODE3, NOW), null, 'mode 3: nothing to leave for')
   assert.equal(decide(rows, 'ext5', MODE3, NOW).switchTo, null)
@@ -373,6 +386,7 @@ test('paying: no switching between paying accounts; leave when the credits stop;
   const capped = [{ ...a, credits: atLimit }, b, unlimited]
   assert.equal(failover(capped, 'a', MODE1, NOW)?.reason, '用量额度已到上限或不能付费')
   assert.equal(failover(capped, 'a', MODE1, NOW)?.switchTo?.id, 'u')
+  assert.equal(decide(capped, 'a', MODE1, NOW).urgent, true, 'usage credits that cannot pay cannot wait, even with failover off')
   // An account's 5h resets: plan quota again, so move at once, though its score is tiny.
   const back = [a, b, fab('o', 100, {}, 90, 160)] // 10% over 160h: a tiny score
   assert.equal(activeStage(back, 'a', MODE1), 'opus')
@@ -512,12 +526,13 @@ test('the status bar tooltip carries Fable for eight long names within 256 chara
 
 test('the rules name the mode, its stages, and that usage credits are real money', () => {
   const lines = rulesLines(MODE1)
-  assert.equal(lines.length, 5)
+  assert.equal(lines.length, 6)
   assert.match(lines[0], /换号模式「Fable 优先」：Fable → Opus → 用量付费。按顺序用第一个还有账号可用的阶段/)
   assert.match(lines[1], /Fable 阶段还得有 Fable 周额度且 Fable < 95%/)
   assert.match(lines[2], /从用量付费回到套餐额度也是立即换（5h 85%、Fable 95% 起每分钟检查）/)
-  assert.match(lines[3], /付费账号之间不来回换/)
-  assert.match(lines[4], /用量额度是真钱：只有用量付费阶段才会为它选账号，本月剩得多的先用。在 Opus 阶段/)
+  assert.match(lines[3], /高 30% 才换，而且要等本机所有 Claude 会话都空闲满 1 小时再换；付费账号之间不来回换/)
+  assert.match(lines[4], /^为什么要等：每个 Claude team 是一个单独的组织。.*Claude can’t use thinking from another organization.*插件去不掉/)
+  assert.match(lines[5], /用量额度是真钱：只有用量付费阶段才会为它选账号，本月剩得多的先用。在 Opus 阶段/)
   assert.match(rulesLines(MODE2)[0], /「坚持 Fable」：Fable → 用量付费 → Opus/)
   assert.match(rulesLines(MODE3)[0], /「Opus 为主」：Opus → 用量付费/)
   assert.ok(!rulesLines(MODE3).slice(1).join('').includes('Fable'))
