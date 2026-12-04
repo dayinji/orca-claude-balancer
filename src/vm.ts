@@ -62,6 +62,9 @@ const WEEKDAYS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五',
 const WEEKDAYS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const pad = (n: number) => String(n).padStart(2, '0')
 const hm = (at: number) => `${pad(new Date(at).getHours())}:${pad(new Date(at).getMinutes())}`
+
+/** The clock time alone, "00:39": enough for a 5h reset, which is never more than five hours away. */
+export const timeOfDay = hm
 const dayStart = (ms: number) => new Date(new Date(ms).toDateString()).getTime()
 const daysFrom = (at: number, now: number) => Math.round((dayStart(at) - dayStart(now)) / 86_400_000)
 

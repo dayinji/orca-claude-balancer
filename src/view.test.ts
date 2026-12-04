@@ -129,6 +129,18 @@ test('a low bar turns amber, a used-up window bolds when it comes back, a plan w
   assert.match(tileOf(out, 'a'), /<em>F<\/em><span data-num="a:f" data-v="0">0<\/span><\/span><span class="r back"><span class="rs">明天<\/span>/)
 })
 
+test('a 5h reset past midnight shows the time alone in the tile, the day in its details', () => {
+  const late = new Date(2026, 11, 4, 22, 10).getTime()
+  const rows = [acct('a', 'Team Alpha', 40, 40, 40, { fiveHourResetsAt: late + 2.5 * H }), acct('b', 'Team Beta', 10, 10, 10)]
+  const html = renderPanel(snap(rows, 'b'), { ...idle, open: 'a' }, late)
+  assert.match(tileOf(html, 'a'), /<em>5h<\/em><span data-num="a:5" data-v="60">60<\/span><\/span><span class="r">00:40<\/span>/)
+  assert.match(tileOf(html, 'a'), /<p>5h <b>明天 00:40<\/b> 重置<\/p>/)
+})
+
+test('a long name gives way to its tags, which keep their words', () => {
+  assert.match(panelCss(), /\.tags \{ flex:0 0 auto; max-width:64%;/)
+})
+
 test('a 5h window that has not started shows no reset; its details say so', () => {
   const html = renderPanel(snap(team(), 'a'), idle, NOW)
   const gamma = tileOf(html, 'g')

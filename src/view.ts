@@ -6,7 +6,7 @@ import { tr } from './i18n'
 import { DEFAULT_PREFS, type MenuPrefs } from './prefs'
 import type { Snapshot, UsageRow } from './protocol'
 import { BASE_CSS, gearButton, ICON } from './theme'
-import { isOff, kindLabel, nextRow, panelStatus, pastWhen, recentSwitches, shortWhen, snapshotActiveRules, tileOrder, tileWhen } from './vm'
+import { isOff, kindLabel, nextRow, panelStatus, pastWhen, recentSwitches, shortWhen, snapshotActiveRules, timeOfDay, tileOrder, tileWhen } from './vm'
 import {
   advice,
   clock,
@@ -235,7 +235,8 @@ function cols(row: UsageRow, data: Snapshot, now: number): Col[] {
     key: '5',
     label: '5h',
     left: known(row.fiveHour),
-    reset: !row.error && row.fiveHourResetsAt !== null ? clock(row.fiveHourResetsAt, now) : '',
+    // Within five hours, so the clock time says it, even past midnight; the details say the day.
+    reset: !row.error && row.fiveHourResetsAt !== null ? timeOfDay(row.fiveHourResetsAt) : '',
     resetLong: '',
     back: !row.error && (row.fiveHour ?? 0) >= leave.leaveFiveHour
   }
@@ -420,7 +421,7 @@ const PANEL_CSS = `
 .nm { flex:1 1 auto; min-width:0; font-size:12.5px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.3; }
 .cur .nm { font-weight:650; }
 .off .nm, .err .nm { color:var(--orca-muted-foreground); }
-.tags { flex:0 12 auto; min-width:0; font-size:10.5px; color:var(--orca-muted-foreground); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.35; }
+.tags { flex:0 0 auto; max-width:64%; min-width:0; font-size:10.5px; color:var(--orca-muted-foreground); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.35; }
 .tags .acc { color:var(--bar); font-weight:600; }
 .selbox { position:absolute; inset:0; border-radius:9px; background:var(--bar-soft); box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--bar) 40%, transparent); z-index:1; pointer-events:none; }
 .cols { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:2px; margin-top:8px; }
