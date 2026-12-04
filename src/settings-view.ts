@@ -43,6 +43,17 @@ function toggleRow(key: string, label: string, hint: string, on: boolean): strin
   return `<div class="row"><div class="rl"><span>${esc(label)}</span><small>${esc(hint)}</small></div><button class="tg${on ? ' on' : ''}" role="switch" aria-checked="${on}" data-action="setting" data-key="${key}" data-value="${on ? 'false' : 'true'}" aria-label="${esc(label)}"><i></i></button></div>`
 }
 
+/** "Continue stuck sessions on the new default": kept in the plugin's storage, not a setting, so
+ *  it has its own action. */
+function continueRow(on: boolean): string {
+  const label = tr('Continue stuck sessions on the new default', '停在上限的会话换到新默认号接着跑')
+  const hint = tr(
+    'Ends the process of a session stuck at the limit and sends it “Continue” for you. Relies on how Orca works inside, so an Orca update may break it; background commands still running in that session are lost, and a worker’s coordinator gets a “worker exited” alert.',
+    '会结束停在上限的会话进程，并替你发「继续」。靠的是 Orca 的内部行为，Orca 升级后可能失效；会话里没跑完的后台命令会丢，派 worker 的 bot 会收到一条「worker 退出」提醒。'
+  )
+  return `<div class="row"><div class="rl"><span>${esc(label)}</span><small>${esc(hint)}</small></div><button class="tg${on ? ' on' : ''}" role="switch" aria-checked="${on}" data-action="continue-stuck" data-on="${on ? 'false' : 'true'}" aria-label="${esc(label)}"><i></i></button></div>`
+}
+
 function numberRow(key: string, label: string, hint: string, value: number, min: number, max: number, suffix = '%'): string {
   return `<div class="row"><div class="rl"><span>${esc(label)}</span><small>${esc(hint)}</small></div><label class="num"><input type="number" inputmode="numeric" data-setting="${key}" min="${min}" max="${max}" step="1" value="${value}" aria-label="${esc(label)}"><span>${suffix}</span></label></div>`
 }
@@ -75,9 +86,9 @@ const n = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v
 /** Live miniatures for the Appearance section: one of the chosen style, one per tile. */
 export type Miniatures = { preview: string; thumbs: Partial<Record<StyleKey, string>> }
 
-/** `mode` is the panel's own switch mode (kept in the plugin's storage, not in Orca's settings), as
- *  the snapshot reports it. */
-export function renderSettings(values: Record<string, unknown>, minis?: Miniatures, mode: Mode = DEFAULT_MODE): string {
+/** `mode` is the panel's own switch mode and `continueStuck` its "Continue stuck sessions" switch
+ *  (both kept in the plugin's storage, not in Orca's settings), as the snapshot reports them. */
+export function renderSettings(values: Record<string, unknown>, minis?: Miniatures, mode: Mode = DEFAULT_MODE, continueStuck = false): string {
   const prefs = normalizePrefs(values)
   const minutes = n(values.refreshMinutes, 10)
   const choices = PAGE_REFRESH_CHOICES.includes(minutes) ? PAGE_REFRESH_CHOICES : [...PAGE_REFRESH_CHOICES, minutes].sort((a, b) => a - b)
@@ -108,6 +119,7 @@ export function renderSettings(values: Record<string, unknown>, minis?: Miniatur
     ${numberRow('sevenDaySkip', tr('Candidate limit · 7d', '候选上限 · 7d'), tr('Same, for the 7-day window', '7 天窗口同理'), n(values.sevenDaySkip, DEFAULT_RULES.sevenDaySkip), 1, 100)}
     ${numberRow('switchMarginPercent', tr('Switch gap', '切换门槛'), tr('How much better another account must score', '别的账号评分要高出多少'), n(values.switchMarginPercent, DEFAULT_RULES.switchMarginPercent), 0, 1000)}
   </div><p class="hint">${tr('The same settings as Orca → Settings → Plugins → Claude Balancer (the switch mode is only here).', '与 Orca 设置 → 插件 → Claude Balancer 中的设置相同（「换号模式」只在这里）。')}</p></section>
+  <section><h2>${tr('Stuck sessions', '停在上限的会话')}</h2><div class="rows">${continueRow(continueStuck)}</div></section>
   <p class="again"><button class="lnk" data-action="welcome-show">${tr('Show the welcome again', '重新显示欢迎页')}</button></p>
 </div>`
 }

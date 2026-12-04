@@ -38,6 +38,10 @@ export type Snapshot = {
    *  has been quiet for an hour, so open chats need not reread on the new account. `since`: when
    *  this wait began. Null or absent when nothing waits. */
   waiting?: { toId: string; to: string; since: number } | null
+  /** "Continue stuck sessions on the new default" (kept in the plugin's storage, off by default):
+   *  a Claude chat stopped at its account's limit while the default has room gets its process
+   *  ended and a "Continue" message, so Orca resumes it on the default. */
+  continueStuck?: boolean
 }
 
 declare module 'orca' {
@@ -65,6 +69,8 @@ declare module 'orca' {
     /** The switch mode on the settings page: kept in the plugin's storage (not a setting), then
      *  every account is read again and the rules run. */
     'mode.set': { input: { mode: Mode }; output: Snapshot }
+    /** Turns "Continue stuck sessions on the new default" on or off (kept in the plugin's storage). */
+    'continueStuck.set': { input: { on: boolean }; output: Snapshot }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel after a refresh or a selection. */

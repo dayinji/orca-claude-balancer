@@ -56,9 +56,10 @@ export function hydrateShadowRoots(root: ParentNode): void {
  *  Without data (first run) the tiles fall back to colour swatches and there is no preview. */
 export function settingsPage(values: Record<string, unknown>, data: Snapshot | null): string {
   const mode = modeOf(data?.rules ?? DEFAULT_RULES)
-  if (!data || data.rows.length === 0) return renderSettings(values, undefined, mode)
+  const continueStuck = data?.continueStuck === true
+  if (!data || data.rows.length === 0) return renderSettings(values, undefined, mode, continueStuck)
   const chosen = normalizePrefs(values).style
   const thumbs: Partial<Record<StyleKey, string>> = {}
   for (const key of STYLE_KEYS) thumbs[key] = miniature(data, key, { rows: 2, zoom: 0.42, cls: 'pv-thumb' })
-  return renderSettings(values, { preview: miniature(data, chosen, { rows: 2, zoom: 0.78, cls: 'pv-main' }), thumbs }, mode)
+  return renderSettings(values, { preview: miniature(data, chosen, { rows: 2, zoom: 0.78, cls: 'pv-main' }), thumbs }, mode, continueStuck)
 }

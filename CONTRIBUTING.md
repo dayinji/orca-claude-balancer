@@ -25,6 +25,8 @@ git config --local user.email 8064068+dayinji@users.noreply.github.com
 | `src/renew-watch.ts` | When to notify that an account's sign-in is not getting renewed, and the stored history of renewals. Pure rules |
 | `src/scoring.ts` | Pure rules: candidate limit, leave threshold, switch gap, score, wording |
 | `src/quiet.ts` | When a switch that can wait may run (every Claude session quiet for an hour, the prompt cache's lifetime), and the stored history of switches. Pure rules |
+| `src/stuck.ts` | "Continue stuck sessions on the new default" (off by default): which Claude process runs a stopped Chat, whether to end it, and the steps (SIGTERM, wait, “Continue”, check the restart). Pure rules; processes and the CLI come in through `StuckIo` |
+| `src/procs.ts` | The real `StuckIo`: `ps`, SIGTERM after checking the pid is still the same process, `orca agent send` |
 | `src/view.ts` | The panel's markup and styles as pure functions of the worker's snapshot (first-run guides and the welcome card included) |
 | `src/panel.ts` | The HTML panel: draws `view.ts`, wires buttons to worker requests |
 | `src/i18n.ts` | `tr(english, chinese)`; the panel passes Orca's locale to the worker |
@@ -47,7 +49,7 @@ orca plugin dev request . usage.refresh --json       # call a worker handler dir
 orca plugin dev request . usage.poll --json          # what the fast-poll timer runs
 ```
 
-Tests use a fake backend (`globalThis.__claudeBalancerBackend`), so they never touch real accounts. Most cases pin the Chinese UI with `setLang('zh')`; `view.test.ts` also covers English.
+Tests use a fake backend (`globalThis.__claudeBalancerBackend`) and fake processes (`globalThis.__claudeBalancerStuckIo`), so they never touch real accounts or sessions. To try the stuck-session steps for real, start a test Chat of your own and run `moveSession(realStuckIo, …)` from a small script against that Chat only; never against a session someone else runs. Most cases pin the Chinese UI with `setLang('zh')`; `view.test.ts` also covers English.
 
 ## Store images
 

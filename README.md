@@ -32,6 +32,7 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
   - **Switch gap** (default 30%): otherwise it switches only when another account scores at least that much higher, and only once every Claude session has been idle for an hour (see [Why it switches as little as possible](#why-it-switches-as-little-as-possible)). Going over the candidate limit alone never moves the current account.
 - **Auto-switch master toggle.** One switch at the top of the panel (also in Settings and the command palette) turns all automatic switching off. The plugin then only suggests, and **Set as default** is one click away.
 - **Notifications** when it switches, and when a waiting Claude session's account is out of 5-hour quota (with how to carry on with another account).
+- **Continue stuck sessions on the new default** (off by default): ends the process of a Chat or worker stuck at an old account's limit and sends it “Continue”, so Orca resumes it on the default. See [below](#continue-stuck-sessions-on-the-new-default-off-by-default) for exactly when it acts and what it costs.
 - **Seven panel styles** and a **language switch** (Auto, English, 简体中文); light and dark themes.
 - **Refreshes when you open the panel** (if the data is over a minute old), and on a timer you choose: off, 1, 5, 10 or 30 minutes.
 
@@ -92,7 +93,7 @@ Pick a look from the gear in the panel header → **Settings → Appearance**. E
 
 ## Settings
 
-The gear in the panel header opens a settings page with five sections. They are the same settings as Orca → Settings → Plugins → Claude Balancer, kept in sync both ways.
+The gear in the panel header opens a settings page with six sections. Apart from the switch mode and **Stuck sessions**, they are the same settings as Orca → Settings → Plugins → Claude Balancer, kept in sync both ways.
 
 <img src="assets/styles/settings-en.png" width="300" alt="The settings page: Appearance tiles, Language, Refresh and Switching">
 
@@ -101,6 +102,7 @@ The gear in the panel header opens a settings page with five sections. They are 
 - **Language:** Auto (follows Orca), English or 简体中文, for the panel, the status bar and notifications. Command palette titles are fixed in the plugin manifest, so they stay bilingual.
 - **Refresh:** off (manual only), 1, 5, 10 (default) or 30 minutes. Very short intervals can hit Anthropic's rate limit; near the leave threshold the current account is still checked every minute, whatever this is set to. Opening the panel also refreshes when the data is more than a minute old.
 - **Switch mode:** one line per mode with its order (Fable first, Stick to Fable, Opus first; see above). Only on this page.
+- **Stuck sessions:** **Continue stuck sessions on the new default**, off by default (see [below](#continue-stuck-sessions-on-the-new-default-off-by-default)). Only on this page.
 - **Switching:**
 
 | Setting | Default |
@@ -113,14 +115,40 @@ The gear in the panel header opens a settings page with five sections. They are 
 | Switch gap % | 30 |
 | Notify when a waiting Claude session is out of quota (Orca Settings only) | on |
 | Switch mode (this settings page only) | Fable first |
+| Continue stuck sessions on the new default (this settings page only) | off |
 
-The plugin cannot see which model a session runs (Orca's plugin API does not say, and each Chat or agent picks its own), so the **switch mode** is yours to set. It is kept in the plugin's own storage rather than in Orca's settings.
+The plugin cannot see which model a session runs (Orca's plugin API does not say, and each Chat or agent picks its own), so the **switch mode** is yours to set. It and the stuck-sessions switch are kept in the plugin's own storage rather than in Orca's settings.
 
 A leave threshold set below the candidate limit counts as the candidate limit, so an account you just left is not picked straight back.
 
+## Continue stuck sessions on the new default (off by default)
+
+A Claude Chat or worker that hits its account's usage limit keeps that account for as long as its Claude process runs. Orca starts a Chat again on the current default only once the Chat owes no work. While a worker's task is open, a background command runs, a message is queued, or a question waits, the old process stays. So “Continue” fails at once, even after the plugin has moved the default. Turn this on under **Stuck sessions** on the settings page, and the plugin restarts such a session on the default for you.
+
+It acts on a session only when all of these hold:
+
+- It is an Orca Chat or worker on this Mac. Not a terminal session, not Claude started outside Orca, not a session on an SSH host.
+- Its turn ended on an error: Orca reports the turn as failed. Never while the turn runs or asks you something.
+- Exactly one Claude process runs the session. Orca's launcher started it, and it is signed in to an Orca account (`CLAUDE_CONFIG_DIR` under Orca's `claude-profiles`).
+- That account is out of quota and is not the current default. Out of quota: 5h or 7d at 99% or more, locked, or, for a Fable session, Fable used up.
+- The default has room: under its candidate limits and not locked (and with Fable left, for a Fable session).
+- Nothing of the turn still runs in the background. Background means Orca still reports the session as working, or a Bash-tool shell runs under the process. Such a session is left alone, with a notification saying why. The plugin looks again when it stops.
+
+It checks when a session stops, since the default may have moved before. It checks again whenever the default moves, since a session may have stopped before.
+
+Then it checks once more that the pid is still the same process (start time, command line, `CLAUDE_CONFIG_DIR`) and sends it SIGTERM, never SIGKILL. It waits up to 20 seconds for the process to exit, then sends the Chat “Continue” with `orca agent send`. It waits up to 90 seconds for Orca to start the session again, signed in to the default. You get one notification: “<session> continues on <account>”, or what went wrong. Each stopped process gets one try. After a failed try, the plugin leaves that session alone for good. Every try goes into the switch history (`switches` in the plugin's storage, kind `continue`) and the log.
+
+What it costs:
+
+- It relies on how Orca works inside. The plugin API has no way to message a Chat or restart its process, so this uses `ps`, a signal and the `orca` command line instead. An Orca update may break it. When it does not find what it expects, it does nothing.
+- Background commands still running in the session end with its process. The plugin leaves a session alone when it can see such commands; it sees subagents only through Orca's status.
+- For a worker, Orca at once sends its coordinator a high-priority “Worker exited without reporting” alert. The plugin's “Continue” restarts the worker a few seconds later, but the alert stays. The plugin's own notification says so.
+
+In tests on Orca 1.4.287, a Chat restarted with its conversation intact about 3 seconds after the signal. So did a worker, which kept its task open.
+
 ## Limits
 
-- A switch changes the default account. Each Claude process keeps the account it started with; Orca starts most Chat messages on the current default, so a Chat usually moves on its next message. A process that stays open keeps the old account: if a Chat still shows “Claude limit hit” after a switch, click ⇆ **Switch account** in that bar at the bottom of the Chat. An orchestration worker whose task is still open keeps its process, and its account, until the task ends: hand it off to another agent from that bar, or let it continue after the limit resets. The plugin does not move a running session itself.
+- A switch changes the default account. Each Claude process keeps the account it started with; Orca starts most Chat messages on the current default, so a Chat usually moves on its next message. A process that stays open keeps the old account: if a Chat still shows “Claude limit hit” after a switch, click ⇆ **Switch account** in that bar at the bottom of the Chat. An orchestration worker whose task is still open keeps its process, and its account, until the task ends: hand it off to another agent from that bar, or let it continue after the limit resets. The plugin moves such a session itself only with [Continue stuck sessions](#continue-stuck-sessions-on-the-new-default-off-by-default) on.
 - A running terminal session keeps its account until Claude is restarted in that terminal.
 - The plugin API does not say which account a running session uses, so the limit reminder looks at the default account when the session stopped plus the terminal's own usage-limit text.
 - An account nobody uses stops answering after about 8 hours, until Claude Code renews its sign-in. The plugin has Claude Code do that: for an idle account whose token has lapsed or is about to (Claude Code renews only within five minutes of the expiry) it runs the newest `claude` it finds with `-p /usage` (no model call, no quota), in an empty temporary directory, without your hooks, plugins, MCP servers or a transcript. Only if that does not renew the token it makes one minimal call to the cheapest model (about 1,000 input tokens), at most once per account every 7 hours. The plugin itself never reads or sends a refresh token. Accounts with a running session are left to renew themselves.
@@ -131,7 +159,7 @@ A leave threshold set below the candidate limit counts as the candidate limit, s
 
 ## Privacy
 
-Everything runs on your Mac. The plugin talks only to the `orca` command line on your machine, the macOS keychain (read only), your own `claude` (to renew an idle sign-in) and `api.anthropic.com` (each account's own usage). It sends nothing anywhere else and collects no telemetry. Logs (`orca plugin logs`) contain account names, percentages and, for renewals, the path and version of the `claude` used; never a token.
+Everything runs on your Mac. The plugin talks only to the `orca` command line on your machine, the macOS keychain (read only), your own `claude` (to renew an idle sign-in) and `api.anthropic.com` (each account's own usage). With Continue stuck sessions on, it also reads the process list (`ps`), and the environment of the Claude process of a stopped session, to find which account it runs on. It sends nothing anywhere else and collects no telemetry. Logs (`orca plugin logs`) contain account names, percentages and, for renewals, the path and version of the `claude` used; never a token.
 
 ## Uninstall
 

@@ -3,6 +3,7 @@ import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 
 import type { Backend } from './backend'
 import type { SwitchRecord } from './quiet'
 import type { AccountUsage } from './scoring'
+import type { ChatProcess, StuckIo } from './stuck'
 import * as main from './worker'
 import { setLang } from './i18n'
 
@@ -865,4 +866,201 @@ test('when the network is what keeps a sign-in from renewing, the notification s
   assert.equal(notes[0].title, 'Team b 读不到额度：网络问题')
   assert.match(notes[0].body, /连不上 Anthropic 的接口，所以这个账号的登录没法续期（network not ready: HTTP 403 without a request id.*请检查网络、VPN 或代理/)
   assert.ok(worker.logs.some((l) => l.startsWith('quota unreadable for 30 min, network not ready: Team b')))
+})
+
+// "Continue stuck sessions on the new default" (stuck.ts): the worker's side, with fake processes.
+
+const STUCK_SID = '0b7e1c52-9a43-4d0e-8f6a-2c1d3e4f5a6b'
+const STUCK_ORCA = '5f2d8c1a-3b4e-4f6a-9c7d-8e9f0a1b2c3d'
+
+/** A chat whose turn ended on an error, as Orca reports it: main agent done with outcome failure. */
+function stopped(over: { state?: 'done' | 'working'; lead?: 'done' | 'working'; outcome?: 'failure' | 'success' } = {}) {
+  return {
+    workspaceId: 'w1',
+    paneKey: `structured-agent-session-${STUCK_ORCA}:8bba1f04-c0d3-490d-a42c-6b1570341f20`,
+    title: 'Port the parser',
+    state: over.state ?? 'done',
+    receivedAt: 1,
+    sessionId: STUCK_SID,
+    mainAgent: { state: over.lead ?? 'done', outcome: over.outcome ?? 'failure', stateStartedAt: 1 }
+  } as const
+}
+
+/** Processes as a fake: one Orca chat process for the session on `home`; SIGTERM ends it, a
+ *  message makes "Orca" start it again on `resumeHome`. */
+function fakeProcesses(home: string, options: { resumeHome?: string; shells?: number; sendFails?: boolean } = {}) {
+  let next = 4242
+  let running: ChatProcess[] = [
+    { pid: 601, ppid: 600, started: 'Fri Dec 4 10:00:00 2026', command: `claude --resume=${STUCK_SID}`, sessionId: STUCK_SID, configDir: home, model: 'claude-opus-5-5', shells: options.shells ?? 0 }
+  ]
+  const calls = { find: 0, terminated: [] as number[], sent: [] as [string, string][] }
+  const io: StuckIo = {
+    async find(sessionId) {
+      calls.find++
+      return running.filter((p) => p.sessionId === sessionId)
+    },
+    async terminate(proc) {
+      calls.terminated.push(proc.pid)
+      running = running.filter((p) => p.pid !== proc.pid)
+      return true
+    },
+    async alive(proc) {
+      return running.some((p) => p.pid === proc.pid)
+    },
+    async send(id, text) {
+      if (options.sendFails) throw new Error('chat not found')
+      calls.sent.push([id, text])
+      const was = running[0] ?? null
+      running = [{ ...(was ?? { pid: 0, ppid: 600, started: '', command: '', sessionId: STUCK_SID, model: null, shells: 0 }), pid: next++, configDir: options.resumeHome ?? '/h/b', shells: 0 }]
+    },
+    async sleep() {}
+  }
+  ;(globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo = io
+  return {
+    calls,
+    /** Orca started another process for the session (a person continued it). */
+    restart(home2: string) {
+      running = [{ ...running[0], pid: next++, configDir: home2 }]
+    }
+  }
+}
+
+/** Lets the work a publish started on its own (looking again at stuck sessions) finish. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+const listed = (state: 'done' | 'working') => ({
+  'agents.list': { agents: [{ terminalId: null, title: 'Port the parser', agent: 'claude', state, stateStartedAt: 1, sessionId: STUCK_SID, task: { title: 'Port the parser' } }] }
+})
+
+test('continue stuck sessions is off by default: a stuck chat is never touched', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ results: listed('done') }) })
+  assert.equal((await worker.request('usage.refresh')).continueStuck, false)
+  await worker.emit('agent.status.changed', stopped())
+  assert.equal(procs.calls.find, 0, 'not even a process lookup')
+  assert.deepEqual(procs.calls.terminated, [])
+  assert.deepEqual(procs.calls.sent, [])
+})
+
+test('turned on in the panel, it is stored and shown; turned off again, it stops', async () => {
+  fakeBackend({ a: {}, b: {} }, 'a')
+  fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost() })
+  assert.equal((await worker.request('continueStuck.set', { on: true })).continueStuck, true)
+  assert.equal(worker.host.data().storage.continueStuck, true)
+  assert.ok(worker.logs.includes('continue stuck sessions on'))
+  assert.equal((await worker.request('continueStuck.set', { on: false })).continueStuck, false)
+  assert.equal(worker.host.data().storage.continueStuck, false)
+})
+
+test('a chat that hits the limit of an account the plugin already moved away from continues on the default', async () => {
+  // Timing 2: the default is b already; the chat's process still runs on a and now hits a's limit.
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [601])
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
+  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.deepEqual(notes.at(-1), {
+    title: 'Port the parser 已换到 Team b 接着跑',
+    body: '它停在了 Team a 的额度上限；插件已把它换到 Team b，并替你发了「继续」。派它的 bot 会收到一条「worker 没汇报就退出了」，它其实已经接着跑了。'
+  })
+  const record = switchHistory(worker).at(-1)
+  assert.equal(record?.kind, 'continue')
+  assert.equal(record?.from, 'Team a')
+  assert.equal(record?.to, 'Team b')
+  assert.equal(record?.reason, 'Port the parser: resumed')
+  assert.ok(worker.logs.includes('switch [continue]: Team a -> Team b (Port the parser: resumed) · pid 601 -> 4242'))
+  // The same stop reported again: the session now runs on b, which has room. Nothing more.
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [601])
+})
+
+test('a chat stuck on the default continues once the default moves to an account with room', async () => {
+  // Timing 1: the chat stops on a while a is still the default; then b becomes the default.
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ settings: { autoFailover: false, autoSelect: false }, storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [], 'its account is still the default')
+  assert.ok(worker.logs.some((l) => l.startsWith('continue: Port the parser left alone (same-account')))
+  await worker.request('account.select', { id: 'b' })
+  await settle()
+  assert.deepEqual(procs.calls.terminated, [601])
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
+  assert.ok(worker.logs.some((l) => /^continue: Port the parser: ending pid 601 on Team a \(claude-opus-5-5\) to resume it on Team b \(the default moved\)$/.test(l)))
+})
+
+test('a stuck chat that moved on by itself before the switch is left alone', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ settings: { autoFailover: false, autoSelect: false }, storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  // A person continued it: a new turn runs.
+  await worker.emit('agent.status.changed', stopped({ state: 'working', lead: 'working' }))
+  await worker.request('account.select', { id: 'b' })
+  await settle()
+  assert.deepEqual(procs.calls.terminated, [])
+})
+
+test('nothing is ended while the turn runs, after a normal end, or when the default has no room', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 97 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ settings: { autoFailover: false, autoSelect: false }, storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped({ state: 'working', lead: 'working' }))
+  await worker.emit('agent.status.changed', stopped({ outcome: 'success' }))
+  assert.equal(procs.calls.find, 0, 'a running or finished turn needs no process lookup')
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [], 'b is over its candidate limit')
+  assert.ok(worker.logs.some((l) => l.startsWith('continue: Port the parser left alone (default-full')))
+})
+
+test('a process that is not signed in to an Orca account is never ended', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  const procs = fakeProcesses('/Users/x/.claude')
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [])
+  assert.ok(worker.logs.some((l) => l.startsWith('continue: Port the parser left alone (not-orca: pid 601 is not signed in to an Orca account')))
+})
+
+test('a chat with a background command still running is left alone, with one notice saying why', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 1 })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
+  worker = await mountWorker(main, { host })
+  // Orca: the turn ended, but the session still works (its background command).
+  await worker.emit('agent.status.changed', stopped({ state: 'working' }))
+  await worker.emit('agent.status.changed', stopped({ state: 'working' }))
+  assert.deepEqual(procs.calls.terminated, [])
+  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].title, 'Port the parser 暂时没换号')
+  assert.match(notes[0].body, /还有后台命令或子 agent 在跑，结束进程会把它们一起结束，所以插件没动它/)
+})
+
+test('one try per stop: a failed try is reported once and never repeated for that chat', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  const procs = fakeProcesses('/h/a', { sendFails: true })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [601])
+  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.equal(notes.at(-1)?.title, '没能把 Port the parser 换到 Team b')
+  assert.match(notes.at(-1)!.body, /进程已结束，但「继续」没发出去。插件不会再为它重试/)
+  assert.equal(switchHistory(worker).at(-1)?.reason, 'Port the parser: failed at send')
+  // A person restarts it on a again and it stops at the limit again: no second try.
+  procs.restart('/h/a')
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [601])
+  assert.equal((host.callsOf('notifications.show') as unknown[]).length, notes.length)
 })

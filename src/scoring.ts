@@ -695,6 +695,8 @@ export function limitNotice(input: {
   moved: string | null
   freest: string | null
   worker?: boolean
+  /** "Continue stuck sessions on the new default" is on: a worker is moved by the plugin. */
+  continueOn?: boolean
 }): string {
   const { title, out } = input
   const head = tr(
@@ -704,6 +706,12 @@ export function limitNotice(input: {
   const to = input.moved ?? input.freest
   if (!to) return `${head}${tr(' Every other account is over its limit too.', '其余账号也都超过了候选上限。')}`
   const name = displayTeam(to)
+  if (input.worker && input.moved && input.continueOn) {
+    return `${head}${tr(
+      ` The default is now ${name}. "Continue stuck sessions on the new default" is on: once its turn has stopped, the plugin moves it to ${name} and continues it, and tells you if that fails.`,
+      `默认号已换到 ${name}。「停在上限的会话换到新默认号接着跑」已开启：它的回合停下后，插件会把它换到 ${name} 接着跑，接不上会另发通知。`
+    )}`
+  }
   if (input.worker) {
     return `${head}${tr(
       ` ${input.moved ? `The default is now ${name}` : `The freest account is ${name}`}, but a worker running a task stays on its account: use Hand off to agent in the "limit hit" bar at the bottom of the chat, or continue after the limit resets.`,

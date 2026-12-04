@@ -158,6 +158,13 @@ root.addEventListener('click', (event) => {
     closeSettings()
   } else if (action === 'setting' && button.dataset.key) {
     void setSetting(button.dataset.key, button.dataset.value === 'true')
+  } else if (action === 'continue-stuck') {
+    // Kept in the worker's storage (not a setting), like the switch mode.
+    const on = button.dataset.on === 'true'
+    if (data) data = { ...data, continueStuck: on }
+    void busy(async () => {
+      data = await orca.plugin.request('continueStuck.set', { on })
+    })
   } else if (action === 'mode' && isMode(button.dataset.mode)) {
     // Kept in the worker's storage (not a setting); the worker reads everyone again and re-ranks.
     const mode = button.dataset.mode

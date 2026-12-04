@@ -1,0 +1,235 @@
+// The rules and steps of "Continue stuck sessions on the new default" (stuck.ts), with no real processes.
+import { assert, test } from 'orca/testing'
+import { setLang } from './i18n'
+import { DEFAULT_RULES, type AccountUsage } from './scoring'
+import {
+  chatProcessesOf,
+  configDirOf,
+  moveNotice,
+  moveSession,
+  orcaSessionOf,
+  outOfQuota,
+  parsePs,
+  shellsUnder,
+  stuckVerdict,
+  type ChatProcess,
+  type StuckInput,
+  type StuckIo
+} from './stuck'
+
+setLang('zh')
+
+const SID = '0b7e1c52-9a43-4d0e-8f6a-2c1d3e4f5a6b'
+const ORCA_ID = '5f2d8c1a-3b4e-4f6a-9c7d-8e9f0a1b2c3d'
+const PROFILES = '/Users/x/Library/Application Support/orca/claude-profiles'
+const HOME_A = `${PROFILES}/aaaaaaaa-0000-4000-8000-000000000001/home`
+const HOME_B = `${PROFILES}/bbbbbbbb-0000-4000-8000-000000000002/home`
+const CLAUDE = '/Users/x/.local/bin/claude --output-format stream-json --verbose --input-format stream-json --effort=high --model=claude-opus-5-5 --permission-prompt-tool=stdio'
+const EXEC = '/Applications/Orca.app/Contents/MacOS/orca-provider-exec --cli-input-fd7 1000 3000 session stdin-end --'
+
+/** What `ps -A -ww -o pid=,ppid=,lstart=,command=` lists on a machine running Orca chats. */
+const PS = [
+  `  500     1 Fri Dec  4 09:00:00 2026     /Applications/Orca.app/Contents/MacOS/Orca Agents`,
+  `  600   500 Fri Dec  4 10:00:00 2026     ${EXEC} ${CLAUDE} --resume=${SID}`,
+  `  601   600 Fri Dec  4 10:00:00 2026     ${CLAUDE} --resume=${SID}`,
+  `  602   601 Fri Dec  4 10:00:00 2026     ${EXEC} ${CLAUDE} --resume=${SID}`,
+  `  603   601 Fri Dec  4 10:05:00 2026     /bin/zsh -c source '${HOME_A}/shell-snapshots/snapshot-zsh-1-abc.sh' 2>/dev/null || true && eval 'npm run watch'`,
+  `  700   500 Fri Dec  4 11:00:00 2026     ${EXEC} ${CLAUDE} --session-id=other`,
+  `  701   700 Fri Dec  4 11:00:00 2026     ${CLAUDE} --session-id=other`,
+  // The same session id in a terminal (no stream-json) and outside Orca: never a match.
+  `  800   790 Fri Dec  4 12:00:00 2026     /Users/x/.local/bin/claude --resume ${SID}`,
+  `  900     1 Fri Dec  4 12:30:00 2026     /usr/local/bin/node runner.js ${CLAUDE} --resume=${SID}`,
+  `  901   900 Fri Dec  4 12:30:00 2026     ${CLAUDE} --resume=${SID}`
+].join('\n')
+
+test('a chat pane key gives its Orca session id; a terminal pane gives none', () => {
+  assert.equal(orcaSessionOf(`structured-agent-session-${ORCA_ID}:8bba1f04-c0d3-490d-a42c-6b1570341f20`), ORCA_ID)
+  assert.equal(orcaSessionOf('tab-1:0'), null)
+  assert.equal(orcaSessionOf('structured-agent-session-not-an-id:1'), null)
+})
+
+test('only the claude process Orca’s chat launcher started for the session matches, not its wrappers', () => {
+  const procs = parsePs(PS)
+  assert.equal(procs.length, 10)
+  assert.equal(procs[1].started, 'Fri Dec 4 10:00:00 2026')
+  const found = chatProcessesOf(procs, SID)
+  assert.deepEqual(found.map((p) => p.pid), [601], 'not the launcher (600), its helper (602), a terminal (800) or Claude under another parent (901)')
+  assert.equal(shellsUnder(procs, 601), 1)
+  assert.equal(shellsUnder(procs, 701), 0)
+})
+
+test('CLAUDE_CONFIG_DIR is read from the environment after the command, spaces and all', () => {
+  const command = `${CLAUDE} --resume=${SID}`
+  assert.equal(configDirOf(`${command} HOME=/Users/x CLAUDE_CONFIG_DIR=${HOME_A} TERM=xterm`, command), HOME_A)
+  assert.equal(configDirOf(`${command} CLAUDE_CONFIG_DIR=${HOME_A}`, command), HOME_A)
+  assert.equal(configDirOf(`${command} HOME=/Users/x`, command), null)
+  // Text in the arguments is never taken for the environment.
+  const tricky = `${CLAUDE} --append-system-prompt CLAUDE_CONFIG_DIR=${HOME_B}`
+  assert.equal(configDirOf(`${tricky} PATH=/bin`, tricky), null)
+  assert.equal(configDirOf('something else entirely', command), null)
+})
+
+function row(id: string, over: Partial<AccountUsage> = {}): AccountUsage {
+  return { id, team: `Team ${id}`, fiveHour: 10, fiveHourResetsAt: null, sevenDay: 10, sevenDayResetsAt: null, ...over }
+}
+
+function proc(over: Partial<ChatProcess> = {}): ChatProcess {
+  return { pid: 601, ppid: 600, started: 'Fri Dec 4 10:00:00 2026', command: `${CLAUDE} --resume=${SID}`, sessionId: SID, configDir: HOME_A, model: 'claude-opus-5-5', shells: 0, ...over }
+}
+
+/** Timing 2: the plugin moved the default to b earlier; the session, still on a, now hit a's limit. */
+function input(over: Partial<StuckInput> = {}): StuckInput {
+  return {
+    enabled: true,
+    orcaSessionId: ORCA_ID,
+    lead: 'done',
+    outcome: 'failure',
+    state: 'done',
+    procs: [proc()],
+    accountByHome: new Map([
+      [HOME_A, 'a'],
+      [HOME_B, 'b']
+    ]),
+    rows: [row('a', { fiveHour: 100 }), row('b')],
+    defaultId: 'b',
+    rules: DEFAULT_RULES,
+    tried: new Set(),
+    gaveUp: false,
+    ...over
+  }
+}
+
+test('acts on a chat stuck at its account’s limit while the default is another account with room', () => {
+  const verdict = stuckVerdict(input())
+  assert.equal(verdict.act, true)
+  if (verdict.act) {
+    assert.equal(verdict.proc.pid, 601)
+    assert.equal(verdict.from.id, 'a')
+    assert.equal(verdict.to.id, 'b')
+  }
+})
+
+test('does nothing while turned off', () => {
+  assert.deepEqual(skipOf({ enabled: false }), 'off')
+})
+
+test('does nothing while the turn runs, waits for a person, or ended without an error', () => {
+  assert.equal(skipOf({ lead: 'working', outcome: null, state: 'working' }), 'not-limit')
+  assert.equal(skipOf({ lead: 'blocked', outcome: null, state: 'blocked' }), 'not-limit')
+  assert.equal(skipOf({ lead: 'waiting', outcome: null, state: 'waiting' }), 'not-limit')
+  assert.equal(skipOf({ outcome: 'success' }), 'not-limit')
+  assert.equal(skipOf({ outcome: 'cancellation' }), 'not-limit')
+})
+
+test('does nothing when the session’s account is the default (timing 1 waits for a switch)', () => {
+  assert.equal(skipOf({ defaultId: 'a' }), 'same-account')
+})
+
+test('does nothing when the new default has no room itself', () => {
+  assert.equal(skipOf({ rows: [row('a', { fiveHour: 100 }), row('b', { fiveHour: 96 })] }), 'default-full')
+  assert.equal(skipOf({ rows: [row('a', { fiveHour: 100 }), row('b', { locked: 'billing' })] }), 'default-full')
+  assert.equal(skipOf({ rows: [row('a', { fiveHour: 100 }), row('b', { error: 'no sign-in' })] }), 'default-full')
+  assert.equal(skipOf({ defaultId: null }), 'no-default')
+})
+
+test('does nothing unless exactly one Orca chat process signed in to an Orca account matches', () => {
+  assert.equal(skipOf({ procs: [] }), 'no-process')
+  assert.equal(skipOf({ procs: [proc(), proc({ pid: 777 })] }), 'many-processes')
+  assert.equal(skipOf({ procs: [proc({ configDir: null })] }), 'not-orca')
+  assert.equal(skipOf({ procs: [proc({ configDir: '/Users/x/.claude' })] }), 'not-orca')
+  assert.equal(skipOf({ orcaSessionId: null }), 'not-chat')
+})
+
+test('does nothing when the session’s own account still has quota (it stopped for another reason)', () => {
+  assert.equal(skipOf({ rows: [row('a', { fiveHour: 80 }), row('b')] }), 'has-room')
+})
+
+test('a Fable session counts its account out once Fable is used up, and needs Fable on the default', () => {
+  const fableOut = row('a', { modelQuotas: [{ model: 'fable', used: 100, resetsAt: null }] })
+  const fable = proc({ model: 'claude-fable-5-2' })
+  assert.equal(outOfQuota(fableOut, 'claude-fable-5-2'), true)
+  assert.equal(outOfQuota(fableOut, 'claude-opus-5-5'), false)
+  assert.equal(skipOf({ procs: [fable], rows: [fableOut, row('b', { modelQuotas: [] })] }), 'default-full')
+  assert.equal(stuckVerdict(input({ procs: [fable], rows: [fableOut, row('b', { modelQuotas: [{ model: 'fable', used: 5, resetsAt: null }] })] })).act, true)
+})
+
+test('one try per process, none after a failed try', () => {
+  assert.equal(skipOf({ tried: new Set([601]) }), 'tried')
+  assert.equal(stuckVerdict(input({ tried: new Set([600]) })).act, true, 'an earlier process of the session had its try; this one has not')
+  assert.equal(skipOf({ gaveUp: true }), 'gave-up')
+})
+
+test('leaves a session alone while a background command or subagent of its turn still runs', () => {
+  assert.equal(skipOf({ state: 'working' }), 'background', 'Orca: the turn is done but the session is still working')
+  assert.equal(skipOf({ procs: [proc({ shells: 1 })] }), 'background', 'a Bash-tool shell still runs under it')
+})
+
+function skipOf(over: Partial<StuckInput>): string {
+  const verdict = stuckVerdict(input(over))
+  return verdict.act ? 'act' : verdict.skip
+}
+
+/** Processes as a fake: SIGTERM ends one at once; a message makes Orca start it again on `resumeHome`. */
+function fakeIo(options: { resumeHome?: string | null; changed?: boolean; noExit?: boolean; sendFails?: boolean } = {}) {
+  let running: ChatProcess[] = [proc()]
+  const log: string[] = []
+  const io: StuckIo = {
+    async find(sessionId) {
+      return running.filter((p) => p.sessionId === sessionId)
+    },
+    async terminate(p) {
+      if (options.changed) return false
+      log.push(`term ${p.pid}`)
+      if (!options.noExit) running = running.filter((r) => r.pid !== p.pid)
+      return true
+    },
+    async alive(p) {
+      return running.some((r) => r.pid === p.pid)
+    },
+    async send(id, text) {
+      if (options.sendFails) throw new Error('chat not found')
+      log.push(`send ${id} ${text}`)
+      if (options.resumeHome !== null) running.push(proc({ pid: 4242, configDir: options.resumeHome ?? HOME_B }))
+    },
+    async sleep() {}
+  }
+  return { io, log }
+}
+
+const plan = { proc: proc(), orcaSessionId: ORCA_ID, toHome: HOME_B, text: '继续' }
+const quick = { exitMs: 0, resumeMs: 0, pollMs: 0 }
+
+test('the steps: SIGTERM, wait for the exit, send “Continue”, then see it run again on the default', async () => {
+  const { io, log } = fakeIo()
+  assert.deepEqual(await moveSession(io, plan, quick), { ok: true, pid: 4242 })
+  assert.deepEqual(log, ['term 601', `send ${ORCA_ID} 继续`])
+})
+
+test('the steps stop, without a message, when the process changed or does not exit', async () => {
+  let fake = fakeIo({ changed: true })
+  assert.equal((await moveSession(fake.io, plan, quick)).ok, false)
+  assert.deepEqual(fake.log, [], 'nothing signalled, nothing sent')
+  fake = fakeIo({ noExit: true })
+  const stuck = await moveSession(fake.io, plan, quick)
+  assert.deepEqual(stuck.ok ? null : stuck.step, 'exit')
+  assert.deepEqual(fake.log, ['term 601'], 'no message to a process that still runs')
+})
+
+test('the steps report a message that could not be sent, no restart, or a restart on another account', async () => {
+  const send = await moveSession(fakeIo({ sendFails: true }).io, plan, quick)
+  assert.equal(send.ok ? null : send.step, 'send')
+  const none = await moveSession(fakeIo({ resumeHome: null }).io, plan, quick)
+  assert.equal(none.ok ? null : none.step, 'resume')
+  const wrong = await moveSession(fakeIo({ resumeHome: HOME_A }).io, plan, quick)
+  assert.equal(wrong.ok ? null : wrong.step, 'wrong-account')
+})
+
+test('the notices say where the chat went, or what went wrong and what to do', () => {
+  assert.deepEqual(moveNotice({ ok: true, pid: 1 }, { title: 'Port the parser', from: 'Claude Team A', to: 'Claude Team B' }), {
+    title: 'Port the parser 已换到 Team B 接着跑',
+    body: '它停在了 Team A 的额度上限；插件已把它换到 Team B，并替你发了「继续」。'
+  })
+  const failed = moveNotice({ ok: false, step: 'resume', detail: '' }, { title: 'Port the parser', from: 'Team A', to: 'Team B' })
+  assert.equal(failed.title, '没能把 Port the parser 换到 Team B')
+  assert.match(failed.body, /Orca 没有把它接起来。插件不会再为它重试/)
+})

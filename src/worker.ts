@@ -3,6 +3,7 @@
 // of quota. Orca keeps it running while the plugin is enabled because it owns a status bar item.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { realBackend, setBackendLog, type Backend } from './backend'
+import { realStuckIo } from './procs'
 import { getLang, langOf, setLang, tr, type Lang } from './i18n'
 import { effectiveLang, normalizePrefs, REFRESH_CHOICES, type Prefs } from './prefs'
 import type { Snapshot } from './protocol'
@@ -60,6 +61,16 @@ import {
   type Rules,
   type Stage
 } from './scoring'
+import {
+  backgroundNotice,
+  moveNotice,
+  moveSession,
+  orcaSessionOf,
+  outOfQuota,
+  stuckVerdict,
+  type AgentState,
+  type StuckIo
+} from './stuck'
 import { stageNotice, waitingLine } from './vm'
 
 const STATUS_ITEM = 'usage'
@@ -78,6 +89,12 @@ const MODE_KEY = 'mode'
 const LEGACY_FABLE_KEY = 'needFable'
 /** The last 50 default-account switches (time, from, to, reason, kind), to see how often it moves. */
 const SWITCHES_KEY = 'switches'
+/** "Continue stuck sessions on the new default" (stuck.ts): true only once the person turns it on
+ *  in the panel's settings. Kept here rather than in the plugin's settings so the manifest stays
+ *  as it is. */
+const CONTINUE_KEY = 'continueStuck'
+/** A session that stopped at the limit is looked at again when the default moves, for this long. */
+const STUCK_KEPT_MS = 6 * 60 * 60_000
 type WelcomeState = 'pending' | 'again' | 'done'
 /** Re-check the current account at most this often when an agent stops for a person. */
 const LIMIT_CHECK_MS = 2 * 60_000
@@ -114,6 +131,22 @@ type RefreshOptions = { autoSelect?: boolean; currentOnly?: boolean }
 /** Tests swap the keychain, CLI and network for a fake through this global. */
 function backend(): Backend {
   return (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend ?? realBackend
+}
+
+/** Tests swap processes and `orca agent send` for a fake through this global. */
+function stuckIo(): StuckIo {
+  return (globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo ?? realStuckIo
+}
+
+/** A chat session that stopped on an error, as its status reported it. */
+type StoppedSession = {
+  sessionId: string
+  orcaSessionId: string | null
+  workspaceId: string | null
+  title: string
+  lead: AgentState
+  outcome: string | null
+  state: AgentState
 }
 
 /** An account's numbers without what ranking adds (and without `onCredits`, which 1.3.8 snapshots
@@ -172,6 +205,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   const workspaceListedAt = new Map<string, number>()
   /** The switch history, kept in storage. */
   let switches: SwitchRecord[] = []
+  /** "Continue stuck sessions on the new default", off until the person turns it on. */
+  let continueOn = false
+  /** Each account's id by its Claude config dir (home), and back, from the last account list. */
+  let accountByHome = new Map<string, string>()
+  let homeById = new Map<string, string>()
+  /** Process ids of each session that had their one try, and sessions whose try failed. */
+  const tried = new Map<string, Set<number>>()
+  const gaveUp = new Set<string>()
+  /** Sessions that stopped at the limit and were left (their account was still the default, the
+   *  default had no room, or a background command ran): looked at again when the default moves. */
+  const stuck = new Map<string, StoppedSession & { at: number }>()
+  /** One try at a time. */
+  let moving: Promise<void> = Promise.resolve()
   backend().onRenewal?.((entry) => {
     if (mine !== generation) return
     renewals = withRenewal(renewals, entry)
@@ -220,15 +266,19 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function publish(next: Snapshot): Promise<Snapshot> {
     const rules = await settings()
+    const defaultWas = snapshot.currentIsSystem ? null : snapshot.currentId
     snapshot = {
       ...next,
       prefs: { ...rules.prefs, refreshMinutes: rules.refreshMinutes },
-      welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null
+      welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null,
+      continueStuck: continueOn
     }
     next = snapshot
     orca.panels.post('usage.changed', snapshot)
     await orca.storage.set(SNAPSHOT_KEY, snapshot)
     await paintStatusBar()
+    // The default moved: sessions left on the old one may go on now.
+    if (!snapshot.currentIsSystem && snapshot.currentId && snapshot.currentId !== defaultWas) void retryStuck()
     return snapshot
   }
 
@@ -314,6 +364,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const rules = await settings()
     try {
       const list = await backend().listAccounts()
+      accountByHome = new Map(list.accounts.map((a) => [a.home, a.id]))
+      homeById = new Map(list.accounts.map((a) => [a.id, a.home]))
       const now = Date.now()
       let currentId = list.selectedId ?? list.systemTwinId
       let currentIsSystem = list.selectedId === null
@@ -780,9 +832,150 @@ export default function activate(orca: OrcaWorkerApi): void {
         out: full && row ? row : null,
         moved,
         freest: best?.team ?? null,
-        worker
+        worker,
+        continueOn
       })
     )
+  }
+
+  /** A chat's turn ended on an error: if it is stuck at its account's limit while the default has
+   *  room, move it there (stuck.ts). Only with "Continue stuck sessions" on. */
+  async function onStopped(payload: {
+    workspaceId: string | null
+    terminalId?: string
+    sessionId?: string
+    paneKey: string
+    title?: string
+    state: AgentState
+    mainAgent?: { state: AgentState; outcome?: string }
+  }): Promise<void> {
+    if (!payload.sessionId || payload.terminalId) return
+    const lead = payload.mainAgent?.state ?? payload.state
+    const outcome = payload.mainAgent?.outcome ?? null
+    if (lead !== 'done' || outcome !== 'failure') {
+      // It went on (a new turn, or a person answered): no longer stuck.
+      stuck.delete(payload.sessionId)
+      return
+    }
+    // The switch is read from storage at startup.
+    await loaded
+    if (!continueOn) return
+    if (!snapshot.refreshedAt || Date.now() - snapshot.refreshedAt > LIMIT_CHECK_MS) await refresh({ autoSelect: false })
+    // No account is out of quota (for any model): no session can be stuck at a limit, so no `ps`.
+    if (!snapshot.rows.some((row) => outOfQuota(row, 'fable'))) return
+    await consider(
+      {
+        sessionId: payload.sessionId,
+        orcaSessionId: orcaSessionOf(payload.paneKey),
+        workspaceId: payload.workspaceId,
+        title: payload.title?.trim() || tr('Claude session', 'Claude 会话'),
+        lead,
+        outcome,
+        state: payload.state
+      },
+      'it stopped'
+    )
+  }
+
+  /** The default moved: look again at the sessions left stuck on another account. */
+  async function retryStuck(): Promise<void> {
+    if (!continueOn || stuck.size === 0) return
+    const now = Date.now()
+    for (const [sessionId, session] of [...stuck]) {
+      if (now - session.at > STUCK_KEPT_MS) {
+        stuck.delete(sessionId)
+        continue
+      }
+      // Its status now: 'done' once nothing of its turn runs (no turn, background command or subagent).
+      let state: AgentState | null = null
+      if (session.workspaceId) {
+        try {
+          const { agents } = await orca.host.call('agents.list', { workspaceId: session.workspaceId })
+          state = agents.find((a) => a.sessionId === sessionId)?.state ?? null
+        } catch {
+          // The workspace may be gone.
+        }
+      }
+      if (state === null) {
+        stuck.delete(sessionId)
+        continue
+      }
+      await consider({ ...session, state }, 'the default moved')
+    }
+  }
+
+  /** Is the session an orchestration worker with its task open (Orca lists its task). */
+  async function isWorker(session: StoppedSession): Promise<boolean> {
+    if (!session.workspaceId) return false
+    try {
+      const { agents } = await orca.host.call('agents.list', { workspaceId: session.workspaceId })
+      return !!agents.find((a) => a.sessionId === session.sessionId)?.task
+    } catch {
+      return false
+    }
+  }
+
+  /** Runs one session through stuckVerdict, and the steps when it says to; one at a time. */
+  function consider(session: StoppedSession, trigger: string): Promise<void> {
+    const run = moving.then(() => considerNow(session, trigger))
+    moving = run.catch((error) => orca.log(`continue: ${error instanceof Error ? error.message : String(error)}`))
+    return moving
+  }
+
+  async function considerNow(session: StoppedSession, trigger: string): Promise<void> {
+    if (!continueOn) return
+    const { sessionId, title } = session
+    let procs: Awaited<ReturnType<StuckIo['find']>> = []
+    try {
+      procs = await stuckIo().find(sessionId)
+    } catch (error) {
+      orca.log(`continue: ${title}: cannot list processes (${error instanceof Error ? error.message : String(error)})`)
+      return
+    }
+    const verdict = stuckVerdict({
+      enabled: continueOn,
+      orcaSessionId: session.orcaSessionId,
+      lead: session.lead,
+      outcome: session.outcome,
+      state: session.state,
+      procs,
+      accountByHome,
+      rows: snapshot.rows,
+      defaultId: snapshot.currentIsSystem ? null : snapshot.currentId,
+      rules: await settings(),
+      tried: tried.get(sessionId) ?? new Set(),
+      gaveUp: gaveUp.has(sessionId)
+    })
+    if (!verdict.act) {
+      const waits = verdict.skip === 'same-account' || verdict.skip === 'default-full' || verdict.skip === 'no-default' || verdict.skip === 'background'
+      if (waits) stuck.set(sessionId, { ...session, at: stuck.get(sessionId)?.at ?? Date.now() })
+      else stuck.delete(sessionId)
+      orca.log(`continue: ${title} left alone (${verdict.skip}: ${verdict.detail}; ${trigger})`)
+      if (verdict.skip === 'background' && verdict.proc && verdict.from) {
+        const key = `bg:${sessionId}:${verdict.proc.pid}`
+        const to = current()
+        if (to && !noticeAt.has(key)) {
+          noticeAt.set(key, Date.now())
+          const notice = backgroundNotice({ title, from: verdict.from.team, to: to.team, shells: verdict.proc.shells })
+          await notify(notice.title, notice.body)
+        }
+      }
+      return
+    }
+    const { proc, from, to } = verdict
+    const toHome = homeById.get(to.id)
+    if (!toHome || !session.orcaSessionId) return
+    tried.set(sessionId, (tried.get(sessionId) ?? new Set<number>()).add(proc.pid))
+    stuck.delete(sessionId)
+    orca.log(`continue: ${title}: ending pid ${proc.pid} on ${from.team}${proc.model ? ` (${proc.model})` : ''} to resume it on ${to.team} (${trigger})`)
+    const result = await moveSession(stuckIo(), { proc, orcaSessionId: session.orcaSessionId, toHome, text: tr('Continue', '继续') })
+    if (!result.ok) gaveUp.add(sessionId)
+    recordSwitch(
+      { at: Date.now(), from: from.team, to: to.team, reason: `${title}: ${result.ok ? 'resumed' : `failed at ${result.step}`}`, kind: 'continue' },
+      result.ok ? `pid ${proc.pid} -> ${result.pid}` : result.detail
+    )
+    const notice = moveNotice(result, { title, from: from.team, to: to.team, worker: await isWorker(session) })
+    await notify(notice.title, notice.body)
   }
 
   orca.panels.handle('usage.get', async () => {
@@ -804,6 +997,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return await setMode(next)
   })
   orca.panels.handle('autoSwitch.set', ({ on }) => setAutoSwitch(on))
+  orca.panels.handle('continueStuck.set', async ({ on }) => {
+    await loaded
+    continueOn = on === true
+    await orca.storage.set(CONTINUE_KEY, continueOn)
+    orca.log(`continue stuck sessions ${continueOn ? 'on' : 'off'}`)
+    if (!continueOn) stuck.clear()
+    return await publish(snapshot)
+  })
   orca.panels.handle('welcome.dismiss', async () => {
     await loaded
     return await dismissWelcome()
@@ -857,7 +1058,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return tr('Auto-switch is off: the plugin will only suggest switches', '自动切换已关闭：插件只给建议，不会自己切换')
   })
   orca.events.on('agent.status.changed', async (payload) => {
-    await Promise.all([noteSession(payload), onAgentWaiting(payload)])
+    await Promise.all([noteSession(payload), onAgentWaiting(payload), onStopped(payload)])
   })
   orca.settings.onDidChange(({ key }) => {
     if (key === 'language' || key === 'panelStyle') {
@@ -878,10 +1079,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.storage.get(RENEWALS_KEY),
     orca.storage.get(MODE_KEY),
     orca.storage.get(LEGACY_FABLE_KEY),
-    orca.storage.get(SWITCHES_KEY)
+    orca.storage.get(SWITCHES_KEY),
+    orca.storage.get(CONTINUE_KEY)
   ]).then(
-    async ([stored, locale, seen, history, storedModeKey, legacyFable, switchHistory]) => {
+    async ([stored, locale, seen, history, storedModeKey, legacyFable, switchHistory, continueStored]) => {
       mode = storedMode(storedModeKey, legacyFable)
+      continueOn = continueStored === true
       // Switches made before this read come after the stored ones.
       switches = [...storedSwitches(switchHistory), ...switches].slice(-SWITCHES_KEPT)
       // Outcomes that arrived before this read come after the stored ones.
@@ -889,7 +1092,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (locale === 'en' || locale === 'zh') orcaLang = locale
       await applyLanguage()
       const last = stored as Snapshot | null
-      if (last && Array.isArray(last.rows)) snapshot = { ...last, refreshing: false }
+      if (last && Array.isArray(last.rows)) snapshot = { ...last, refreshing: false, continueStuck: continueOn }
       if (seen === 'pending' || seen === 'again' || seen === 'done') welcome = seen
       else {
         // First start of this version: a stored snapshot means an upgrade from 1.1 or older, whose

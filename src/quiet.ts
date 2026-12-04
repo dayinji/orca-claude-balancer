@@ -76,8 +76,11 @@ export function usageRose(before: AccountUsage | undefined, after: AccountUsage 
 
 /** 'must': the default had to move at once (out of quota, locked, no Fable, back from usage
  *  credits to plan quota). 'idle': another account was better by the switch gap, and the switch
- *  waited until every session was quiet. 'manual': Set as default, or Pick now. */
-export type SwitchKind = 'must' | 'idle' | 'manual'
+ *  waited until every session was quiet. 'manual': Set as default, or Pick now. 'continue': not
+ *  the default but one chat, stuck at the limit of `from`, whose process the plugin ended so that
+ *  Orca resumed it on the default `to` ("Continue stuck sessions on the new default"); `reason`
+ *  says which chat and how it went. */
+export type SwitchKind = 'must' | 'idle' | 'manual' | 'continue'
 
 export type SwitchRecord = { at: number; from: string; to: string; reason: string; kind: SwitchKind }
 
@@ -100,7 +103,7 @@ export function storedSwitches(value: unknown): SwitchRecord[] {
         typeof e.from === 'string' &&
         typeof e.to === 'string' &&
         typeof e.reason === 'string' &&
-        (e.kind === 'must' || e.kind === 'idle' || e.kind === 'manual')
+        (e.kind === 'must' || e.kind === 'idle' || e.kind === 'manual' || e.kind === 'continue')
     )
     .slice(-SWITCHES_KEPT)
 }

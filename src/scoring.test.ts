@@ -120,6 +120,12 @@ test('the limit notice says the next message usually moves, and how to move a ch
     '「Refactor」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。'
   )
   assert.ok(!worker.includes('切换账号'))
+  // With "Continue stuck sessions" on, the plugin moves the worker itself once the default moved.
+  assert.equal(
+    limitNotice({ title: 'Refactor', out, moved: 'Team b', freest: null, worker: true, continueOn: true }),
+    '「Refactor」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b。「停在上限的会话换到新默认号接着跑」已开启：它的回合停下后，插件会把它换到 Team b 接着跑，接不上会另发通知。'
+  )
+  assert.equal(limitNotice({ title: 'Refactor', out, moved: null, freest: 'Team b', worker: true, continueOn: true }).includes('交接给智能体'), true, 'the default did not move: nothing to move it to')
   setLang('en')
   try {
     assert.equal(
