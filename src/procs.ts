@@ -1,6 +1,7 @@
-// The real StuckIo (stuck.ts): reads processes with `ps`, ends one with SIGTERM, and messages a
-// chat with the `orca agent send` CLI. Only stuck.ts's rules decide which process; this file
-// checks once more, right before the signal, that the pid is still that same process.
+// The real StuckIo (stuck.ts): reads processes with `ps`, ends one with SIGTERM, messages a chat
+// with the `orca agent send` CLI, and keeps time with setTimeout. Only stuck.ts's rules decide
+// which process; this file checks once more, right before the signal, that the pid is still that
+// same process.
 import { execFile } from 'node:child_process'
 import { chatProcessesOf, configDirOf, parsePs, sessionOf, shellsUnder, type ChatProcess, type Proc, type StuckIo } from './stuck'
 
@@ -75,5 +76,10 @@ export const realStuckIo: StuckIo = {
 
   sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms))
+  },
+
+  later(ms, fn) {
+    const timer = setTimeout(fn, ms)
+    return () => clearTimeout(timer)
   }
 }

@@ -24,15 +24,21 @@ export type AccountAt = { team: string; fiveHour: number | null; sevenDay: numbe
 
 /** 'stopped': the session's turn ended on an error. 'default-moved': the default account moved
  *  while the session waited for that. 'working': the session reported it is at work while the
- *  account it runs on is used up. */
-export type DecisionTrigger = 'stopped' | 'default-moved' | 'working'
+ *  account it runs on is used up. 'background-finished': the session waited for a background
+ *  command or subagent, and the check every 30 seconds found that work over. 'background-check':
+ *  that check stopped waiting for it (gone, or still running after 30 minutes). */
+export type DecisionTrigger = 'stopped' | 'default-moved' | 'working' | 'background-finished' | 'background-check'
+
+export const DECISION_TRIGGERS: readonly DecisionTrigger[] = ['stopped', 'default-moved', 'working', 'background-finished', 'background-check']
 
 /** 'moved': its process was ended and Orca resumed it on the default. 'failed': a step of that
  *  failed (`reason`: the step). 'skipped': left alone (`reason`: a StuckSkip). 'unchecked': not
  *  looked into, as no account is used up, so no stop can be the limit. 'error': its processes could
  *  not be listed. 'notice': it stopped at the limit and the out-of-quota notification went out.
  *  'not-limit': it ended on an error that is not the usage limit. 'dropped': no longer waited for
- *  (`reason`: 'gone' or 'expired'). 'working-full': still at work while its account is used up. */
+ *  (`reason`: 'gone', 'expired', or 'background': no longer checked every 30 seconds, as its
+ *  background work still ran after 30 minutes). 'working-full': still at work while its account
+ *  is used up. */
 export type DecisionResult = 'moved' | 'failed' | 'skipped' | 'unchecked' | 'error' | 'notice' | 'not-limit' | 'dropped' | 'working-full'
 
 export const DECISION_RESULTS: readonly DecisionResult[] = ['moved', 'failed', 'skipped', 'unchecked', 'error', 'notice', 'not-limit', 'dropped', 'working-full']
@@ -144,7 +150,7 @@ export function storedDecisions(value: unknown): DecisionRecord[] {
         typeof d.sessionId === 'string' &&
         typeof d.title === 'string' &&
         typeof d.detail === 'string' &&
-        (d.trigger === 'stopped' || d.trigger === 'default-moved' || d.trigger === 'working') &&
+        DECISION_TRIGGERS.includes(d.trigger) &&
         DECISION_RESULTS.includes(d.result) &&
         (d.account === null || isAccountAt(d.account)) &&
         (d.defaultAccount === null || isAccountAt(d.defaultAccount))
@@ -162,6 +168,7 @@ export type DecisionTone = 'moved' | 'warn' | 'wait' | 'quiet'
 export function decisionTone(d: DecisionRecord): DecisionTone {
   if (d.result === 'moved') return 'moved'
   if (d.result === 'failed' || d.result === 'error' || d.result === 'working-full') return 'warn'
+  if (d.result === 'dropped' && d.reason === 'background') return 'warn'
   if (d.result === 'skipped' && (d.reason === 'same-account' || d.reason === 'default-full' || d.reason === 'no-default' || d.reason === 'background')) return 'wait'
   if (d.result === 'notice') return 'wait'
   return 'quiet'
@@ -200,7 +207,9 @@ export function decisionText(d: DecisionRecord): string {
     case 'dropped':
       return d.reason === 'expired'
         ? tr('No longer waited for: 6 hours passed', '不再等它：已经过了 6 小时')
-        : tr('No longer waited for: the session is gone', '不再等它：会话已经不在了')
+        : d.reason === 'background'
+          ? tr('No longer checked: its background work still ran after 30 minutes', '不再定时看：后台跑了 30 分钟还没完')
+          : tr('No longer waited for: the session is gone', '不再等它：会话已经不在了')
     case 'working-full':
       return tr(`Still working while ${acc} is used up; it may be waiting for the reset`, `还显示在工作，但 ${acc} 已用满；可能在等额度重置`)
     case 'skipped':
@@ -256,7 +265,11 @@ export function decisionDetails(d: DecisionRecord, when: (at: number) => string)
       ? tr('the default account moved', '默认号换了，再看一次')
       : d.trigger === 'working'
         ? tr('it reported it is at work', '它报告自己还在工作')
-        : tr('its turn ended on an error', '这一轮报错结束')
+        : d.trigger === 'background-finished'
+          ? tr('its background command or subagent finished', '它的后台命令或子 agent 跑完了')
+          : d.trigger === 'background-check'
+            ? tr('checked every 30 s while background work ran', '后台在跑时每 30 秒看一次')
+            : tr('its turn ended on an error', '这一轮报错结束')
   rows.push({ label: tr('Why now', '起因'), value: trigger })
   if (d.worker !== null) rows.push({ label: tr('Session', '会话'), value: d.worker ? tr('worker with its task open', '有派发任务的 worker') : tr('chat', '聊天') })
   if (d.account) rows.push({ label: tr('Its account', '它的号'), value: displayTeam(d.account.team), numbers: leftText(d.account) })

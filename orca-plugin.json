@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "claude-balancer",
   "name": "Claude Balancer",
-  "version": "1.3.18",
+  "version": "1.3.19",
   "description": "Balance quota across several Claude accounts in Orca: usage in the status bar, the freest account picked automatically. 多个 Claude 账号，额度自动均衡。",
   "author": {
     "name": "dayinji",

@@ -47,6 +47,8 @@ export type StuckIo = {
   /** Sends `text` to the chat as a message, by its Orca session id (`orca agent send`). */
   send(orcaSessionId: string, text: string): Promise<void>
   sleep(ms: number): Promise<void>
+  /** Runs `fn` once after `ms`; the function it returns cancels that. */
+  later(ms: number, fn: () => void): () => void
 }
 
 /** How long the steps wait: for the process to exit after SIGTERM, and for Orca to start it again. */
@@ -360,6 +362,24 @@ export function backgroundNotice(input: { title: string; from: string; to: strin
     body: tr(
       `It stopped at the usage limit of ${from}, but a background command or subagent of it still runs, and ending its process would end that too. Once it finishes, the plugin tries again to move the chat to ${to}.`,
       `它停在了 ${from} 的额度上限，但还有后台命令或子 agent 在跑，结束进程会把它们一起结束，所以插件没动它。等它们跑完，插件会再试着把会话换到 ${to}。`
+    )
+  }
+}
+
+/** The notification when the plugin stops checking a session whose background command or subagent
+ *  has run for `minutes` since it first held the session. Nothing was ended. `from`: the used-up
+ *  account it runs on, null when no process names it; `to`: the default, when it is another one. */
+export function backgroundCapNotice(input: { title: string; from: string | null; to: string | null; minutes: number }): { title: string; body: string } {
+  const from = input.from ? displayTeam(input.from) : null
+  const to = input.to ? displayTeam(input.to) : null
+  const pick = to ? tr(` and pick ${to}`, `，选 ${to}`) : ''
+  return {
+    title: from
+      ? tr(`${input.title} still waits on ${from}`, `${input.title} 还停在 ${from}`)
+      : tr(`${input.title} still waits for its background work`, `${input.title} 还在等后台跑完`),
+    body: tr(
+      `It stopped at the usage limit of ${from ?? 'its account'}, and a background command or subagent of it has run for ${input.minutes} minutes since. The plugin ended nothing and stops checking it every 30 seconds; it looks again when the default account changes. Once that work is done, click ⇆ Switch account in the "limit hit" bar at the bottom of the chat${pick}.`,
+      `它停在了${from ? ` ${from} ` : '所在账号'}的额度上限，后台命令或子 agent 已经又跑了 ${input.minutes} 分钟。插件没有结束任何东西，也不再每 30 秒看一次它；默认号换了时还会再看。等后台跑完，请在聊天底部「已达上限」那一栏点 ⇆「切换账号」${pick}。`
     )
   }
 }

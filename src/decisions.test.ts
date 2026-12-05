@@ -167,3 +167,21 @@ test('opened, a decision shows why it was looked at, the two accounts with what 
     setLang('zh')
   }
 })
+
+test('the check on background work: its two triggers are kept, read as why it was looked at, and giving up on it is amber', () => {
+  const finished = rec({ trigger: 'background-finished', result: 'moved', reason: undefined })
+  const capped = rec({ trigger: 'background-check', result: 'dropped', reason: 'background' })
+  assert.deepEqual(storedDecisions([finished, capped]), [finished, capped])
+  assert.equal(decisionDetails(finished, () => '')[0].value, '它的后台命令或子 agent 跑完了')
+  assert.equal(decisionDetails(capped, () => '')[0].value, '后台在跑时每 30 秒看一次')
+  assert.equal(decisionText(capped), '不再定时看：后台跑了 30 分钟还没完')
+  assert.equal(decisionTone(capped), 'warn')
+  assert.equal(decisionTone(rec({ result: 'dropped', reason: 'gone' })), 'quiet')
+  setLang('en')
+  try {
+    assert.equal(decisionText(capped), 'No longer checked: its background work still ran after 30 minutes')
+    assert.equal(decisionDetails(finished, () => '')[0].value, 'its background command or subagent finished')
+  } finally {
+    setLang('zh')
+  }
+})

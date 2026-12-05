@@ -138,9 +138,11 @@ It acts on a session only when all of these hold:
 - Exactly one Claude process runs the session. Orca's launcher started it, and it is signed in to an Orca account (`CLAUDE_CONFIG_DIR` under Orca's `claude-profiles`).
 - That account is out of quota and is not the current default. Out of quota: 5h or 7d at 99% or more, locked, or, for a Fable session, Fable used up.
 - The default has room: under its candidate limits and not locked (and with Fable left, for a Fable session).
-- Nothing of the turn still runs in the background. Background means Orca still reports the session as working, or a Bash-tool shell runs under the process. Such a session is left alone, with a notification saying why. The plugin looks again when it stops.
+- Nothing of the turn still runs in the background. Background means Orca still reports the session as working, or a Bash-tool shell runs under the process. Such a session is left alone, with a notification saying why.
 
 It checks when a session stops, since the default may have moved before. It checks again whenever the default moves, since a session may have stopped before.
+
+A session left for background work is also checked every 30 seconds. When a shell ends under a Chat whose turn is already over, Orca may report nothing, so no stop would bring the session back. Each check asks Orca for the session's status, and looks at its processes only once Orca reports it done; then the session is moved as above. After 30 minutes of waiting, the plugin stops checking it, keeps that as a decision and tells you once. It never ends a running command. A default move still looks at it after that.
 
 Then it checks once more that the pid is still the same process (start time, command line, `CLAUDE_CONFIG_DIR`) and sends it SIGTERM, never SIGKILL. It waits up to 20 seconds for the process to exit, then sends the Chat “Continue” with `orca agent send`. It waits up to 90 seconds for Orca to start the session again, signed in to the default. You get one notification: “<session> continues on <account>”, or what went wrong. Each stopped process gets one try. After a failed try, the plugin leaves that session alone for good. Every try goes into the switch history (`switches` in the plugin's storage, kind `continue`) and the log.
 
@@ -158,7 +160,7 @@ So that a stop can be looked into afterwards (the log keeps only the last 200 li
 
 What is kept:
 
-- With the switch on, every decision it makes about a Chat or worker: moved, a try that failed (and at which step), or left alone and why. Left alone covers waiting for the default to move, the default having no room either, a background command, not an Orca account, no process, and the account still having quota. Each says whether the session stopped or the default moved. A session that waited for the default but is gone, or has waited 6 hours, is kept as no longer waited for.
+- With the switch on, every decision it makes about a Chat or worker: moved, a try that failed (and at which step), or left alone and why. Left alone covers waiting for the default to move, the default having no room either, a background command, not an Orca account, no process, and the account still having quota. Each says what set it off: the session stopped, the default moved, or the 30-second check found its background work over. A session that waited but is gone, or has waited 6 hours, is kept as no longer waited for, and so is one whose background work still ran after 30 minutes.
 - Whether the out-of-quota notice went out for that stop, or why not: the error was not the usage limit. This is kept with the switch off too, and for Claude in a terminal.
 - A stop that was not looked into because no account is used up, so no stop can be the limit. Without it, “nothing happened” and “it happened but was not checked” would look the same.
 - A Chat or worker that Orca still shows as working while the account its process runs on is used up. It may be retrying, or waiting for the reset: Orca reports that as plain working, and the plugin never sees the turn end. It is checked at most every 10 minutes per session, only while an account is used up with no usage credits to go on, and nothing is done to it.

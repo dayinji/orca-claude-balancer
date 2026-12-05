@@ -3,6 +3,7 @@ import { assert, test } from 'orca/testing'
 import { setLang } from './i18n'
 import { DEFAULT_RULES, type AccountUsage } from './scoring'
 import {
+  backgroundCapNotice,
   chatProcessesOf,
   configDirOf,
   limitStop,
@@ -193,7 +194,10 @@ function fakeIo(options: { resumeHome?: string | null; changed?: boolean; noExit
       log.push(`send ${id} ${text}`)
       if (options.resumeHome !== null) running.push(proc({ pid: 4242, configDir: options.resumeHome ?? HOME_B }))
     },
-    async sleep() {}
+    async sleep() {},
+    later() {
+      return () => {}
+    }
   }
   return { io, log }
 }
@@ -276,4 +280,22 @@ test('Claude in a terminal stopped at the limit only when its terminal shows the
     limit: false,
     why: 'its terminal shows no usage-limit message'
   })
+})
+
+test('giving up on background work: the notice names both accounts when known, and says nothing was ended', () => {
+  assert.deepEqual(backgroundCapNotice({ title: 'Port the parser', from: 'Claude Team a', to: 'Claude Team b', minutes: 30 }), {
+    title: 'Port the parser 还停在 Team a',
+    body: '它停在了 Team a 的额度上限，后台命令或子 agent 已经又跑了 30 分钟。插件没有结束任何东西，也不再每 30 秒看一次它；默认号换了时还会再看。等后台跑完，请在聊天底部「已达上限」那一栏点 ⇆「切换账号」，选 Team b。'
+  })
+  const unknown = backgroundCapNotice({ title: 'Port the parser', from: null, to: null, minutes: 31 })
+  assert.equal(unknown.title, 'Port the parser 还在等后台跑完')
+  assert.match(unknown.body, /^它停在了所在账号的额度上限，.*点 ⇆「切换账号」。$/)
+  setLang('en')
+  try {
+    const en = backgroundCapNotice({ title: 'Port the parser', from: 'Team a', to: 'Team b', minutes: 30 })
+    assert.equal(en.title, 'Port the parser still waits on Team a')
+    assert.match(en.body, /has run for 30 minutes since\. The plugin ended nothing .* and pick Team b\.$/)
+  } finally {
+    setLang('zh')
+  }
 })

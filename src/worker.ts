@@ -65,6 +65,7 @@ import {
   type Stage
 } from './scoring'
 import {
+  backgroundCapNotice,
   backgroundNotice,
   limitStop,
   moveNotice,
@@ -113,6 +114,12 @@ const WORKING_CHECK_MS = 10 * 60_000
 /** After a move, the same stop reported again finds the session on the default with room: that
  *  report is not a decision of its own for this long. */
 const MOVE_ECHO_MS = 10 * 60_000
+/** A session left for a background command or subagent is looked at again this often: when that
+ *  work ends under a chat whose turn is already over, Orca may report nothing new, so no stop event
+ *  would bring it back... */
+const BACKGROUND_CHECK_MS = 30_000
+/** ...for at most this long after background work first held it. Nothing is ended past that. */
+const BACKGROUND_MAX_MS = 30 * 60_000
 type WelcomeState = 'pending' | 'again' | 'done'
 /** Re-check the current account at most this often when an agent stops for a person. */
 const LIMIT_CHECK_MS = 2 * 60_000
@@ -181,6 +188,16 @@ type StoppedSession = {
   state: AgentState
 }
 
+/** A session left stuck: its stop as reported, when it was first left, why it waits (a StuckSkip,
+ *  or 'no-home'), and for background work since when it has waited for that and whether the check
+ *  every BACKGROUND_CHECK_MS gave up on it. */
+type Waiting = StoppedSession & { at: number; skip: string; bgSince?: number; bgCapped?: boolean }
+
+/** Only the stop's own fields, without what waiting added. */
+function stoppedOf(s: StoppedSession): StoppedSession {
+  return { sessionId: s.sessionId, orcaSessionId: s.orcaSessionId, workspaceId: s.workspaceId, title: s.title, lead: s.lead, outcome: s.outcome, state: s.state }
+}
+
 /** An account's numbers without what ranking adds (and without `onCredits`, which 1.3.8 snapshots
  *  still carry). */
 function numbersOf(row: Snapshot['rows'][number]): AccountUsage {
@@ -207,6 +224,8 @@ function num(value: unknown, fallback: number): number {
 }
 
 let stopTimer: (() => void) | null = null
+/** Cancels the check on sessions waiting for background work. */
+let stopRecheck: (() => void) | null = null
 /** Bumped by each activate and by deactivate, so a startup that finishes late arms nothing. */
 let generation = 0
 
@@ -246,8 +265,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   const tried = new Map<string, Set<number>>()
   const gaveUp = new Set<string>()
   /** Sessions that stopped at the limit and were left (their account was still the default, the
-   *  default had no room, or a background command ran): looked at again when the default moves. */
-  const stuck = new Map<string, StoppedSession & { at: number }>()
+   *  default had no room, or a background command ran): looked at again when the default moves,
+   *  and those left for background work also every BACKGROUND_CHECK_MS. */
+  const stuck = new Map<string, Waiting>()
+  /** Cancels the armed check on sessions left for background work; null when none is armed. */
+  let recheck: (() => void) | null = null
+  let rechecking = false
   /** One try at a time. */
   let moving: Promise<void> = Promise.resolve()
   /** The decision history, kept in storage. */
@@ -929,7 +952,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const outcome = payload.mainAgent?.outcome ?? null
     if (lead !== 'done' || outcome !== 'failure') {
       // It went on (a new turn, or a person answered): no longer stuck.
-      if (chat) stuck.delete(payload.sessionId!)
+      if (chat) forget(payload.sessionId!)
       return
     }
     // The switch is read from storage at startup.
@@ -1051,7 +1074,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     for (const [sessionId, session] of [...stuck]) {
       const subject = { sessionId, paneKey: '', workspaceId: session.workspaceId, title: session.title }
       if (now - session.at > STUCK_KEPT_MS) {
-        stuck.delete(sessionId)
+        forget(sessionId)
         await recordDecision(subject, 'default-moved', { result: 'dropped', reason: 'expired', detail: 'waited 6 hours for the default to move; no longer looked at' })
         continue
       }
@@ -1066,13 +1089,124 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
       if (state === null) {
-        stuck.delete(sessionId)
+        forget(sessionId)
         await recordDecision(subject, 'default-moved', { result: 'dropped', reason: 'gone', detail: 'Orca no longer lists the session' })
         continue
       }
-      const { part } = await consider({ ...session, state }, 'the default moved')
+      const { part } = await consider({ ...stoppedOf(session), state }, 'the default moved')
       if (part) await recordDecision(subject, 'default-moved', part)
     }
+  }
+
+  /** No longer stuck; the background check stops once nothing waits for it. */
+  function forget(sessionId: string): void {
+    stuck.delete(sessionId)
+    armRecheck()
+  }
+
+  /** Arms the check in BACKGROUND_CHECK_MS while a session waits for its background work (and the
+   *  check has not given up on it); cancels it once none does. */
+  function armRecheck(): void {
+    const waiting = mine === generation && continueOn && [...stuck.values()].some((s) => s.skip === 'background' && !s.bgCapped)
+    if (!waiting) {
+      recheck?.()
+      recheck = null
+      return
+    }
+    if (recheck) return
+    recheck = stuckIo().later(BACKGROUND_CHECK_MS, () => {
+      recheck = null
+      if (mine !== generation) return
+      void recheckBackground()
+        .catch((error) => orca.log(`continue: background check failed (${error instanceof Error ? error.message : String(error)})`))
+        .finally(armRecheck)
+    })
+  }
+  stopRecheck = () => {
+    recheck?.()
+    recheck = null
+  }
+
+  /** The check on sessions left for a background command or subagent. When that work ends under a
+   *  chat whose turn is over, Orca may report nothing (a shell finishing changes no status), so no
+   *  stop event comes and the session would sit on its used-up account. Here each one is looked at
+   *  again: Orca's status for it, and once that says done, its processes and the rest of
+   *  stuckVerdict. Still held by background work BACKGROUND_MAX_MS after it first was: no longer
+   *  checked (nothing is ended), kept as a decision, with one notice. */
+  async function recheckBackground(): Promise<void> {
+    if (!continueOn || rechecking) return
+    rechecking = true
+    try {
+      for (const sessionId of [...stuck.keys()]) {
+        const session = stuck.get(sessionId)
+        if (!session || session.skip !== 'background' || session.bgCapped) continue
+        const subject = { sessionId, paneKey: '', workspaceId: session.workspaceId, title: session.title }
+        // Its status now: 'done' once Orca sees nothing of its turn running; undefined when Orca
+        // could not be asked (asked again on the next check).
+        let state: AgentState | null | undefined = session.state
+        if (session.workspaceId) {
+          try {
+            const { agents } = await orca.host.call('agents.list', { workspaceId: session.workspaceId })
+            state = agents.find((a) => a.sessionId === sessionId)?.state ?? null
+          } catch {
+            state = undefined
+          }
+        }
+        // A status arrived meanwhile and decided about it.
+        if (stuck.get(sessionId) !== session) continue
+        if (state === null) {
+          forget(sessionId)
+          await recordDecision(subject, 'background-check', { result: 'dropped', reason: 'gone', detail: 'Orca no longer lists the session' })
+          continue
+        }
+        // While Orca still reports work, nothing is looked up.
+        if (state === 'done') {
+          const { part } = await consider({ ...stoppedOf(session), state }, 'background finished')
+          // A shell still runs under its process: it keeps waiting, as already kept.
+          if (part && !(part.result === 'skipped' && part.reason === 'background')) await recordDecision(subject, 'background-finished', part)
+        }
+        const now = stuck.get(sessionId)
+        if (now?.skip === 'background' && !now.bgCapped) {
+          const waited = Date.now() - (now.bgSince ?? now.at)
+          if (waited >= BACKGROUND_MAX_MS) await stopWaitingForBackground(now, waited)
+        }
+      }
+    } finally {
+      rechecking = false
+    }
+  }
+
+  /** Background work still holds the session BACKGROUND_MAX_MS after it first did: the check stops
+   *  looking at it (a default move or a new stop still does). Kept as a decision, with one notice. */
+  async function stopWaitingForBackground(session: Waiting, waited: number): Promise<void> {
+    const { sessionId, title } = session
+    stuck.set(sessionId, { ...session, bgCapped: true })
+    armRecheck()
+    const minutes = Math.round(waited / 60_000)
+    let from: AccountUsage | null = null
+    let model: string | null = null
+    try {
+      const procs = await stuckIo().find(sessionId)
+      model = procs[0]?.model ?? null
+      from = processAccount(procs, accountByHome, snapshot.rows.map(numbersOf))
+    } catch {
+      // Its account stays unnamed.
+    }
+    orca.log(`continue: ${title} no longer checked (background work still runs after ${minutes} min; nothing was ended)`)
+    const to = snapshot.currentIsSystem ? null : current()
+    await recordDecision({ sessionId, paneKey: '', workspaceId: session.workspaceId, title }, 'background-check', {
+      result: 'dropped',
+      reason: 'background',
+      detail: `a background command or subagent still ran ${minutes} min after it first held the session; no longer checked every ${BACKGROUND_CHECK_MS / 1000} s (still looked at when the default moves); nothing was ended`,
+      account: accountAt(from, model),
+      defaultAccount: accountAt(to, model),
+      ...(model ? { model } : {})
+    })
+    const key = `bgcap:${sessionId}`
+    if (noticeAt.has(key)) return
+    noticeAt.set(key, Date.now())
+    const notice = backgroundCapNotice({ title, from: from?.team ?? null, to: to && to.id !== from?.id ? to.team : null, minutes })
+    await notify(notice.title, notice.body)
   }
 
   /** Is the session an orchestration worker with its task open (Orca lists its task). */
@@ -1222,8 +1356,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
     if (!verdict.act) {
       const waits = verdict.skip === 'same-account' || verdict.skip === 'default-full' || verdict.skip === 'no-default' || verdict.skip === 'background'
-      if (waits) stuck.set(sessionId, { ...session, at: stuck.get(sessionId)?.at ?? Date.now() })
-      else stuck.delete(sessionId)
+      if (waits) {
+        const was = stuck.get(sessionId)
+        const now = Date.now()
+        const bg = verdict.skip === 'background'
+        const since = bg ? (was?.skip === 'background' ? was.bgSince : undefined) ?? now : undefined
+        stuck.set(sessionId, {
+          ...stoppedOf(session),
+          at: was?.at ?? now,
+          skip: verdict.skip,
+          ...(since !== undefined ? { bgSince: since } : {}),
+          ...(bg && was?.bgCapped ? { bgCapped: true } : {})
+        })
+        armRecheck()
+      } else forget(sessionId)
       orca.log(`continue: ${title} left alone (${verdict.skip}: ${verdict.detail}; ${trigger})`)
       const from = verdict.from ?? null
       const model = verdict.proc?.model ?? null
@@ -1257,10 +1403,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     const numbers = { account: accountAt(from, proc.model), defaultAccount: accountAt(to, proc.model) }
     const toHome = homeById.get(to.id)
     if (!toHome || !session.orcaSessionId) {
+      // Waits for the default to move, not for its background work.
+      const was = stuck.get(sessionId)
+      if (was) {
+        stuck.set(sessionId, { ...was, skip: 'no-home' })
+        armRecheck()
+      }
       return { handled: false, part: { result: 'skipped', reason: 'no-home', detail: `no Claude home known for the default ${to.team}`, ...numbers } }
     }
     tried.set(sessionId, (tried.get(sessionId) ?? new Set<number>()).add(proc.pid))
-    stuck.delete(sessionId)
+    forget(sessionId)
     // Its notice (below) stands for the out-of-quota notice of this session: mark it now, as the
     // steps take a while and the same stop may be reported again meanwhile.
     noticeAt.set(sessionId, Date.now())
@@ -1324,6 +1476,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await orca.storage.set(CONTINUE_KEY, continueOn)
     orca.log(`continue stuck sessions ${continueOn ? 'on' : 'off'}`)
     if (!continueOn) stuck.clear()
+    armRecheck()
     return await publish(snapshot)
   })
   orca.panels.handle('welcome.dismiss', async () => {
@@ -1439,4 +1592,6 @@ export function deactivate(): void {
   generation++
   stopTimer?.()
   stopTimer = null
+  stopRecheck?.()
+  stopRecheck = null
 }
