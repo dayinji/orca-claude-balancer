@@ -26,10 +26,11 @@ git config --local user.email 8064068+dayinji@users.noreply.github.com
 | `src/scoring.ts` | Pure rules: candidate limit, leave threshold, switch gap, score, wording |
 | `src/quiet.ts` | When a switch that can wait may run (every Claude session quiet for an hour, the prompt cache's lifetime), and the stored history of switches. Pure rules |
 | `src/stuck.ts` | "Continue stuck sessions on the new default" (off by default): which Claude process runs a stopped Chat, whether to end it, and the steps (SIGTERM, wait, “Continue”, check the restart). Also whether a turn that ended on an error ended at the usage limit, for the out-of-quota notice (`limitStop`). Pure rules; processes and the CLI come in through `StuckIo` |
+| `src/decisions.ts` | The decision history: what "Continue stuck sessions" and the out-of-quota notice made of each stopped session (and of one at work on a used-up account), kept under `decisions` in storage, the last 50 with at most 20 ordinary errors, repeats folded. Its wording for the settings page. Pure rules; never a token or a path |
 | `src/procs.ts` | The real `StuckIo`: `ps`, SIGTERM after checking the pid is still the same process, `orca agent send` |
 | `src/vm.ts` | What the panel says, as pure functions of the snapshot: the three lines on top (seven states), the next account, tile order, recent switches, time words |
 | `src/view.ts` | The panel's markup and styles: the three lines, one tile per account with its 5h / 7d / Fable bars of what is left, recent switches, first-run guides and the welcome card |
-| `src/settings-view.ts` | The settings page (the gear): switch mode, switching toggles, stuck sessions, thresholds, refresh, language |
+| `src/settings-view.ts` | The settings page (the gear): switch mode, switching toggles, stuck sessions with their recent decisions (folded), thresholds, refresh, language |
 | `src/theme.ts` | What both pages share: Orca's theme variables, the plugin's few colour tokens (bar blue, amber, money) in light and dark, icons, small controls, reduced motion |
 | `src/panel.ts` | The HTML panel: draws `view.ts` or the settings page, wires buttons to worker requests, animates redraws (the current-default frame, bars, numbers) unless reduced motion is on |
 | `src/i18n.ts` | `tr(english, chinese)`; the panel passes Orca's locale to the worker |

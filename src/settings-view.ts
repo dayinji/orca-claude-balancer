@@ -1,10 +1,16 @@
 // The in-panel settings page, opened from the gear (or the mode line) in the panel header. Orca's
 // theme colours like the panel. It reads and writes the plugin's own settings, so Orca's Settings
-// page stays in sync; the switch mode and "Continue stuck sessions" live in the plugin's storage.
+// page stays in sync; the switch mode and "Continue stuck sessions" live in the plugin's storage,
+// and so do the recent decisions about stuck sessions (decisions.ts) folded under that switch.
+import { DECISIONS_KEPT, decisionDetails, decisionText, decisionTone, type DecisionRecord } from './decisions'
 import { tr } from './i18n'
 import { LANGUAGE_KEYS, normalizePrefs } from './prefs'
 import { DEFAULT_MODE, DEFAULT_RULES, MODE_KEYS, MODES, modeName, stageName, type Mode } from './scoring'
 import { BASE_CSS, ICON } from './theme'
+import { dayLabel, pastWhen, timeOfDay } from './vm'
+
+/** How many decisions show before "Show older". */
+export const DECISIONS_SHOWN = 8
 
 /** The refresh choices the page offers (the setting also accepts 2 and 15, shown when chosen). */
 export const PAGE_REFRESH_CHOICES = [0, 1, 5, 10, 30]
@@ -34,6 +40,50 @@ function continueRow(on: boolean): string {
     '会结束停在上限的会话进程，并替你发「继续」。靠的是 Orca 的内部行为，Orca 升级后可能失效；会话里没跑完的后台命令会丢，派 worker 的 bot 会收到一条「worker 退出」提醒。'
   )
   return toggleRow(`data-action="continue-stuck" data-on="${on ? 'false' : 'true'}"`, label, hint, on)
+}
+
+/** Folding state of the recent decisions: the list is open, which line is open (its key), and
+ *  whether the older ones show too. */
+export type DecisionsView = { open?: boolean; openKey?: string | null; all?: boolean }
+
+/** The key a decision line is opened by: its time and session, stable while it is not repeated. */
+export function decisionKey(d: DecisionRecord): string {
+  return `${d.at}:${d.sessionId}`
+}
+
+/** "Recent decisions" under the stuck-sessions switch: folded away behind one line with the count;
+ *  open, the newest first, grouped by day, one line each (time, session, what was decided in plain
+ *  words, how many times). A line opens to its accounts, what they had left and the plugin's note. */
+function decisionsBlock(list: readonly DecisionRecord[], view: DecisionsView, now: number): string {
+  const open = view.open === true
+  const newest = [...list].sort((a, b) => b.at - a.at)
+  const shown = view.all ? newest : newest.slice(0, DECISIONS_SHOWN)
+  const older = newest.length - shown.length
+  let day = ''
+  const lines = shown
+    .map((d) => {
+      const key = decisionKey(d)
+      const on = view.openKey === key
+      const label = dayLabel(d.at, now)
+      const head = label !== day ? `<li class="dday">${esc(label)}</li>` : ''
+      day = label
+      // A word joiner keeps "×3" with the word before it.
+      const times = d.times && d.times > 1 ? `&#8288;<em class="x">×${d.times}</em>` : ''
+      const details = decisionDetails(d, (at) => pastWhen(at, now))
+        .map((row) => `<li${row.note ? ' class="note"' : ''}><span class="k">${esc(row.label)}</span><span>${esc(row.value)}${row.numbers ? ` · <span class="n">${esc(row.numbers)}</span>` : ''}</span></li>`)
+        .join('')
+      return `${head}<li class="dc${on ? ' open' : ''}"><button class="dh" data-action="decision" data-key="${esc(key)}" aria-expanded="${on}"><span class="t">${esc(timeOfDay(d.at))}</span><span class="tx"><i class="dot ${decisionTone(d)}" aria-hidden="true"></i><b>${esc(d.title)}</b> <span>${esc(decisionText(d))}</span>${times}</span></button><div class="more"><div><ul class="dd">${details}</ul></div></div></li>`
+    })
+    .join('')
+  const count = list.length ? ` <span class="cnt">${list.length}</span>` : ''
+  const body = list.length
+    ? `<p class="hint dhint">${tr(
+        `What the plugin decided each time a session stopped on an error; the last ${DECISIONS_KEPT} are kept. Open one for its accounts and numbers.`,
+        `会话报错停下时插件每次的判断，保留最近 ${DECISIONS_KEPT} 条；点开一条看账号和额度。`
+      )}</p><ol class="dl">${lines}</ol>${older > 0 ? `<button class="lnk dmore" data-action="decisions-all">${tr(`Show ${older} older`, `显示更早的 ${older} 条`)}</button>` : ''}`
+    : `<p class="hint dhint">${tr('Nothing yet. Each time a session stops on an error, what the plugin decided shows here.', '还没有记录。会话报错停下时，插件怎么判断的会记在这里。')}</p>`
+  return `<button class="exp dexp${open ? ' on' : ''}" data-action="decisions" aria-expanded="${open}" aria-controls="dcBox">${ICON.chev} ${tr('Recent decisions', '最近的判断')}${count}</button>
+    <div class="more${open ? ' open' : ''}" id="dcBox"><div>${body}</div></div>`
 }
 
 function numberRow(key: string, label: string, hint: string, value: number, min: number, max: number): string {
@@ -68,8 +118,14 @@ const n = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v
 /** The settings page for the given setting values (missing ones read as their defaults). `mode`
  *  is the panel's own switch mode and `continueStuck` its "Continue stuck sessions" switch (both
  *  kept in the plugin's storage, not in Orca's settings), as the snapshot reports them;
- *  `thresholdsOpen` shows the leave thresholds and limits. */
-export function renderSettings(values: Record<string, unknown>, mode: Mode = DEFAULT_MODE, continueStuck = false, opts: { thresholdsOpen?: boolean } = {}): string {
+ *  `thresholdsOpen` shows the leave thresholds and limits; `decisions` (from the plugin's storage)
+ *  and `decisionsView` are the recent decisions about stuck sessions and how they are folded. */
+export function renderSettings(
+  values: Record<string, unknown>,
+  mode: Mode = DEFAULT_MODE,
+  continueStuck = false,
+  opts: { thresholdsOpen?: boolean; decisions?: readonly DecisionRecord[]; decisionsView?: DecisionsView; now?: number } = {}
+): string {
   const prefs = normalizePrefs(values)
   const minutes = n(values.refreshMinutes, 10)
   const choices = PAGE_REFRESH_CHOICES.includes(minutes) ? PAGE_REFRESH_CHOICES : [...PAGE_REFRESH_CHOICES, minutes].sort((a, b) => a - b)
@@ -83,7 +139,8 @@ export function renderSettings(values: Record<string, unknown>, mode: Mode = DEF
     ${settingToggle('autoFailover', tr('Leave at once when it runs out', '额度用完时马上换'), tr('At the leave threshold or when locked; does not wait for idle chats', '到切走线或被锁定时，不等聊天空闲'), values.autoFailover !== false)}
     ${settingToggle('autoSelect', tr('Switch when clearly better', '有明显更好的号时换'), tr('Waits until every chat on this computer has been idle for an hour, so open chats need not reread', '等本机聊天都空闲满 1 小时再换，免得正在聊的会话重读'), values.autoSelect !== false)}
   </section>
-  <section><h2>${tr('Stuck sessions', '停在上限的会话')}</h2>${continueRow(continueStuck)}</section>
+  <section><h2>${tr('Stuck sessions', '停在上限的会话')}</h2>${continueRow(continueStuck)}
+    ${decisionsBlock(opts.decisions ?? [], opts.decisionsView ?? {}, opts.now ?? Date.now())}</section>
   <section><h2>${tr('When to switch', '什么时候换')}</h2>
     <button class="exp${open ? ' on' : ''}" data-action="thresholds" aria-expanded="${open}" aria-controls="thBox">${ICON.chev} ${tr('Leave thresholds and limits', '切走线和门槛')}</button>
     <div class="more${open ? ' open' : ''}" id="thBox"><div><div class="nums">
@@ -153,4 +210,28 @@ export const SETTINGS_CSS = `${BASE_CSS}
 .pseg button { flex:1; min-width:0; border:0; background:transparent; padding:4px 0; border-radius:5px; font-size:12px; cursor:pointer; color:var(--orca-muted-foreground); white-space:nowrap; transition:background-color .15s ease, color .15s ease; }
 .pseg button.on { background:var(--orca-background); color:var(--orca-foreground); box-shadow:0 1px 2px rgba(0,0,0,.08); }
 .again { margin:4px 0 0; padding-top:12px; }
+.dexp { margin-top:6px; }
+.exp .cnt { color:var(--orca-muted-foreground); font-size:11.5px; font-variant-numeric:tabular-nums; }
+.dhint { margin:6px 0 2px; }
+.dl { list-style:none; margin:0; padding:0; }
+.dday { font-size:11px; font-weight:600; color:var(--orca-muted-foreground); margin:10px 0 2px; }
+.dh { display:grid; grid-template-columns:2.9em minmax(0, 1fr); gap:8px; align-items:baseline; width:calc(100% + 12px); margin:0 -6px; padding:4px 6px; border:0; background:transparent; text-align:left; border-radius:6px; cursor:pointer; font-size:12px; line-height:1.45; transition:background-color .15s ease; }
+@media (hover:hover) { .dh:hover { background:var(--hover); } }
+.dh .t { color:var(--orca-muted-foreground); font-size:11.5px; white-space:nowrap; }
+.dh .tx { min-width:0; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
+.dc.open .dh .tx { display:block; }
+.dh .tx b { font-weight:500; }
+.dh .tx > span { color:var(--orca-muted-foreground); }
+.dh .x { font-style:normal; color:var(--faint); margin-left:5px; white-space:nowrap; }
+.dot { display:inline-block; width:6px; height:6px; border-radius:50%; margin-right:6px; vertical-align:1px; background:var(--hatch); }
+.dot.moved { background:var(--bar); }
+.dot.warn { background:var(--low); }
+.dot.wait { background:transparent; box-shadow:inset 0 0 0 1.5px var(--orca-muted-foreground); }
+.dd { list-style:none; margin:0; padding:1px 0 8px calc(2.9em + 8px); font-size:11.5px; color:var(--orca-muted-foreground); line-height:1.5; display:grid; grid-template-columns:auto minmax(0, 1fr); gap:2px 10px; }
+.dd li { display:contents; }
+.dd .k { color:var(--faint); white-space:nowrap; }
+.dd li > span:last-child { overflow-wrap:anywhere; }
+.dd .n { white-space:nowrap; }
+.dd .note > span:last-child { color:var(--faint); font-size:11px; }
+.dmore { margin-top:6px; }
 `

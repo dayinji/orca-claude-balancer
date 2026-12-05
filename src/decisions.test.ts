@@ -1,0 +1,169 @@
+import { assert, test } from 'orca/testing'
+import {
+  accountAt,
+  decisionDetails,
+  decisionText,
+  decisionTone,
+  DECISIONS_KEPT,
+  isQuiet,
+  MERGE_MS,
+  QUIET_KEPT,
+  scrub,
+  storedDecisions,
+  withDecision,
+  type DecisionRecord
+} from './decisions'
+import { setLang } from './i18n'
+import type { AccountUsage } from './scoring'
+
+setLang('zh')
+
+const MIN = 60_000
+const T = new Date(2026, 11, 5, 14, 10).getTime()
+
+function rec(over: Partial<DecisionRecord> = {}): DecisionRecord {
+  return {
+    at: T,
+    sessionId: 's1',
+    title: 'Port the parser',
+    worker: true,
+    trigger: 'stopped',
+    account: { team: 'Team a', fiveHour: 100, sevenDay: 40 },
+    defaultAccount: { team: 'Team b', fiveHour: 12, sevenDay: 30 },
+    result: 'skipped',
+    reason: 'same-account',
+    detail: 'Team a is still the default',
+    ...over
+  }
+}
+
+test('the same decision about the same session within half an hour is one line, counted, with the newer numbers', () => {
+  let list = withDecision([], rec())
+  list = withDecision(list, rec({ sessionId: 's2', title: 'Other' }))
+  list = withDecision(list, rec({ at: T + 5 * MIN, worker: null, account: { team: 'Team a', fiveHour: 100, sevenDay: 41 } }))
+  assert.equal(list.length, 2)
+  const merged = list[1]
+  assert.equal(merged.sessionId, 's1', 'moved to the end')
+  assert.equal(merged.times, 2)
+  assert.equal(merged.since, T)
+  assert.equal(merged.at, T + 5 * MIN)
+  assert.equal(merged.account?.sevenDay, 41)
+  assert.equal(merged.worker, true, 'an unknown kind keeps the one known before')
+  // Past the window, or another reason: a line of its own.
+  list = withDecision(list, rec({ at: T + 5 * MIN + MERGE_MS }))
+  list = withDecision(list, rec({ at: T + 6 * MIN + MERGE_MS, reason: 'default-full' }))
+  assert.equal(list.length, 4)
+})
+
+test('a move or a failed try is never folded into another line', () => {
+  let list = withDecision([], rec({ result: 'moved', reason: undefined }))
+  list = withDecision(list, rec({ at: T + MIN, result: 'moved', reason: undefined }))
+  list = withDecision(list, rec({ at: T + 2 * MIN, result: 'failed', reason: 'send' }))
+  list = withDecision(list, rec({ at: T + 3 * MIN, result: 'failed', reason: 'send' }))
+  assert.equal(list.length, 4)
+})
+
+test('fifty are kept, and ordinary errors never take more than twenty of them', () => {
+  let list: DecisionRecord[] = []
+  list = withDecision(list, rec({ sessionId: 'limit', result: 'notice', reason: undefined }))
+  for (let i = 0; i < 40; i++) list = withDecision(list, rec({ at: T + i, sessionId: `q${i}`, result: 'unchecked', reason: undefined }))
+  assert.equal(list.filter(isQuiet).length, QUIET_KEPT)
+  assert.equal(list[0].sessionId, 'limit', 'the stop at the limit is still there')
+  assert.equal(list.at(-1)?.sessionId, 'q39')
+  for (let i = 0; i < 60; i++) list = withDecision(list, rec({ at: T + 100 + i, sessionId: `w${i}` }))
+  assert.equal(list.length, DECISIONS_KEPT)
+  assert.equal(list.at(-1)?.sessionId, 'w59')
+  assert.ok(isQuiet(rec({ result: 'not-limit', reason: undefined })))
+  assert.ok(isQuiet(rec({ reason: 'has-room' })))
+  assert.ok(!isQuiet(rec()))
+})
+
+test('what is stored is kept only when it looks like a decision', () => {
+  const good = rec()
+  const list = storedDecisions([good, { ...good, result: 'exploded' }, { ...good, account: { team: 1 } }, null, 'x', { ...good, trigger: 'later' }])
+  assert.deepEqual(list, [good])
+  assert.deepEqual(storedDecisions({ not: 'a list' }), [])
+  assert.equal(storedDecisions(Array.from({ length: 70 }, (_, i) => rec({ at: i }))).length, DECISIONS_KEPT)
+})
+
+test('notes never name a person: home folders become ~, and long ones are cut', () => {
+  assert.equal(scrub('Orca started it again on /Users/someone/Library/Application Support/orca/x'), 'Orca started it again on ~/Library/Application Support/orca/x')
+  assert.equal(scrub('cwd /home/dev/project\nfailed'), 'cwd ~/project failed')
+  assert.equal(scrub('x'.repeat(400)).length, 300)
+})
+
+test('an account is kept by its name and what it used; Fable only for a Fable session', () => {
+  const row: AccountUsage = {
+    id: 'a',
+    team: 'Claude Team a',
+    fiveHour: 100,
+    fiveHourResetsAt: null,
+    sevenDay: 40,
+    sevenDayResetsAt: null,
+    modelQuotas: [{ model: 'Fable', used: 70, resetsAt: null }]
+  }
+  assert.deepEqual(accountAt(row, 'claude-opus-5-5'), { team: 'Claude Team a', fiveHour: 100, sevenDay: 40 })
+  assert.deepEqual(accountAt(row, 'claude-fable-5-2'), { team: 'Claude Team a', fiveHour: 100, sevenDay: 40, fable: 70 })
+  assert.equal(accountAt(null), null)
+})
+
+test('each decision reads as one plain sentence, in Chinese and English', () => {
+  assert.equal(decisionText(rec({ result: 'moved', reason: undefined })), '已换到 Team b，替你发了「继续」')
+  assert.equal(decisionText(rec({ result: 'failed', reason: 'send' })), '进程已结束，但「继续」没发出去')
+  assert.equal(decisionText(rec({ notice: 'sent' })), '先等着：Team a 还是默认号；已发通知提醒你')
+  assert.equal(decisionText(rec({ reason: 'has-room', account: { team: 'Team b', fiveHour: 10, sevenDay: 30 } })), '没动：Team b 还有额度，不是撞上限')
+  assert.equal(decisionText(rec({ result: 'unchecked', reason: undefined, account: null })), '没细查：没有哪个号用满')
+  assert.equal(decisionText(rec({ result: 'not-limit', reason: undefined })), '报错结束，不是额度上限')
+  assert.equal(decisionText(rec({ result: 'notice', reason: undefined })), '停在了 Team a 的上限；已发通知提醒你')
+  assert.equal(decisionText(rec({ result: 'notice', reason: undefined, account: null })), '撞上了额度上限；已发通知提醒你')
+  assert.equal(decisionText(rec({ result: 'working-full', reason: undefined, trigger: 'working' })), '还显示在工作，但 Team a 已用满；可能在等额度重置')
+  assert.equal(decisionText(rec({ result: 'dropped', reason: 'gone' })), '不再等它：会话已经不在了')
+  setLang('en')
+  try {
+    assert.equal(decisionText(rec({ result: 'moved', reason: undefined })), 'Moved to Team b and sent “Continue”')
+    assert.equal(decisionText(rec({ reason: 'default-full', notice: 'sent' })), 'Waits: the default Team b has no room either; you got a notification')
+    assert.equal(decisionText(rec({ result: 'unchecked', reason: undefined })), 'Not looked into: no account is used up')
+    assert.equal(decisionText(rec({ result: 'working-full', reason: undefined })), 'Still working while Team a is used up; it may be waiting for the reset')
+  } finally {
+    setLang('zh')
+  }
+})
+
+test('marks: blue for a move, amber for a failure or a used-up account at work, a ring for waiting', () => {
+  assert.equal(decisionTone(rec({ result: 'moved' })), 'moved')
+  assert.equal(decisionTone(rec({ result: 'failed', reason: 'exit' })), 'warn')
+  assert.equal(decisionTone(rec({ result: 'working-full' })), 'warn')
+  assert.equal(decisionTone(rec()), 'wait')
+  assert.equal(decisionTone(rec({ result: 'notice' })), 'wait')
+  assert.equal(decisionTone(rec({ result: 'unchecked' })), 'quiet')
+})
+
+test('opened, a decision shows why it was looked at, the two accounts with what they had left, repeats and the note', () => {
+  const rows = decisionDetails(
+    rec({ times: 3, since: T - 20 * MIN, model: 'claude-opus-5-5', notice: 'not-limit', noticeWhy: 'its account Team a has 5h left (80% used)' }),
+    () => '13:50'
+  )
+  assert.deepEqual(rows, [
+    { label: '起因', value: '这一轮报错结束' },
+    { label: '会话', value: '有派发任务的 worker' },
+    { label: '它的号', value: 'Team a', numbers: '剩 5h 0% · 7d 60%' },
+    { label: '默认号', value: 'Team b', numbers: '剩 5h 88% · 7d 70%' },
+    { label: '模型', value: 'claude-opus-5-5' },
+    { label: '重复', value: '共 3 次，第一次 13:50' },
+    { label: '提醒', value: '没发，判断不是撞上限（its account Team a has 5h left (80% used)）' },
+    { label: '记录', value: 'Team a is still the default', note: true }
+  ])
+  setLang('en')
+  try {
+    const en = decisionDetails(rec({ worker: false, trigger: 'default-moved', defaultAccount: null, account: { team: 'Team a', fiveHour: 100, sevenDay: 40, fable: 70 } }), () => '')
+    assert.deepEqual(en, [
+      { label: 'Why now', value: 'the default account moved' },
+      { label: 'Session', value: 'chat' },
+      { label: 'Its account', value: 'Team a', numbers: 'left 5h 0% · 7d 60% · Fable 30%' },
+      { label: 'Note', value: 'Team a is still the default', note: true }
+    ])
+    assert.equal(decisionDetails(rec({ worker: null }), () => '').some((r) => r.label === 'Session'), false, 'an unknown kind is left out')
+  } finally {
+    setLang('zh')
+  }
+})

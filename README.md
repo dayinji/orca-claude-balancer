@@ -101,7 +101,7 @@ The gear in the panel header opens a settings page with six sections. Apart from
 
 - **Switch mode:** one line per mode with its order (Fable first, Stick to Fable, Opus first; see above). Only on this page.
 - **Switching:** the auto-switch master toggle, leaving at once when the current account runs out, and switching when another account is clearly better.
-- **Stuck sessions:** **Continue stuck sessions on the new default**, off by default (see [below](#continue-stuck-sessions-on-the-new-default-off-by-default)). Only on this page.
+- **Stuck sessions:** **Continue stuck sessions on the new default**, off by default (see [below](#continue-stuck-sessions-on-the-new-default-off-by-default)), and below it the folded **Recent decisions** about stopped sessions (see [Recent decisions](#recent-decisions)). Only on this page.
 - **When to switch:** the leave thresholds, candidate limits and switch gap, folded away behind one line.
 - **Refresh:** off (manual only), 1, 5, 10 (default) or 30 minutes. Very short intervals can hit Anthropic's rate limit; near the leave threshold the current account is still checked every minute, whatever this is set to. Opening the panel also refreshes when the data is more than a minute old.
 - **Language:** Auto (follows Orca), English or 简体中文, for the panel, the status bar and notifications. Command palette titles are fixed in the plugin manifest, so they stay bilingual.
@@ -152,6 +152,19 @@ What it costs:
 
 In tests on Orca 1.4.287, a Chat restarted with its conversation intact about 3 seconds after the signal. So did a worker, which kept its task open.
 
+### Recent decisions
+
+So that a stop can be looked into afterwards (the log keeps only the last 200 lines), the plugin keeps what it decided about each Claude session that stopped on an error. Look under the gear → **Stuck sessions** → **Recent decisions**. The list is folded away and shows the newest first, grouped by day, one line each: the time, the session and what was decided in plain words, with “×3” when the same thing was decided again. Click a line for the rest: why it was looked at, whether it is a worker or a chat, the account its process runs on and the default with what they had left, the model, and the plugin's own note.
+
+What is kept:
+
+- With the switch on, every decision it makes about a Chat or worker: moved, a try that failed (and at which step), or left alone and why. Left alone covers waiting for the default to move, the default having no room either, a background command, not an Orca account, no process, and the account still having quota. Each says whether the session stopped or the default moved. A session that waited for the default but is gone, or has waited 6 hours, is kept as no longer waited for.
+- Whether the out-of-quota notice went out for that stop, or why not: the error was not the usage limit. This is kept with the switch off too, and for Claude in a terminal.
+- A stop that was not looked into because no account is used up, so no stop can be the limit. Without it, “nothing happened” and “it happened but was not checked” would look the same.
+- A Chat or worker that Orca still shows as working while the account its process runs on is used up. It may be retrying, or waiting for the reset: Orca reports that as plain working, and the plugin never sees the turn end. It is checked at most every 10 minutes per session, only while an account is used up with no usage credits to go on, and nothing is done to it.
+
+Where and how much: under `decisions` in the plugin's `storage.json` (in Orca's `plugins-data/dayinji.claude-balancer/` folder), the last 50. At most 20 of them are ordinary errors (nothing used up, not the limit, or the session's account still had quota), so a run of those never pushes out a stop at the limit. The same decision about the same session within 30 minutes is one line with a count. Each entry has the time, the session title, whether it is a worker (when Orca says), the Claude session id, the account its process runs on and the default by their names in Orca with 5h and 7d used (and Fable for a Fable session), the model, the result, the reason and the plugin's note. It holds no token and no path: a folder in a note becomes `~`. Sessions Orca lists as another agent (Codex, …) are not kept.
+
 ## Limits
 
 - A switch changes the default account. Each Claude process keeps the account it started with; Orca starts most Chat messages on the current default, so a Chat usually moves on its next message. A process that stays open keeps the old account: if a Chat still shows “Claude limit hit” after a switch, click ⇆ **Switch account** in that bar at the bottom of the Chat. An orchestration worker whose task is still open keeps its process, and its account, until the task ends: hand it off to another agent from that bar, or let it continue after the limit resets. The plugin moves such a session itself only with [Continue stuck sessions](#continue-stuck-sessions-on-the-new-default-off-by-default) on.
@@ -165,7 +178,7 @@ In tests on Orca 1.4.287, a Chat restarted with its conversation intact about 3 
 
 ## Privacy
 
-Everything runs on your Mac. The plugin talks only to the `orca` command line on your machine, the macOS keychain (read only), your own `claude` (to renew an idle sign-in) and `api.anthropic.com` (each account's own usage). With Continue stuck sessions on, it also reads the process list (`ps`), and the environment of the Claude process of a stopped session, to find which account it runs on. It sends nothing anywhere else and collects no telemetry. Logs (`orca plugin logs`) contain account names, percentages and, for renewals, the path and version of the `claude` used; never a token.
+Everything runs on your Mac. The plugin talks only to the `orca` command line on your machine, the macOS keychain (read only), your own `claude` (to renew an idle sign-in) and `api.anthropic.com` (each account's own usage). While an account is used up (and always with Continue stuck sessions on), it also reads the process list (`ps`), and the environment of the Claude process of a stopped session or of one still shown as working, to find which account it runs on. It sends nothing anywhere else and collects no telemetry. Logs (`orca plugin logs`) contain account names, percentages and, for renewals, the path and version of the `claude` used; never a token.
 
 ## Uninstall
 

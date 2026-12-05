@@ -1,6 +1,7 @@
 // Runs src/worker.ts's activate(orca) over a mock host with a fake keychain/CLI/network.
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { Backend } from './backend'
+import type { DecisionRecord } from './decisions'
 import type { SwitchRecord } from './quiet'
 import type { AccountUsage } from './scoring'
 import type { ChatProcess, StuckIo } from './stuck'
@@ -1354,4 +1355,272 @@ test('when continue stuck sessions cannot act yet (its account is still the defa
   const titles = (host.callsOf('notifications.show') as { title: string }[]).map((n) => n.title)
   assert.equal(titles.at(-1), 'Port the parser 已换到 Team b 接着跑')
   assert.equal(limitNotes(worker).length, 1)
+})
+
+// The decision history (decisions.ts): what the plugin made of each stop, kept in storage.
+
+function decisionsOf(w: TestWorker): DecisionRecord[] {
+  return (w.host.data().storage.decisions as DecisionRecord[] | undefined) ?? []
+}
+
+test('a move is kept as one decision: the session, both accounts with their numbers, and how it went', async () => {
+  fakeBackend({ a: { fiveHour: 100, sevenDay: 40 }, b: { fiveHour: 10, sevenDay: 30 } }, 'b')
+  fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  await worker.emit('agent.status.changed', stopped())
+  // The same stop reported again finds it on b, with room: not a decision of its own.
+  await worker.emit('agent.status.changed', stopped())
+  const list = decisionsOf(worker)
+  assert.equal(list.length, 1)
+  const d = list[0]
+  assert.equal(d.result, 'moved')
+  assert.equal(d.trigger, 'stopped')
+  assert.equal(d.title, 'Port the parser')
+  assert.equal(d.worker, true)
+  assert.equal(d.sessionId, STUCK_SID)
+  assert.deepEqual(d.account, { team: 'Team a', fiveHour: 100, sevenDay: 40 })
+  assert.deepEqual(d.defaultAccount, { team: 'Team b', fiveHour: 10, sevenDay: 30 })
+  assert.equal(d.model, 'claude-opus-5-5')
+  assert.equal(d.detail, 'ended pid 601, sent “Continue”; Orca resumed it as pid 4242')
+  assert.equal(typeof d.at, 'number')
+})
+
+test('a failed try is kept with the step it failed at', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  fakeProcesses('/h/a', { sendFails: true })
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  await worker.emit('agent.status.changed', stopped())
+  const d = decisionsOf(worker)[0]
+  assert.equal(d.result, 'failed')
+  assert.equal(d.reason, 'send')
+  assert.equal(d.detail, 'failed at send: chat not found')
+})
+
+test('Orca restarting it on another sign-in is kept without the folder it signed in from', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  fakeProcesses('/h/a', { resumeHome: '/Users/someone/.claude' })
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  await worker.emit('agent.status.changed', stopped())
+  const d = decisionsOf(worker)[0]
+  assert.equal(d.result, 'failed')
+  assert.equal(d.reason, 'wrong-account')
+  assert.equal(d.detail, 'failed at wrong-account: Orca started it again on a sign-in that is not an Orca account')
+  assert.ok(!JSON.stringify(decisionsOf(worker)).includes('/Users/'))
+})
+
+test('left to wait for the default to move, then moved when it does: one decision for each, with what set it off', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
+  fakeProcesses('/h/a')
+  const host = seenHost({ settings: { autoFailover: false, autoSelect: false }, storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  let list = decisionsOf(worker)
+  assert.equal(list.length, 1)
+  assert.equal(list[0].result, 'skipped')
+  assert.equal(list[0].reason, 'same-account')
+  assert.equal(list[0].notice, 'sent', 'the out-of-quota notice went out for the same stop')
+  assert.equal(list[0].defaultAccount?.team, 'Team a')
+  await worker.request('account.select', { id: 'b' })
+  await settle()
+  list = decisionsOf(worker)
+  assert.equal(list.length, 2)
+  assert.equal(list[1].result, 'moved')
+  assert.equal(list[1].trigger, 'default-moved')
+  assert.equal(list[1].defaultAccount?.team, 'Team b')
+})
+
+test('a session that is gone by the time the default moves is kept as no longer waited for', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ settings: { autoFailover: false, autoSelect: false }, storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  host.respond('agents.list', { agents: [] })
+  await worker.request('account.select', { id: 'b' })
+  await settle()
+  assert.deepEqual(procs.calls.terminated, [])
+  const last = decisionsOf(worker).at(-1)
+  assert.equal(last?.result, 'dropped')
+  assert.equal(last?.reason, 'gone')
+  assert.equal(last?.trigger, 'default-moved')
+})
+
+test('with no account used up, an error stop is kept as not looked into, once however often it repeats', async () => {
+  fakeBackend({ a: { fiveHour: 50 }, b: { fiveHour: 10 } }, 'a')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false }, storage: { continueStuck: true }, results: listed('done') }) })
+  await worker.request('usage.refresh')
+  const w = worker
+  await w.emit('agent.status.changed', stopped())
+  await w.emit('agent.status.changed', stopped())
+  await later(10 * MIN, () => w.emit('agent.status.changed', stopped()))
+  assert.equal(procs.calls.find, 0)
+  const list = decisionsOf(w)
+  assert.equal(list.length, 1)
+  assert.equal(list[0].result, 'unchecked')
+  assert.equal(list[0].times, 3)
+  assert.equal(list[0].notice, 'not-limit')
+  assert.equal(list[0].noticeWhy, 'the default Team a has 5h left (50% used)')
+  assert.equal(list[0].account, null)
+  assert.equal(list[0].defaultAccount?.team, 'Team a')
+})
+
+test('with the switch off, an error that is not the limit and a stop at the limit are each kept', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/b')
+  worker = await mountWorker(main, { host: seenHost({ results: chatListed }) })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped())
+  let list = decisionsOf(worker)
+  assert.equal(list.length, 1)
+  assert.equal(list[0].result, 'not-limit')
+  assert.equal(list[0].detail, 'its account Team b has 5h left (10% used)')
+  assert.equal(list[0].account?.team, 'Team b')
+  assert.equal(list[0].worker, false)
+  // The same chat, now on a (full): a stop at the limit, told about.
+  procs.restart('/h/a')
+  await worker.emit('agent.status.changed', stopped())
+  list = decisionsOf(worker)
+  assert.equal(list.length, 2)
+  assert.equal(list[1].result, 'notice')
+  assert.equal(list[1].account?.team, 'Team a')
+  assert.equal(list[1].defaultAccount?.team, 'Team b')
+  assert.equal(list[1].detail, 'Team a is out of 5h quota (100% used)')
+})
+
+test('Claude in a terminal at the limit is kept by what its terminal shows', async () => {
+  fakeBackend({ a: { fiveHour: 99 }, b: { fiveHour: 10 } }, 'b')
+  noProcesses()
+  const host = seenHost({
+    results: {
+      'agents.list': { agents: [{ terminalId: 't1', title: 'Build', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: 's9' }] },
+      'terminal.read': { lines: ["  ⎿  You've hit your 5-hour limit · resets 6:30pm"], truncated: false }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', terminalStop)
+  const d = decisionsOf(worker)[0]
+  assert.equal(d.result, 'notice')
+  assert.equal(d.title, 'Build')
+  assert.equal(d.detail, 'its terminal shows a usage-limit message')
+  assert.equal(d.account, null)
+})
+
+test('when its processes cannot be listed, that is kept', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const io: StuckIo = {
+    async find() {
+      throw new Error('ps: Operation not permitted')
+    },
+    async terminate() {
+      return false
+    },
+    async alive() {
+      return false
+    },
+    async send() {},
+    async sleep() {}
+  }
+  ;(globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo = io
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  await worker.emit('agent.status.changed', stopped())
+  const d = decisionsOf(worker)[0]
+  assert.equal(d.result, 'error')
+  assert.equal(d.detail, 'cannot list processes (ps: Operation not permitted)')
+  assert.equal(d.notice, 'not-limit')
+})
+
+test('another agent that stops on an error is not kept', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  noProcesses()
+  const host = seenHost({
+    settings: { autoFailover: false, autoSelect: false },
+    storage: { continueStuck: true },
+    results: { 'agents.list': { agents: [{ terminalId: null, title: 'Codex', agent: 'codex', state: 'done', stateStartedAt: 1, sessionId: STUCK_SID }] } }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(decisionsOf(worker), [])
+})
+
+/** The session reports working (Orca re-sends it every few seconds while a turn runs). */
+const stillWorking = () => ({ ...stopped({ state: 'working', lead: 'working' }) })
+
+test('a worker still working on a used-up account is kept, checked at most every ten minutes, and never touched', async () => {
+  fakeBackend({ a: { fiveHour: 100, sevenDay: 20 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('working') }) })
+  await worker.request('usage.refresh')
+  const w = worker
+  await w.emit('agent.status.changed', stillWorking())
+  await w.emit('agent.status.changed', stillWorking())
+  assert.equal(procs.calls.find, 1, 'the second report within ten minutes looks up nothing')
+  await later(11 * MIN, () => w.emit('agent.status.changed', stillWorking()))
+  assert.deepEqual(procs.calls.terminated, [])
+  const list = decisionsOf(w)
+  assert.equal(list.length, 1)
+  assert.equal(list[0].result, 'working-full')
+  assert.equal(list[0].trigger, 'working')
+  assert.equal(list[0].times, 2)
+  assert.deepEqual(list[0].account, { team: 'Team a', fiveHour: 100, sevenDay: 20 })
+  assert.ok(w.logs.includes('working on a used-up account: Port the parser on Team a (5h 100%, 7d 20%)'))
+  assert.deepEqual(w.host.callsOf('notifications.show'), [], 'no notification: it is only kept')
+})
+
+test('working on an account with room, with usage credits, or past its reset is not kept; nothing is looked up while none is used up', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 50 }, b: { fiveHour: 10 } }
+  fakeBackend(usage, 'b')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSelect: false }, results: listed('working') }) })
+  await worker.request('usage.refresh')
+  const w = worker
+  await w.emit('agent.status.changed', stillWorking())
+  assert.equal(procs.calls.find, 0, 'no account is used up: no process lookup')
+  usage.a = { fiveHour: 100, credits: { enabled: true, usable: true, used: 5, limit: 100, currency: 'USD' } }
+  await w.request('usage.refresh')
+  await w.emit('agent.status.changed', stillWorking())
+  assert.equal(procs.calls.find, 0, 'its usage credits can pay: it may well be working')
+  usage.a = { fiveHour: 100, fiveHourResetsAt: Date.now() - MIN }
+  await w.request('usage.refresh')
+  await w.emit('agent.status.changed', stillWorking())
+  assert.equal(procs.calls.find, 0, 'its 5h window has reset since it was read')
+  usage.a = { fiveHour: 100 }
+  await w.request('usage.refresh')
+  procs.restart('/h/b')
+  await w.emit('agent.status.changed', stillWorking())
+  assert.equal(procs.calls.find, 1)
+  assert.deepEqual(decisionsOf(w), [], 'it runs on b, which has room')
+})
+
+test('an upgrade keeps the stuck-session switch on, the switch and renewal histories, and adds decisions after the stored ones', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/a')
+  const oldSwitches: SwitchRecord[] = [{ at: 1, from: 'Team x', to: 'Team y', reason: 'old', kind: 'must' }]
+  const oldRenewals = [{ at: 2, team: 'Team x', result: 'renewed', method: 'usage' }]
+  const old: DecisionRecord = {
+    at: 3,
+    sessionId: 'old',
+    title: 'Old chat',
+    worker: null,
+    trigger: 'stopped',
+    account: null,
+    defaultAccount: null,
+    result: 'not-limit',
+    detail: 'x'
+  }
+  const host = seenHost({ storage: { continueStuck: true, switches: oldSwitches, renewals: oldRenewals, decisions: [old] }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  assert.equal((await worker.request('usage.refresh')).continueStuck, true)
+  await worker.emit('agent.status.changed', stopped())
+  assert.equal(host.data().storage.continueStuck, true)
+  assert.deepEqual(host.data().storage.renewals, oldRenewals)
+  const switches = switchHistory(worker)
+  assert.deepEqual(switches[0], oldSwitches[0])
+  assert.equal(switches.at(-1)?.kind, 'continue')
+  assert.deepEqual(decisionsOf(worker).map((d) => [d.sessionId, d.result]), [
+    ['old', 'not-limit'],
+    [STUCK_SID, 'moved']
+  ])
 })

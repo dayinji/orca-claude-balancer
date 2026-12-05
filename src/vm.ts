@@ -94,6 +94,17 @@ export function pastWhen(at: number, now: number): string {
   return `${date.getMonth() + 1}/${date.getDate()}`
 }
 
+/** The day of a past moment, for a heading over that day's lines: "Today" / "今天", "Yesterday" /
+ *  "昨天", the weekday this week, else "12/3". */
+export function dayLabel(at: number, now: number): string {
+  const days = daysFrom(at, now)
+  if (days >= 0) return tr('Today', '今天')
+  if (days === -1) return tr('Yesterday', '昨天')
+  const date = new Date(at)
+  if (days > -7) return tr(WEEKDAYS_EN[date.getDay()], WEEKDAYS_ZH[date.getDay()])
+  return `${date.getMonth() + 1}/${date.getDate()}`
+}
+
 // ---- the three lines on top --------------------------------------------------------------------
 
 /** 'fresh': switched in the last few minutes. 'none': no stage has an account. 'paying': on usage

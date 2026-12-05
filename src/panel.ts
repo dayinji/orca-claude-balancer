@@ -3,11 +3,12 @@
 // moves what changed: the "in use" frame slides to the new tile on a switch, bars and numbers run
 // from the old value to the new one on a refresh, a new headline slides in. Nothing moves when the
 // system asks for reduced motion.
+import { storedDecisions, type DecisionRecord } from './decisions'
 import { setLang } from './i18n'
 import { effectiveLang, normalizePrefs } from './prefs'
 import type { Snapshot } from './protocol'
 import { DEFAULT_RULES, isMode, modeOf } from './scoring'
-import { NUMBER_SETTINGS, renderSettings, SETTINGS_CSS } from './settings-view'
+import { NUMBER_SETTINGS, renderSettings, SETTINGS_CSS, type DecisionsView } from './settings-view'
 import { panelCss, panelPrefs, renderPanel, type ViewState } from './view'
 
 /** Data younger than this is not re-read when the panel is opened again (avoids 429s). */
@@ -21,6 +22,11 @@ const state: ViewState = { busy: false, message: null, open: null, rulesOpen: fa
 let settingsOpen = false
 let thresholdsOpen = false
 let values: Record<string, unknown> = {}
+/** The recent decisions about stuck sessions, as the worker keeps them in the plugin's storage, and
+ *  how the settings page folds them. */
+const DECISIONS_KEY = 'decisions'
+let decisions: DecisionRecord[] = []
+const decisionsView: DecisionsView = { open: false, openKey: null, all: false }
 
 const style = document.createElement('style')
 document.head.append(style)
@@ -138,7 +144,7 @@ function draw(): void {
   // Keep the page where it was scrolled to while it redraws.
   const y = window.scrollY
   const html = settingsOpen
-    ? renderSettings(values, modeOf(data?.rules ?? DEFAULT_RULES), data?.continueStuck === true, { thresholdsOpen })
+    ? renderSettings(values, modeOf(data?.rules ?? DEFAULT_RULES), data?.continueStuck === true, { thresholdsOpen, decisions, decisionsView, now: Date.now() })
     : renderPanel(data, state, Date.now())
   if (html === lastHtml && drawn === page) return
   const before = drawn === page && !settingsOpen && !reduced() ? measure() : null
@@ -151,6 +157,15 @@ function draw(): void {
 
 async function loadValues(): Promise<void> {
   values = (await orca.settings.get()) as Record<string, unknown>
+  await loadDecisions()
+}
+
+async function loadDecisions(): Promise<void> {
+  try {
+    decisions = storedDecisions(await orca.storage.get(DECISIONS_KEY))
+  } catch {
+    // Unreadable: the list shows what it had.
+  }
 }
 
 async function setSetting(key: string, value: unknown): Promise<void> {
@@ -222,6 +237,23 @@ root.addEventListener('click', (event) => {
     thresholdsOpen = !thresholdsOpen
     button.classList.toggle('on', thresholdsOpen)
     toggleOpen(root.querySelector('#thBox'), thresholdsOpen, button)
+  } else if (action === 'decisions') {
+    decisionsView.open = !decisionsView.open
+    button.classList.toggle('on', decisionsView.open)
+    toggleOpen(root.querySelector('#dcBox'), decisionsView.open, button)
+  } else if (action === 'decision' && button.dataset.key) {
+    // One decision open at a time.
+    const key = button.dataset.key
+    const opening = decisionsView.openKey !== key
+    root.querySelectorAll('.dc.open').forEach((line) => {
+      line.classList.remove('open')
+      line.querySelector('.dh')?.setAttribute('aria-expanded', 'false')
+    })
+    decisionsView.openKey = opening ? key : null
+    toggleOpen(button.closest('.dc'), opening, button)
+  } else if (action === 'decisions-all') {
+    decisionsView.all = true
+    draw()
   } else if (action === 'select' && button.dataset.id) {
     const id = button.dataset.id
     state.open = null
@@ -298,6 +330,10 @@ root.addEventListener('change', (event) => {
 // Orca's own Settings page (or the worker) changed something: keep the open page in step.
 orca.settings.onDidChange(() => {
   if (settingsOpen) void loadValues().then(draw)
+})
+// The worker kept a new decision: the open settings page shows it.
+orca.storage.onDidChange(({ key }) => {
+  if (key === DECISIONS_KEY && settingsOpen) void loadDecisions().then(draw)
 })
 
 orca.plugin.on('usage.changed', (next) => {

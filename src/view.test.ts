@@ -7,6 +7,7 @@ import { normalizePrefs, effectiveLang } from './prefs'
 import { panelStatus, pastWhen, shortWhen, tileOrder, tileWhen } from './vm'
 import { activeRules, DEFAULT_RULES, rank, type AccountUsage, type Credits, type Mode } from './scoring'
 import type { SwitchRecord } from './quiet'
+import type { DecisionRecord } from './decisions'
 
 // Most cases read the Chinese UI; the English cases switch to 'en' and back.
 setLang('zh')
@@ -532,4 +533,90 @@ test('settings page: thresholds fold away behind one line; refresh and language 
   const lang = renderSettings({ language: 'en' })
   assert.equal((lang.match(/aria-checked="true" data-action="lang"/g) ?? []).length, 1)
   assert.match(lang, /aria-checked="true" data-action="lang" data-lang="en">English/)
+})
+
+// ---- recent decisions about stuck sessions (settings page) -------------------------------------
+
+/** A decision as the worker keeps it (decisions.ts). */
+function decision(at: number, over: Partial<DecisionRecord> = {}): DecisionRecord {
+  return {
+    at,
+    sessionId: `s-${at}`,
+    title: 'Port the parser',
+    worker: true,
+    trigger: 'stopped',
+    account: { team: 'Claude Team a', fiveHour: 100, sevenDay: 40 },
+    defaultAccount: { team: 'Team b', fiveHour: 12, sevenDay: 30 },
+    result: 'moved',
+    detail: 'ended pid 601, sent “Continue”; Orca resumed it as pid 4242',
+    ...over
+  }
+}
+
+const textOf = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+
+test('settings page: recent decisions fold away under the stuck-session switch, with their count', () => {
+  const list = [decision(NOW - 30 * MIN), decision(NOW - 10 * MIN, { result: 'unchecked', account: null })]
+  const html = renderSettings({}, 'fable-opus-paid', true, { decisions: list, now: NOW })
+  const stuck = html.slice(html.indexOf('<h2>停在上限的会话</h2>'), html.indexOf('<h2>什么时候换</h2>'))
+  assert.match(stuck, /<button class="exp dexp" data-action="decisions" aria-expanded="false" aria-controls="dcBox"><svg[^]*<\/svg> 最近的判断 <span class="cnt">2<\/span><\/button>/)
+  assert.match(stuck, /<div class="more" id="dcBox">/)
+  const empty = renderSettings({}, 'fable-opus-paid', true, { decisions: [], now: NOW })
+  assert.match(empty, /最近的判断<\/button>/)
+  assert.match(empty, /还没有记录。会话报错停下时，插件怎么判断的会记在这里。/)
+})
+
+test('settings page: opened, decisions read newest first, by day, one plain line each', () => {
+  const list = [
+    decision(NOW - 26 * H, { title: 'Old chat', result: 'not-limit', worker: false }),
+    decision(NOW - 30 * MIN, { result: 'skipped', reason: 'same-account', notice: 'sent' }),
+    decision(NOW - 10 * MIN, { times: 3, since: NOW - 40 * MIN, result: 'unchecked', account: null })
+  ]
+  const html = renderSettings({}, 'fable-opus-paid', true, { decisions: list, decisionsView: { open: true }, now: NOW })
+  assert.match(html, /<div class="more open" id="dcBox">/)
+  assert.match(html, /会话报错停下时插件每次的判断，保留最近 50 条；点开一条看账号和额度。/)
+  const lines = [...html.matchAll(/<li class="(dday|dc)[^"]*">([^]*?)(?=<li class="d|<\/ol>)/g)].map((m) => textOf(m[2].split('<div class="more">')[0]))
+  assert.deepEqual(lines, [
+    '今天',
+    '15:10 Port the parser 没细查：没有哪个号用满 &#8288; ×3',
+    '14:50 Port the parser 先等着：Team a 还是默认号；已发通知提醒你',
+    '昨天',
+    '13:20 Old chat 报错结束，不是额度上限'
+  ])
+  assert.match(html, /<i class="dot wait" aria-hidden="true"><\/i><b>Port the parser<\/b>/)
+  // Each line opens to its details; the open one says so.
+  const key = `${NOW - 30 * MIN}:s-${NOW - 30 * MIN}`
+  const open = renderSettings({}, 'fable-opus-paid', true, { decisions: list, decisionsView: { open: true, openKey: key }, now: NOW })
+  assert.match(open, new RegExp(`<li class="dc open"><button class="dh" data-action="decision" data-key="${key}" aria-expanded="true">`))
+  assert.match(
+    open,
+    /<ul class="dd"><li><span class="k">起因<\/span><span>这一轮报错结束<\/span><\/li><li><span class="k">会话<\/span><span>有派发任务的 worker<\/span><\/li><li><span class="k">它的号<\/span><span>Team a · <span class="n">剩 5h 0% · 7d 60%<\/span><\/span><\/li><li><span class="k">默认号<\/span><span>Team b · <span class="n">剩 5h 88% · 7d 70%<\/span><\/span><\/li><li><span class="k">提醒<\/span><span>已发<\/span><\/li><li class="note"><span class="k">记录<\/span>/
+  )
+})
+
+test('settings page: eight decisions show, the older ones behind one link; English too', () => {
+  const list = Array.from({ length: 12 }, (_, i) => decision(NOW - (12 - i) * MIN))
+  const html = renderSettings({}, 'fable-opus-paid', true, { decisions: list, decisionsView: { open: true }, now: NOW })
+  assert.equal((html.match(/data-action="decision"/g) ?? []).length, 8)
+  assert.match(html, /<button class="lnk dmore" data-action="decisions-all">显示更早的 4 条<\/button>/)
+  const all = renderSettings({}, 'fable-opus-paid', true, { decisions: list, decisionsView: { open: true, all: true }, now: NOW })
+  assert.equal((all.match(/data-action="decision"/g) ?? []).length, 12)
+  assert.ok(!all.includes('decisions-all'))
+  setLang('en')
+  try {
+    const en = renderSettings({}, 'fable-opus-paid', true, { decisions: list, decisionsView: { open: true }, now: NOW })
+    assert.match(en, /Recent decisions <span class="cnt">12<\/span>/)
+    assert.match(en, /What the plugin decided each time a session stopped on an error; the last 50 are kept\./)
+    assert.match(en, /<b>Port the parser<\/b> <span>Moved to Team b and sent “Continue”<\/span>/)
+    assert.match(en, />Show 4 older</)
+    assert.match(en, /<li class="dday">Today<\/li>/)
+  } finally {
+    setLang('zh')
+  }
+})
+
+test('settings page: a session title is escaped', () => {
+  const html = renderSettings({}, 'fable-opus-paid', true, { decisions: [decision(NOW, { title: '<img src=x>' })], decisionsView: { open: true }, now: NOW })
+  assert.ok(!html.includes('<img'))
+  assert.match(html, /<b>&#60;img src=x&#62;<\/b>/)
 })
