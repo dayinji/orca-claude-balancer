@@ -185,3 +185,33 @@ test('the check on background work: its two triggers are kept, read as why it wa
     setLang('zh')
   }
 })
+
+test('a waiting session Orca reports going on: kept or let go of, each in plain words, read as why it was looked at', () => {
+  const kept = rec({ trigger: 'went-on', result: 'skipped', reason: 'still-out' })
+  const continued = rec({ trigger: 'went-on', result: 'dropped', reason: 'continued', account: { team: 'Team b', fiveHour: 10, sevenDay: 30 } })
+  const gone = rec({ trigger: 'went-on', result: 'dropped', reason: 'no-process' })
+  const outside = rec({ trigger: 'went-on', result: 'dropped', reason: 'not-orca' })
+  const off = rec({ trigger: 'turned-off', result: 'dropped', reason: 'off' })
+  const failed = rec({ result: 'error', reason: 'exception' })
+  assert.deepEqual(storedDecisions([kept, continued, off]), [kept, continued, off])
+  assert.equal(decisionText(kept), '继续等：它的进程还在用满了的 Team a 上')
+  assert.equal(decisionTone(kept), 'wait')
+  assert.equal(decisionText(continued), '不再等它：它已经在 Team b 上接着跑了')
+  assert.equal(decisionTone(continued), 'quiet')
+  assert.equal(decisionText(gone), '不再等它：它的 Claude 进程已经没了')
+  assert.equal(decisionText(outside), '不再等它：它现在用的不是 Orca 里的账号')
+  assert.equal(decisionText(off), '不再等它：开关关掉了')
+  assert.equal(decisionText(failed), '出错了，见记录')
+  assert.equal(decisionTone(failed), 'warn')
+  assert.equal(decisionDetails(kept, () => '')[0].value, '等的时候 Orca 报它又有动静（新的一轮，或一轮正常结束）')
+  assert.equal(decisionDetails(off, () => '')[0].value, '开关被关掉了')
+  setLang('en')
+  try {
+    assert.equal(decisionText(kept), 'Still waits: its process is still on Team a, which is used up')
+    assert.equal(decisionText(continued), 'No longer waited for: it went on, on Team b')
+    assert.equal(decisionText(off), 'No longer waited for: the switch was turned off')
+    assert.equal(decisionDetails(kept, () => '')[0].value, 'Orca reported it going on while it waited (a new turn, or one that ended well)')
+  } finally {
+    setLang('zh')
+  }
+})

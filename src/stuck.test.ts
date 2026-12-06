@@ -14,7 +14,11 @@ import {
   parsePs,
   processAccount,
   shellsUnder,
+  stillOut,
+  storedWaiting,
   stuckVerdict,
+  wentOnVerdict,
+  WAITING_KEPT,
   type ChatProcess,
   type StuckInput,
   type StuckIo
@@ -298,4 +302,77 @@ test('giving up on background work: the notice names both accounts when known, a
   } finally {
     setLang('zh')
   }
+})
+
+// A session left waiting that Orca reports going on: its process decides whether it still waits.
+
+const HOMES = new Map([
+  [HOME_A, 'a'],
+  [HOME_B, 'b']
+])
+const NOW = new Date(2026, 11, 6, 11, 37, 20).getTime()
+
+test('a status that it went on keeps it waiting while its process is still on the used-up account', () => {
+  // 1.3.19: a subagent's report ended a turn at once (no request), and Orca reported it ended well.
+  const verdict = wentOnVerdict({ procs: [proc()], accountByHome: HOMES, rows: [row('a', { fiveHour: 100 }), row('b')], now: NOW })
+  assert.equal(verdict.keep, true)
+  assert.equal(verdict.reason, 'still-out')
+  assert.equal(verdict.detail, 'pid 601 still runs on Team a, which is used up, so no turn there reaches the model')
+  assert.equal(verdict.from?.id, 'a')
+  // A Fable session on an account whose Fable is used up waits too.
+  const fable = row('a', { modelQuotas: [{ model: 'claude-fable-5-2', used: 100, resetsAt: NOW + 3_600_000 }] })
+  assert.equal(wentOnVerdict({ procs: [proc({ model: 'claude-fable-5-2' })], accountByHome: HOMES, rows: [fable, row('b')], now: NOW }).keep, true)
+})
+
+test('it no longer waits once its process runs on an account with room, past the reset, with credits, or is gone', () => {
+  const rows = [row('a', { fiveHour: 100 }), row('b')]
+  const moved = wentOnVerdict({ procs: [proc({ pid: 4242, configDir: HOME_B })], accountByHome: HOMES, rows, now: NOW })
+  assert.deepEqual([moved.keep, moved.reason, moved.detail], [false, 'continued', 'pid 4242 runs on Team b, which has room'])
+  const reset = wentOnVerdict({ procs: [proc()], accountByHome: HOMES, rows: [row('a', { fiveHour: 100, fiveHourResetsAt: NOW - 1 }), row('b')], now: NOW })
+  assert.deepEqual([reset.keep, reset.reason], [false, 'continued'])
+  const credits = { enabled: true, usable: true, used: 10, limit: 200, currency: 'USD' }
+  const paid = wentOnVerdict({ procs: [proc()], accountByHome: HOMES, rows: [row('a', { fiveHour: 100, credits }), row('b')], now: NOW })
+  assert.deepEqual([paid.keep, paid.reason, paid.detail], [false, 'continued', 'pid 601 runs on Team a, which has usage credits that can pay'])
+  const gone = wentOnVerdict({ procs: [], accountByHome: HOMES, rows, now: NOW })
+  assert.deepEqual([gone.keep, gone.reason], [false, 'no-process'])
+  const outside = wentOnVerdict({ procs: [proc({ configDir: '/Users/x/.claude' })], accountByHome: HOMES, rows, now: NOW })
+  assert.deepEqual([outside.keep, outside.reason], [false, 'not-orca'])
+  // Two processes: it cannot tell, so it keeps waiting and the checks decide.
+  const two = wentOnVerdict({ procs: [proc(), proc({ pid: 602 })], accountByHome: HOMES, rows, now: NOW })
+  assert.deepEqual([two.keep, two.reason], [true, 'many-processes'])
+})
+
+test('used up counts only until the reset, when the reset time is known', () => {
+  assert.equal(stillOut(row('a', { fiveHour: 100, fiveHourResetsAt: NOW + 1 }), null, NOW), true)
+  assert.equal(stillOut(row('a', { fiveHour: 100, fiveHourResetsAt: NOW }), null, NOW), false)
+  assert.equal(stillOut(row('a', { fiveHour: 100 }), null, NOW), true, 'an unknown reset counts as not yet')
+  assert.equal(stillOut(row('a', { sevenDay: 99, sevenDayResetsAt: NOW + 1 }), null, NOW), true)
+  assert.equal(stillOut(row('a', { locked: 'x' }), null, NOW), true)
+  assert.equal(stillOut(row('a'), null, NOW), false)
+})
+
+test('the stored waiting sessions are kept only where each still looks like one', () => {
+  const ok = {
+    sessionId: SID,
+    orcaSessionId: ORCA_ID,
+    workspaceId: 'w1',
+    title: 'Port the parser',
+    lead: 'done',
+    outcome: 'failure',
+    state: 'working',
+    at: NOW,
+    skip: 'background',
+    bgSince: NOW,
+    bgCapped: true
+  }
+  assert.deepEqual(storedWaiting([ok]), [ok])
+  assert.deepEqual(storedWaiting([{ ...ok, bgSince: 'x', bgCapped: 'yes', extra: 1 }]), [
+    { sessionId: SID, orcaSessionId: ORCA_ID, workspaceId: 'w1', title: 'Port the parser', lead: 'done', outcome: 'failure', state: 'working', at: NOW, skip: 'background' }
+  ])
+  assert.deepEqual(storedWaiting([{ ...ok, orcaSessionId: null, workspaceId: null, outcome: null }]).length, 1)
+  for (const bad of [null, 'x', { ...ok, sessionId: '' }, { ...ok, at: 'now' }, { ...ok, state: 'idle' }, { ...ok, skip: 1 }, { ...ok, title: undefined }]) {
+    assert.deepEqual(storedWaiting([bad]), [], JSON.stringify(bad))
+  }
+  assert.deepEqual(storedWaiting('x'), [])
+  assert.equal(storedWaiting(Array.from({ length: WAITING_KEPT + 5 }, (_, i) => ({ ...ok, sessionId: `s${i}` }))).length, WAITING_KEPT)
 })

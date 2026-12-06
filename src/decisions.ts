@@ -26,19 +26,32 @@ export type AccountAt = { team: string; fiveHour: number | null; sevenDay: numbe
  *  while the session waited for that. 'working': the session reported it is at work while the
  *  account it runs on is used up. 'background-finished': the session waited for a background
  *  command or subagent, and the check every 30 seconds found that work over. 'background-check':
- *  that check stopped waiting for it (gone, or still running after 30 minutes). */
-export type DecisionTrigger = 'stopped' | 'default-moved' | 'working' | 'background-finished' | 'background-check'
+ *  that check stopped waiting for it (gone, or still running after 30 minutes). 'went-on': while it
+ *  waited, Orca reported a new turn, a turn that ended without an error, or a question for a
+ *  person. 'turned-off': the person turned "Continue stuck sessions" off while it waited. */
+export type DecisionTrigger = 'stopped' | 'default-moved' | 'working' | 'background-finished' | 'background-check' | 'went-on' | 'turned-off'
 
-export const DECISION_TRIGGERS: readonly DecisionTrigger[] = ['stopped', 'default-moved', 'working', 'background-finished', 'background-check']
+export const DECISION_TRIGGERS: readonly DecisionTrigger[] = [
+  'stopped',
+  'default-moved',
+  'working',
+  'background-finished',
+  'background-check',
+  'went-on',
+  'turned-off'
+]
 
 /** 'moved': its process was ended and Orca resumed it on the default. 'failed': a step of that
- *  failed (`reason`: the step). 'skipped': left alone (`reason`: a StuckSkip). 'unchecked': not
- *  looked into, as no account is used up, so no stop can be the limit. 'error': its processes could
- *  not be listed. 'notice': it stopped at the limit and the out-of-quota notification went out.
- *  'not-limit': it ended on an error that is not the usage limit. 'dropped': no longer waited for
- *  (`reason`: 'gone', 'expired', or 'background': no longer checked every 30 seconds, as its
- *  background work still ran after 30 minutes). 'working-full': still at work while its account
- *  is used up. */
+ *  failed (`reason`: the step). 'skipped': left alone (`reason`: a StuckSkip, or 'still-out': it
+ *  went on in name only and keeps waiting, its process still on the used-up account). 'unchecked':
+ *  not looked into, as no account is used up, so no stop can be the limit. 'error': its processes
+ *  could not be listed (`reason` 'exception': something else went wrong). 'notice': it stopped at
+ *  the limit and the out-of-quota notification went out. 'not-limit': it ended on an error that is
+ *  not the usage limit. 'dropped': no longer waited for (`reason`: 'gone', 'expired', 'background':
+ *  no longer checked every 30 seconds, as its background work still ran after 30 minutes;
+ *  'continued': its process runs on an account with room; 'no-process': no process of it any more;
+ *  'not-orca': its process is not signed in to an Orca account; 'off': the switch was turned off).
+ *  'working-full': still at work while its account is used up. */
 export type DecisionResult = 'moved' | 'failed' | 'skipped' | 'unchecked' | 'error' | 'notice' | 'not-limit' | 'dropped' | 'working-full'
 
 export const DECISION_RESULTS: readonly DecisionResult[] = ['moved', 'failed', 'skipped', 'unchecked', 'error', 'notice', 'not-limit', 'dropped', 'working-full']
@@ -169,7 +182,12 @@ export function decisionTone(d: DecisionRecord): DecisionTone {
   if (d.result === 'moved') return 'moved'
   if (d.result === 'failed' || d.result === 'error' || d.result === 'working-full') return 'warn'
   if (d.result === 'dropped' && d.reason === 'background') return 'warn'
-  if (d.result === 'skipped' && (d.reason === 'same-account' || d.reason === 'default-full' || d.reason === 'no-default' || d.reason === 'background')) return 'wait'
+  if (
+    d.result === 'skipped' &&
+    (d.reason === 'same-account' || d.reason === 'default-full' || d.reason === 'no-default' || d.reason === 'background' || d.reason === 'still-out')
+  ) {
+    return 'wait'
+  }
   if (d.result === 'notice') return 'wait'
   return 'quiet'
 }
@@ -197,7 +215,7 @@ export function decisionText(d: DecisionRecord): string {
     case 'unchecked':
       return tr('Not looked into: no account is used up', '没细查：没有哪个号用满')
     case 'error':
-      return tr('Could not list its processes', '读不到它的进程')
+      return d.reason === 'exception' ? tr('Something went wrong; see the note', '出错了，见记录') : tr('Could not list its processes', '读不到它的进程')
     case 'notice':
       return d.account
         ? tr(`Stopped at ${acc}’s limit; you got a notification`, `停在了 ${acc} 的上限；已发通知提醒你`)
@@ -205,11 +223,22 @@ export function decisionText(d: DecisionRecord): string {
     case 'not-limit':
       return tr('Ended on an error, not the usage limit', '报错结束，不是额度上限')
     case 'dropped':
-      return d.reason === 'expired'
-        ? tr('No longer waited for: 6 hours passed', '不再等它：已经过了 6 小时')
-        : d.reason === 'background'
-          ? tr('No longer checked: its background work still ran after 30 minutes', '不再定时看：后台跑了 30 分钟还没完')
-          : tr('No longer waited for: the session is gone', '不再等它：会话已经不在了')
+      switch (d.reason) {
+        case 'expired':
+          return tr('No longer waited for: 6 hours passed', '不再等它：已经过了 6 小时')
+        case 'background':
+          return tr('No longer checked: its background work still ran after 30 minutes', '不再定时看：后台跑了 30 分钟还没完')
+        case 'continued':
+          return tr(`No longer waited for: it went on, on ${acc}`, `不再等它：它已经在 ${acc} 上接着跑了`)
+        case 'no-process':
+          return tr('No longer waited for: no Claude process of it any more', '不再等它：它的 Claude 进程已经没了')
+        case 'not-orca':
+          return tr('No longer waited for: it now runs on a sign-in outside Orca', '不再等它：它现在用的不是 Orca 里的账号')
+        case 'off':
+          return tr('No longer waited for: the switch was turned off', '不再等它：开关关掉了')
+        default:
+          return tr('No longer waited for: the session is gone', '不再等它：会话已经不在了')
+      }
     case 'working-full':
       return tr(`Still working while ${acc} is used up; it may be waiting for the reset`, `还显示在工作，但 ${acc} 已用满；可能在等额度重置`)
     case 'skipped':
@@ -224,6 +253,8 @@ export function decisionText(d: DecisionRecord): string {
       return tr(`Waits: the default is Claude’s own sign-in${sent}`, `先等着：默认是 Claude 自己的登录${sent}`)
     case 'background':
       return tr('Waits: a background command or subagent still runs', '先等着：还有后台命令或子 agent 在跑')
+    case 'still-out':
+      return tr(`Still waits: its process is still on ${acc}, which is used up`, `继续等：它的进程还在用满了的 ${acc} 上`)
     case 'has-room':
       return tr(`Left alone: ${acc} still has quota, so not the limit`, `没动：${acc} 还有额度，不是撞上限`)
     case 'not-orca':
@@ -269,7 +300,11 @@ export function decisionDetails(d: DecisionRecord, when: (at: number) => string)
           ? tr('its background command or subagent finished', '它的后台命令或子 agent 跑完了')
           : d.trigger === 'background-check'
             ? tr('checked every 30 s while background work ran', '后台在跑时每 30 秒看一次')
-            : tr('its turn ended on an error', '这一轮报错结束')
+            : d.trigger === 'went-on'
+              ? tr('Orca reported it going on while it waited (a new turn, or one that ended well)', '等的时候 Orca 报它又有动静（新的一轮，或一轮正常结束）')
+              : d.trigger === 'turned-off'
+                ? tr('the switch was turned off', '开关被关掉了')
+                : tr('its turn ended on an error', '这一轮报错结束')
   rows.push({ label: tr('Why now', '起因'), value: trigger })
   if (d.worker !== null) rows.push({ label: tr('Session', '会话'), value: d.worker ? tr('worker with its task open', '有派发任务的 worker') : tr('chat', '聊天') })
   if (d.account) rows.push({ label: tr('Its account', '它的号'), value: displayTeam(d.account.team), numbers: leftText(d.account) })

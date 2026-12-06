@@ -9,6 +9,7 @@
 import { tr } from './i18n'
 import {
   activeRules,
+  creditsUsable,
   displayTeam,
   fableQuota,
   fableSkip,
@@ -139,6 +140,17 @@ export function outOfQuota(row: AccountUsage, model: string | null): boolean {
   if (row.locked) return true
   if ((row.fiveHour ?? 0) >= FULL || (row.sevenDay ?? 0) >= FULL) return true
   return !!model && isFable(model) && (fableQuota(row)?.used ?? 0) >= FULL
+}
+
+/** Out of quota for a session on `model` (outOfQuota), counting a window as used up only until its
+ *  reset time, as the numbers may be a few minutes old. */
+export function stillOut(row: AccountUsage, model: string | null, now: number): boolean {
+  if (row.locked) return true
+  const before = (at: number | null | undefined) => at === null || at === undefined || at > now
+  if ((row.fiveHour ?? 0) >= FULL && before(row.fiveHourResetsAt)) return true
+  if ((row.sevenDay ?? 0) >= FULL && before(row.sevenDayResetsAt)) return true
+  const fable = model && isFable(model) ? fableQuota(row) : null
+  return !!fable && (fable.used ?? 0) >= FULL && before(fable.resetsAt)
 }
 
 /** The account the session's Orca chat processes signed in with, or null when there is no such
@@ -275,6 +287,105 @@ export function stuckVerdict(input: StuckInput): StuckVerdict {
     return skip('background', what, { proc, from })
   }
   return { act: true, proc, from, to }
+}
+
+/** A chat session that stopped on an error, as its status reported it. */
+export type StoppedSession = {
+  sessionId: string
+  orcaSessionId: string | null
+  workspaceId: string | null
+  title: string
+  lead: AgentState
+  outcome: string | null
+  state: AgentState
+}
+
+/** A session left stuck: its stop as reported, when it was first left, why it waits (a StuckSkip,
+ *  or 'no-home'), and for background work since when it has waited for that and whether the check
+ *  every 30 seconds gave up on it. */
+export type Waiting = StoppedSession & { at: number; skip: string; bgSince?: number; bgCapped?: boolean }
+
+/** Only the stop's own fields, without what waiting added. */
+export function stoppedOf(s: StoppedSession): StoppedSession {
+  return { sessionId: s.sessionId, orcaSessionId: s.orcaSessionId, workspaceId: s.workspaceId, title: s.title, lead: s.lead, outcome: s.outcome, state: s.state }
+}
+
+/** At most this many waiting sessions are kept in storage. */
+export const WAITING_KEPT = 100
+
+const AGENT_STATES: readonly string[] = ['working', 'blocked', 'waiting', 'done']
+const strOrNull = (v: unknown) => v === null || typeof v === 'string'
+
+/** The waiting sessions as stored (so a restart of the plugin does not lose them), kept only where
+ *  each still looks like one. */
+export function storedWaiting(value: unknown): Waiting[] {
+  if (!Array.isArray(value)) return []
+  const out: Waiting[] = []
+  for (const e of value) {
+    const w = e as Waiting
+    if (
+      !w ||
+      typeof w !== 'object' ||
+      typeof w.sessionId !== 'string' ||
+      !w.sessionId ||
+      !strOrNull(w.orcaSessionId) ||
+      !strOrNull(w.workspaceId) ||
+      typeof w.title !== 'string' ||
+      !AGENT_STATES.includes(w.lead) ||
+      !strOrNull(w.outcome) ||
+      !AGENT_STATES.includes(w.state) ||
+      typeof w.at !== 'number' ||
+      !Number.isFinite(w.at) ||
+      typeof w.skip !== 'string'
+    ) {
+      continue
+    }
+    out.push({
+      ...stoppedOf(w),
+      at: w.at,
+      skip: w.skip,
+      ...(typeof w.bgSince === 'number' && Number.isFinite(w.bgSince) ? { bgSince: w.bgSince } : {}),
+      ...(w.bgCapped === true ? { bgCapped: true } : {})
+    })
+  }
+  return out.slice(-WAITING_KEPT)
+}
+
+/** What a status that is not a stop on an error says about a session waiting at the limit:
+ *  'keep' while its process still runs on the used-up account (a turn there cannot reach the
+ *  model, whatever Orca reports), 'drop' once it plainly no longer waits there. */
+export type WentOnVerdict =
+  | { keep: true; reason: 'still-out' | 'many-processes'; detail: string; proc?: ChatProcess; from?: AccountUsage }
+  | { keep: false; reason: 'continued' | 'no-process' | 'not-orca'; detail: string; proc?: ChatProcess; from?: AccountUsage }
+
+/** A session left waiting (stuck at a used-up account's limit) got a status that its turn went on:
+ *  a new turn, a turn that ended without an error, or a question for a person. That alone does not
+ *  mean it went on. A subagent's report arriving after the stop starts a turn that Claude ends at
+ *  once, with no request, while its account is used up, and Orca reports that as a turn that ended
+ *  well. So its process decides: no process of it any more, or one signed in to a sign-in Orca does
+ *  not manage, or one whose account has room (or usage credits that can pay): it no longer waits.
+ *  Its process still on a used-up account: it keeps waiting. */
+export function wentOnVerdict(input: {
+  procs: readonly ChatProcess[]
+  accountByHome: ReadonlyMap<string, string>
+  rows: readonly AccountUsage[]
+  now: number
+}): WentOnVerdict {
+  if (input.procs.length === 0) {
+    return { keep: false, reason: 'no-process', detail: 'no Orca chat process for this session on this computer any more' }
+  }
+  if (input.procs.length > 1) {
+    return { keep: true, reason: 'many-processes', detail: `${input.procs.length} processes run this session` }
+  }
+  const proc = input.procs[0]
+  const fromId = proc.configDir ? input.accountByHome.get(proc.configDir) : undefined
+  const from = fromId ? input.rows.find((r) => r.id === fromId) : undefined
+  if (!from) return { keep: false, reason: 'not-orca', detail: `pid ${proc.pid} is not signed in to an Orca account`, proc }
+  if (stillOut(from, proc.model, input.now) && !creditsUsable(from)) {
+    return { keep: true, reason: 'still-out', detail: `pid ${proc.pid} still runs on ${from.team}, which is used up, so no turn there reaches the model`, proc, from }
+  }
+  const room = creditsUsable(from) && stillOut(from, proc.model, input.now) ? 'usage credits that can pay' : 'room'
+  return { keep: false, reason: 'continued', detail: `pid ${proc.pid} runs on ${from.team}, which has ${room}`, proc, from }
 }
 
 export type MoveResult =
