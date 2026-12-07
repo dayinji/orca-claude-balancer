@@ -2,6 +2,7 @@
 import type { LanguageSetting } from './prefs'
 import type { SwitchRecord } from './quiet'
 import type { Mode, Ranked, Rules } from './scoring'
+import type { UpdateView } from './update'
 
 /** An account as ranked: its numbers, score, skip reason, and whether it would pay for Fable. */
 export type UsageRow = Ranked
@@ -46,6 +47,9 @@ export type Snapshot = {
   continueStuck?: boolean
   /** The latest switches (newest last), for the panel's "Recent switches". */
   switches?: SwitchRecord[]
+  /** A newer release for a copy installed from its GitHub link, and what pressing Update did
+   *  (update.ts); null or absent when there is nothing to say. */
+  update?: UpdateView | null
 }
 
 declare module 'orca' {
@@ -75,6 +79,11 @@ declare module 'orca' {
     'mode.set': { input: { mode: Mode }; output: Snapshot }
     /** Turns "Continue stuck sessions on the new default" on or off (kept in the plugin's storage). */
     'continueStuck.set': { input: { on: boolean }; output: Snapshot }
+    /** Update on the panel: runs `orca plugin update` for this plugin (never with --approve) and
+     *  answers at once; Orca restarts the plugin when it installs the new version. */
+    'update.run': { output: Snapshot }
+    /** "Don't remind me about this version". */
+    'update.dismiss': { input: { version: string }; output: Snapshot }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel after a refresh or a selection. */

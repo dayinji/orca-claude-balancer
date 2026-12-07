@@ -66,12 +66,23 @@ Orca then asks you to approve what the plugin may do. Here is why it needs each 
 
 | Access | Why |
 | --- | --- |
-| Run its own code (trusted worker) | To run `orca account list` / `orca account select` (the plugin API has no account methods), to read each account's Claude sign-in from the macOS keychain with `security`, to call Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`), and to run your own `claude` once for an idle account whose sign-in needs renewing (see Limits). |
+| Run its own code (trusted worker) | To run `orca account list` / `orca account select` (the plugin API has no account methods), to read each account's Claude sign-in from the macOS keychain with `security`, to call Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`), and to run your own `claude` once for an idle account whose sign-in needs renewing (see Limits). For a copy installed from the GitHub link, also to look for new releases and, when you press Update, run `orca plugin update` (see [Updates](#updates)). |
 | Notifications | To tell you when it switched, or suggests switching. |
 | Agent status and terminal output (read only) | For the out-of-quota notification: to hear when a Claude session stops (for you, or on an error such as the usage limit), and to see whether its terminal shows a usage-limit message. For a Chat or worker it reads the process list (`ps`) to tell which account the session runs on, only while some account is out of 5-hour quota. The plugin never types into a terminal and never starts or stops a session. |
-| Storage and settings | Its last usage snapshot, the panel language, the switch mode, and your settings. |
+| Storage and settings | Its last usage snapshot, the panel language, the switch mode, the latest release it saw, and your settings. |
 
 Sign-in tokens are used only in memory, only to call Anthropic's usage endpoint. They are never logged, stored or shown.
+
+## Updates
+
+Orca updates a plugin by itself only when it was installed from Orca's plugin directory. A copy installed from the GitHub link (`orca plugin install dayinji/orca-claude-balancer`, or the link pasted into Orca) stays at its version until someone runs `orca plugin update`, and Orca's settings have no button for that. So such a copy looks for new releases itself:
+
+- When it starts, and then about every 6 hours, it asks GitHub's public releases API for this repository's latest release (`api.github.com/repos/dayinji/orca-claude-balancer/releases/latest`), without signing in. Drafts and pre-releases do not count. When GitHub does not answer (offline, its rate limit), it tries again later and says nothing.
+- For each new version you get one notification, and the top of the panel shows **New version x.y.z · Update**, with the release notes and **Don't remind me about this version**.
+- **Update** runs `orca plugin update dayinji.claude-balancer` for you. When the new version asks for no new access, your approval carries over: Orca installs it and restarts the plugin, and the new version tells you it updated. When it asks for more access, nothing is installed: the panel lists what it wants and shows the command that approves it, for you to run if you agree. The plugin never approves anything itself.
+- A copy installed from a fixed commit does not move; the panel then says to install it again from the link. A copy from Orca's plugin directory, from a folder, or loaded for development never checks: Orca updates the first, and the others are yours.
+
+Once the plugin is in Orca's plugin directory, install it from there instead: Orca then keeps it up to date by itself (it checks every 6 hours and installs a new community release once it has been out for 12 hours).
 
 ## First steps
 
@@ -191,7 +202,7 @@ Where and how much: under `decisions` in the plugin's `storage.json` (in Orca's 
 
 ## Privacy
 
-Everything runs on your Mac. The plugin talks only to the `orca` command line on your machine, the macOS keychain (read only), your own `claude` (to renew an idle sign-in) and `api.anthropic.com` (each account's own usage). While an account is used up (and always with Continue stuck sessions on), it also reads the process list (`ps`), and the environment of the Claude process of a stopped session or of one still shown as working, to find which account it runs on. It sends nothing anywhere else and collects no telemetry. Logs (`orca plugin logs`) contain account names, percentages and, for renewals, the path and version of the `claude` used; never a token.
+Everything runs on your Mac. The plugin talks only to the `orca` command line on your machine, the macOS keychain (read only), your own `claude` (to renew an idle sign-in), `api.anthropic.com` (each account's own usage) and, for a copy installed from the GitHub link, `api.github.com` (this repository's latest release, without signing in; the request names nothing but the repository). While an account is used up (and always with Continue stuck sessions on), it also reads the process list (`ps`), and the environment of the Claude process of a stopped session or of one still shown as working, to find which account it runs on. It sends nothing anywhere else and collects no telemetry. Logs (`orca plugin logs`) contain account names, percentages and, for renewals, the path and version of the `claude` used; never a token.
 
 ## Uninstall
 

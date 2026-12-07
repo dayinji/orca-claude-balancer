@@ -6,6 +6,7 @@ import { tr } from './i18n'
 import { DEFAULT_PREFS, type MenuPrefs } from './prefs'
 import type { Snapshot, UsageRow } from './protocol'
 import { BASE_CSS, gearButton, ICON } from './theme'
+import { failureWords, growthWords, type UpdateView } from './update'
 import { isOff, kindLabel, nextRow, panelStatus, pastWhen, recentSwitches, shortWhen, snapshotActiveRules, timeOfDay, tileOrder, tileWhen } from './vm'
 import {
   advice,
@@ -224,6 +225,70 @@ function statusBlock(data: Snapshot, now: number, working: boolean): string {
 </section>`
 }
 
+// ---- a newer release ---------------------------------------------------------------------------
+
+function copyRow(text: string): string {
+  return `<div class="cmd"><code>${escapeHtml(text)}</code><button class="btn" data-action="copy" data-copy="${escapeHtml(text)}">${tr('Copy', '复制')}</button></div>`
+}
+
+/** The line on top about a newer release (installs from the GitHub link only): Update, the release
+ *  notes, "don't remind me", and what became of the last Update. */
+export function updateLine(view: UpdateView | null | undefined): string {
+  if (!view) return ''
+  const v = escapeHtml(view.version)
+  const cur = escapeHtml(view.current)
+  const notes = `<button class="lnk" data-action="update-notes" data-url="${escapeHtml(view.url)}">${tr('Release notes', '更新说明')}</button>`
+  const dismiss = `<button class="lnk" data-action="update-dismiss" data-version="${v}">${tr("Don't remind me about this version", '这个版本不再提醒')}</button>`
+  const links = `<p class="ul">${notes}${dismiss}</p>`
+  const run = (label: string, primary: boolean) => `<button class="btn${primary ? ' pri' : ''}" data-action="update-run">${label}</button>`
+  if (view.state === 'updating') {
+    return `<section class="upd" data-state="updating" aria-live="polite"><div class="uh"><p>${ICON.refresh.replace('<svg ', '<svg class="spin" ')}<b>${tr(`Updating to ${v}…`, `正在更新到 ${v}…`)}</b></p></div>
+<p class="um">${tr('Orca installs it and restarts the plugin; this takes a few seconds.', 'Orca 会装好新版本并重启插件，几秒钟就好。')}</p></section>`
+  }
+  if (view.state === 'approval') {
+    const asks = growthWords(view.growth ?? { capabilities: [], execution: null, contributions: [], moved: false })
+    const how = view.command
+      ? `<p class="um">${tr('The plugin does not approve it for you. To update, run this in a terminal, which approves exactly that:', '插件不会替你批准。要更新的话，在终端运行这条命令（就是批准上面这些）：')}</p>${copyRow(view.command)}`
+      : `<p class="um">${tr('The plugin does not approve it for you. To update, run', '插件不会替你批准。要更新的话，在终端运行')} <code>orca plugin update</code> ${tr('and follow what it says.', '，按它的提示来。')}</p>`
+    return `<section class="upd" data-state="approval"><div class="uh"><p><b>${tr(`${v} asks for more access`, `${v} 要多一些权限`)}</b></p></div>
+<p class="um">${tr('The new version also wants:', '新版本还要：')}</p><ul>${asks.map((a) => `<li>${escapeHtml(a)}</li>`).join('')}</ul>${how}${links}</section>`
+  }
+  if (view.state === 'failed') {
+    const detail = view.message ? ` <span class="uq">${escapeHtml(view.message)}</span>` : ''
+    return `<section class="upd warn" data-state="failed"><div class="uh"><p><b>${tr(`Could not update to ${v}`, `没能更新到 ${v}`)}</b></p>${run(tr('Try again', '重试'), false)}</div>
+<p class="um">${escapeHtml(failureWords(view.code ?? ''))}${detail}</p>${links}</section>`
+  }
+  if (view.state === 'unchanged') {
+    const detail = view.message ? `<p class="um uq">Orca: ${escapeHtml(view.message)}</p>` : ''
+    return `<section class="upd" data-state="unchanged"><div class="uh"><p><b>${tr(`Still ${cur} after the update`, `更新后还是 ${cur}`)}</b></p></div>
+<p class="um">${tr(
+      `This copy was installed from a fixed commit or a branch, so Orca does not move it to ${v}. Install it again from the plugin's link:`,
+      `这份插件装的时候固定在某个提交或分支上，Orca 不会把它换到 ${v}。用插件的链接重新装一次：`
+    )}</p>${copyRow(`orca plugin install ${view.repoUrl}`)}${detail}${links}</section>`
+  }
+  return `<section class="upd" data-state="available"><div class="uh"><p><b>${tr(`New version ${v}`, `有新版本 ${v}`)}</b> <span class="uv">${tr(`you have ${cur}`, `当前 ${cur}`)}</span></p>${run(tr('Update', '更新'), true)}</div>${links}</section>`
+}
+
+const UPDATE_CSS = `
+.upd { margin:4px 0 12px; padding:9px 12px; border-radius:9px; background:var(--tile); box-shadow:inset 2px 0 0 var(--bar); font-size:12px; line-height:1.45; }
+.upd.warn { box-shadow:inset 2px 0 0 var(--low); }
+.upd .uh { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.upd .uh p { margin:0; min-width:0; overflow-wrap:anywhere; }
+.upd .uh b { font-weight:650; }
+.upd[data-state="available"] .uh b { white-space:nowrap; }
+.upd .uh .spin { vertical-align:-3px; margin-right:6px; color:var(--bar); animation:spin .9s linear infinite; }
+.upd .uv { margin-left:2px; color:var(--orca-muted-foreground); font-size:11.5px; white-space:nowrap; }
+.upd .btn { flex:none; padding:3px 12px; }
+.upd .um { margin:5px 0 0; color:var(--orca-muted-foreground); font-size:11.5px; overflow-wrap:anywhere; }
+.upd .uq { color:var(--faint); }
+.upd ul { margin:3px 0 0; padding-left:16px; color:var(--orca-foreground); font-size:11.5px; overflow-wrap:anywhere; }
+.upd .cmd { display:grid; gap:5px; margin:6px 0 0; }
+.upd .cmd code { display:block; min-width:0; white-space:normal; overflow-wrap:anywhere; user-select:all; padding:5px 7px; font-size:11px; line-height:1.5; }
+.upd .cmd .btn { justify-self:end; padding:2px 10px; font-size:11.5px; }
+.upd .ul { display:flex; flex-wrap:wrap; gap:2px 14px; margin:6px 0 0; }
+@media (prefers-reduced-motion: reduce) { .upd .uh .spin { animation:none; } }
+`
+
 // ---- tiles -------------------------------------------------------------------------------------
 
 type Col = { key: '5' | '7' | 'f'; label: string; left: number | null; none?: boolean; reset: string; resetLong: string; back: boolean }
@@ -390,10 +455,11 @@ export function renderPanel(data: Snapshot | null, state: ViewState, now: number
   const head = header(data, working)
   const message = state.message ? `<div class="banner"><b>${tr('Something went wrong', '出错了')}</b> ${escapeHtml(state.message)}</div>` : ''
   const { blocking, notes } = guides(data, working)
-  if (blocking || !data) return `<div class="pn">${head}${message}${blocking}</div>`
+  const update = updateLine(data?.update)
+  if (blocking || !data) return `<div class="pn">${head}${update}${message}${blocking}</div>`
   const error = data.error ? `<div class="banner"><b>${tr('Refresh failed', '刷新失败')}</b> ${escapeHtml(data.error)}</div>` : ''
   const welcome = showsWelcome(data) ? welcomeCard(data, working) : ''
-  return `<div class="pn">${head}${welcome}${error}${message}${notes}<div class="lay">${statusBlock(data, now, working)}${quotaSection(data, state, now, working)}${footer(data, state, now)}</div></div>`
+  return `<div class="pn">${head}${update}${welcome}${error}${message}${notes}<div class="lay">${statusBlock(data, now, working)}${quotaSection(data, state, now, working)}${footer(data, state, now)}</div></div>`
 }
 
 const PANEL_CSS = `
@@ -488,5 +554,5 @@ const PANEL_CSS = `
 
 /** The panel's stylesheet (one look; the argument is kept for callers from before 1.3.14). */
 export function panelCss(_data?: Snapshot | null): string {
-  return `${BASE_CSS}${PANEL_CSS}${WELCOME_CSS}`
+  return `${BASE_CSS}${PANEL_CSS}${WELCOME_CSS}${UPDATE_CSS}`
 }

@@ -4,7 +4,7 @@
 // from the old value to the new one on a refresh, a new headline slides in. Nothing moves when the
 // system asks for reduced motion.
 import { storedDecisions, type DecisionRecord } from './decisions'
-import { setLang } from './i18n'
+import { setLang, tr } from './i18n'
 import { effectiveLang, normalizePrefs } from './prefs'
 import type { Snapshot } from './protocol'
 import { DEFAULT_RULES, isMode, modeOf } from './scoring'
@@ -129,12 +129,63 @@ let drawn: 'panel' | 'settings' | null = null
  *  same markup means the same page and nothing needs drawing (a number being typed is kept). */
 let lastHtml = ''
 
+/** While an update runs, the worker that started it is stopped and the new version starts: ask for
+ *  the snapshot every few seconds, in case the new worker's first post comes before this frame
+ *  listens again. */
+const UPDATE_WATCH_MS = 5_000
+let updateWatch: ReturnType<typeof setInterval> | null = null
+function watchUpdate(): void {
+  const on = !settingsOpen && data?.update?.state === 'updating'
+  if (on && !updateWatch) {
+    updateWatch = setInterval(() => {
+      void orca.plugin
+        .request('usage.get')
+        .then((next) => {
+          data = next
+          draw()
+        })
+        .catch(() => undefined)
+    }, UPDATE_WATCH_MS)
+  } else if (!on && updateWatch) {
+    clearInterval(updateWatch)
+    updateWatch = null
+  }
+}
+
+/** Copies a command; where the frame may not write the clipboard, selects it for ⌘C instead. */
+async function copy(button: HTMLButtonElement, text: string): Promise<void> {
+  let done = false
+  try {
+    await navigator.clipboard.writeText(text)
+    done = true
+  } catch {
+    const code = button.parentElement?.querySelector('code')
+    const selection = window.getSelection()
+    if (code && selection) {
+      const range = document.createRange()
+      range.selectNodeContents(code)
+      selection.removeAllRanges()
+      selection.addRange(range)
+      try {
+        done = document.execCommand('copy')
+      } catch {
+        done = false
+      }
+    }
+  }
+  button.textContent = done ? tr('Copied', '已复制') : tr('Press ⌘C', '按 ⌘C')
+  setTimeout(() => {
+    if (button.isConnected) button.textContent = tr('Copy', '复制')
+  }, 2000)
+}
+
 function draw(): void {
   if (pressing) {
     drawPending = true
     return
   }
   drawPending = false
+  watchUpdate()
   const language = settingsOpen ? normalizePrefs(values).language : panelPrefs(data).language
   setLang(effectiveLang(language, orca.locale))
   document.documentElement.lang = language === 'auto' ? orca.locale : language
@@ -296,6 +347,25 @@ root.addEventListener('click', (event) => {
     void busy(async () => {
       data = await orca.plugin.request('continueStuck.set', { on })
     })
+  } else if (action === 'update-run') {
+    // Answered at once; Orca stops this worker if it installs the new version, and the new one
+    // posts its snapshot when it starts.
+    void orca.plugin
+      .request('update.run', undefined, { timeoutMs: 60_000 })
+      .then((next) => {
+        data = next
+        draw()
+      })
+      .catch(() => undefined)
+  } else if (action === 'update-dismiss' && button.dataset.version) {
+    const version = button.dataset.version
+    void busy(async () => {
+      data = await orca.plugin.request('update.dismiss', { version })
+    })
+  } else if (action === 'update-notes' && button.dataset.url) {
+    void orca.shell?.openExternal(button.dataset.url).catch(() => undefined)
+  } else if (action === 'copy' && button.dataset.copy !== undefined) {
+    void copy(button, button.dataset.copy)
   } else if (action === 'mode' && isMode(button.dataset.mode)) {
     // Kept in the worker's storage (not a setting); the worker reads everyone again and re-ranks.
     const mode = button.dataset.mode

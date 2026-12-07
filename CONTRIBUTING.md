@@ -28,6 +28,8 @@ git config --local user.email 8064068+dayinji@users.noreply.github.com
 | `src/stuck.ts` | "Continue stuck sessions on the new default" (off by default): which Claude process runs a stopped Chat, whether to end it, and the steps (SIGTERM, wait, “Continue”, check the restart). Also whether a turn that ended on an error ended at the usage limit, for the out-of-quota notice (`limitStop`), whether a waiting session that Orca reports going on still waits (`wentOnVerdict`: its process decides), whether a waiting session whose process is gone gets one “Continue” (`goneVerdict`: Orca still lists it, done, a worker's task still open, the default has room; `resumeSession` sends it), and the waiting list as stored (`storedWaiting`). Pure rules; processes and the CLI come in through `StuckIo` |
 | `src/decisions.ts` | The decision history: what "Continue stuck sessions" and the out-of-quota notice made of each stopped session (and of one at work on a used-up account), kept under `decisions` in storage, the last 50 with at most 20 ordinary errors, repeats folded. Its wording for the settings page. Pure rules; never a token or a path |
 | `src/procs.ts` | The real `StuckIo`: `ps`, SIGTERM after checking the pid is still the same process, `orca agent send`, and the timer for the 30-second check on sessions left for background work |
+| `src/update.ts` | New releases for a copy installed from the GitHub link: which copy runs here (`installOf`: the `orca plugin list` entry whose content-hash folder holds this file), when to ask GitHub (at start unless asked within the hour, then every 6 h plus up to 30 min; an hour after no answer or a rate limit), one notification per version, "don't remind me", what an `orca plugin update` answer means (`outcomeOf`: updated, unchanged, approval_required, failed, or ended because Orca stopped this worker), the pending record the new version reads on start (`pendingOnStart`), the panel's update line (`updateView`) and its words. Pure rules; kept under `update` in storage |
+| `src/update-io.ts` | The real `UpdateIo`: GitHub's `releases/latest` without a sign-in (ETag, 403/429), `orca plugin list --json` and `orca plugin update <key> --json` (never `--approve`), and the timer |
 | `src/vm.ts` | What the panel says, as pure functions of the snapshot: the three lines on top (seven states), the next account, tile order, recent switches, time words |
 | `src/view.ts` | The panel's markup and styles: the three lines, one tile per account with its 5h / 7d / Fable bars of what is left, recent switches, first-run guides and the welcome card |
 | `src/settings-view.ts` | The settings page (the gear): switch mode, switching toggles, stuck sessions with their recent decisions (folded), thresholds, refresh, language |
@@ -54,7 +56,7 @@ orca plugin dev request . usage.refresh --json       # call a worker handler dir
 orca plugin dev request . usage.poll --json          # what the fast-poll timer runs
 ```
 
-Tests use a fake backend (`globalThis.__claudeBalancerBackend`) and fake processes (`globalThis.__claudeBalancerStuckIo`), so they never touch real accounts or sessions. To try the stuck-session steps for real, start a test Chat of your own and run `moveSession(realStuckIo, …)` from a small script against that Chat only; never against a session someone else runs. Most cases pin the Chinese UI with `setLang('zh')`; `view.test.ts` also covers English.
+Tests use a fake backend (`globalThis.__claudeBalancerBackend`), fake processes (`globalThis.__claudeBalancerStuckIo`) and a fake GitHub / `orca plugin` CLI (`globalThis.__claudeBalancerUpdateIo`), so they never touch real accounts, sessions, GitHub or installed plugins. To try the stuck-session steps for real, start a test Chat of your own and run `moveSession(realStuckIo, …)` from a small script against that Chat only; never against a session someone else runs. Most cases pin the Chinese UI with `setLang('zh')`; `view.test.ts` also covers English.
 
 ## Store images
 
@@ -81,6 +83,7 @@ Sample pages are captured at 2x (`sample-wide-en` at 980 wide, the sidebar ones 
    ```sh
    git tag -a v1.2.3 -m "Claude Balancer 1.2.3" && git push origin v1.2.3
    ```
+   Copies installed from the GitHub link learn of a release from GitHub's `releases/latest`, so publish it as a full release (not a draft or pre-release) with a version tag. They offer Update within about 6 hours, or at their next start.
 
 ### Keep it listed in the Orca plugin directory
 

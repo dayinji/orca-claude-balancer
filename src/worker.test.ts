@@ -5,11 +5,21 @@ import type { DecisionRecord } from './decisions'
 import type { SwitchRecord } from './quiet'
 import type { AccountUsage } from './scoring'
 import type { ChatProcess, StuckIo } from './stuck'
+import type { UpdateIo } from './update'
 import * as main from './worker'
 import { setLang } from './i18n'
 
 // These cases read the Chinese UI; the English one is covered in view.test.ts.
 setLang('zh')
+
+// No case here reaches GitHub or `orca plugin list`: this copy is not one Orca lists, so nothing
+// about releases runs (update-worker.test.ts covers that).
+;(globalThis as { __claudeBalancerUpdateIo?: UpdateIo }).__claudeBalancerUpdateIo = {
+  install: async () => null,
+  latest: async () => ({ kind: 'none' }),
+  update: async () => ({ exitCode: 0, signal: null, timedOut: false, stdout: '', stderr: '' }),
+  later: () => () => {}
+}
 
 const H = 3_600_000
 const MIN = 60_000

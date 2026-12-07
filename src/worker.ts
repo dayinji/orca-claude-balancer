@@ -94,6 +94,28 @@ import {
   type StuckIo,
   type Waiting
 } from './stuck'
+import {
+  afterCheck,
+  afterOutcome,
+  availableNotice,
+  EMPTY_UPDATE,
+  firstCheckAt,
+  newer,
+  offersUpdates,
+  outcomeOf,
+  pendingOnStart,
+  PENDING_GRACE_MS,
+  shouldNotify,
+  storedUpdate,
+  updatedNotice,
+  updateView,
+  UPDATE_KEY,
+  type CheckResult,
+  type Install,
+  type UpdateIo,
+  type UpdateState
+} from './update'
+import { realUpdateIo } from './update-io'
 import { panelStatus, type PanelStatus } from './vm'
 
 const STATUS_ITEM = 'usage'
@@ -186,6 +208,11 @@ function stuckIo(): StuckIo {
   return (globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo ?? realStuckIo
 }
 
+/** Tests swap GitHub, `orca plugin list` / `update` and the timer for a fake through this global. */
+function updateIo(): UpdateIo {
+  return (globalThis as { __claudeBalancerUpdateIo?: UpdateIo }).__claudeBalancerUpdateIo ?? realUpdateIo
+}
+
 /** What one decision found, before the session's name, kind and time are added (decisions.ts). */
 type DecisionPart = Pick<DecisionRecord, 'result' | 'detail'> &
   Partial<Pick<DecisionRecord, 'reason' | 'account' | 'defaultAccount' | 'model' | 'notice' | 'noticeWhy'>>
@@ -228,6 +255,11 @@ function num(value: unknown, fallback: number): number {
 let stopTimer: (() => void) | null = null
 /** Cancels the check on sessions waiting for background work. */
 let stopRecheck: (() => void) | null = null
+/** Cancels the next release check. */
+let stopUpdates: (() => void) | null = null
+/** `orca plugin list` is asked this many times, this far apart, before release checks stay off. */
+const INSTALL_TRIES = 3
+const INSTALL_RETRY_MS = 10 * 60_000
 /** Bumped by each activate and by deactivate, so a startup that finishes late arms nothing. */
 let generation = 0
 
@@ -290,6 +322,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   const workingCheckedAt = new Map<string, number>()
   /** The account each session was last moved to, and when (to tell a report of the same stop). */
   const movedTo = new Map<string, { id: string; at: number }>()
+  /** New releases and Update (update.ts): what was found and done, kept in storage, and this copy
+   *  of the plugin as Orca lists it (null until known, or when Orca's list cannot tell). */
+  let update: UpdateState = { ...EMPTY_UPDATE }
+  let install: Install | null = null
+  /** Cancel the next release check, and the wait for an update begun before a restart. */
+  let updateTimer: (() => void) | null = null
+  let pendingTimer: (() => void) | null = null
+  /** `orca plugin update` runs in this worker now. */
+  let updateRunning = false
+  let updateSaved: Promise<unknown> = Promise.resolve()
   backend().onRenewal?.((entry) => {
     if (mine !== generation) return
     renewals = withRenewal(renewals, entry)
@@ -344,7 +386,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       prefs: { ...rules.prefs, refreshMinutes: rules.refreshMinutes },
       welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null,
       continueStuck: continueOn,
-      switches: switches.slice(-SWITCHES_SHOWN)
+      switches: switches.slice(-SWITCHES_SHOWN),
+      update: updateView(update, install, Date.now())
     }
     next = snapshot
     orca.panels.post('usage.changed', snapshot)
@@ -1673,6 +1716,182 @@ export default function activate(orca: OrcaWorkerApi): void {
     return `failed at ${result.step}: ${result.detail}`
   }
 
+  // ---- new releases and Update (update.ts) ------------------------------------------------------
+
+  const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+  /** Keeps the update state in storage, one write after another, so the last one wins. */
+  function saveUpdate(): Promise<unknown> {
+    if (mine !== generation) return updateSaved
+    const state = update
+    updateSaved = updateSaved.then(() => orca.storage.set(UPDATE_KEY, state)).catch((error) => orca.log(`update state not saved: ${errorText(error)}`))
+    return updateSaved
+  }
+
+  stopUpdates = () => {
+    updateTimer?.()
+    updateTimer = null
+    pendingTimer?.()
+    pendingTimer = null
+  }
+
+  /** The next release check, at `at`. Only a copy installed from a GitHub link checks. */
+  function armUpdateCheck(at: number): void {
+    updateTimer?.()
+    updateTimer = null
+    if (mine !== generation || !offersUpdates(install)) return
+    updateTimer = updateIo().later(Math.max(0, at - Date.now()), () => {
+      updateTimer = null
+      if (mine !== generation) return
+      void checkRelease().catch((error) => orca.log(`update check failed: ${errorText(error)}`))
+    })
+  }
+
+  function checkWords(result: CheckResult, running: string): string {
+    switch (result.kind) {
+      case 'release':
+        return result.release ? `latest release ${result.release.version}, running ${running}` : 'the latest release is not a version'
+      case 'not-modified':
+        return `no new release (running ${running})`
+      case 'none':
+        return 'nothing released yet'
+      case 'limited':
+        return "GitHub's rate limit"
+      case 'error':
+        return `no answer (${result.message})`
+    }
+  }
+
+  /** Asks GitHub for the latest release; a newer one gets one notification, then the next check. */
+  async function checkRelease(): Promise<void> {
+    if (!offersUpdates(install)) return
+    const here = install
+    const result = await updateIo()
+      .latest(here.repo, update.etag)
+      .catch((error): CheckResult => ({ kind: 'error', message: errorText(error) }))
+    if (mine !== generation) return
+    const now = Date.now()
+    update = afterCheck(update, result, now, Math.random())
+    orca.log(`update check: ${checkWords(result, here.version)}; next in ${Math.round(((update.nextAt ?? now) - now) / 60_000)} min`)
+    if (shouldNotify(update, here.version)) {
+      const version = update.latest!.version
+      update = { ...update, notified: version }
+      const notice = availableNotice(version)
+      void notify(notice.title, notice.body)
+    }
+    await saveUpdate()
+    await publish(snapshot)
+    armUpdateCheck(update.nextAt ?? now + 60 * 60_000)
+  }
+
+  /** An update begun before a restart counts as running until PENDING_GRACE_MS after it began. */
+  function armPendingExpiry(): void {
+    pendingTimer?.()
+    pendingTimer = null
+    const pending = update.pending
+    if (!pending || mine !== generation) return
+    pendingTimer = updateIo().later(Math.max(0, pending.at + PENDING_GRACE_MS - Date.now()), () => {
+      pendingTimer = null
+      if (mine !== generation || update.pending !== pending || updateRunning) return
+      orca.log(`update to ${pending.to} did not finish`)
+      update = afterOutcome(update, { kind: 'failed', code: 'lost', message: '' }, Date.now())
+      void saveUpdate().then(() => publish(snapshot))
+    })
+  }
+
+  /** A start with an update pending: the new version says it is done; otherwise why not. */
+  function settlePending(here: Install): void {
+    const pending = update.pending
+    if (!pending) return
+    const now = Date.now()
+    const verdict = pendingOnStart(pending, here, now)
+    if (verdict === 'updated') {
+      orca.log(`update: now running ${here.version} (updated from ${pending.from})`)
+      update = { ...update, pending: null, result: null }
+      const notice = updatedNotice(here.version)
+      void notify(notice.title, notice.body)
+    } else if (verdict === 'unchanged') {
+      orca.log(`update: Orca put ${here.version} in place again instead of ${pending.to}`)
+      update = afterOutcome(update, { kind: 'unchanged', reason: `Orca installed ${here.version} again.` }, now)
+    } else if (verdict === 'lost') {
+      orca.log(`update to ${pending.to} did not finish (begun ${Math.round((now - pending.at) / 60_000)} min ago)`)
+      update = afterOutcome(update, { kind: 'failed', code: 'lost', message: '' }, now)
+    } else armPendingExpiry()
+  }
+
+  /** After the start: which copy runs here, an update that brought it here, the first check. When
+   *  Orca's list does not say (it may not answer yet right after Orca starts), asks again a few
+   *  times. */
+  async function startUpdates(attempt = 0): Promise<void> {
+    install = await updateIo()
+      .install()
+      .catch(() => null)
+    if (mine !== generation) return
+    if (!install) {
+      if (attempt < INSTALL_TRIES - 1) {
+        updateTimer = updateIo().later(INSTALL_RETRY_MS, () => {
+          updateTimer = null
+          if (mine === generation) void startUpdates(attempt + 1).catch((error) => orca.log(`update check not started: ${errorText(error)}`))
+        })
+      } else orca.log('update check off: Orca does not say which installed copy runs here')
+      return
+    }
+    const pendingWas = update.pending
+    settlePending(install)
+    if (update.pending !== pendingWas) await saveUpdate()
+    if (offersUpdates(install)) armUpdateCheck(firstCheckAt(update, Date.now()))
+    else orca.log(`update check off: installed as ${install.kind}${install.kind === 'marketplace' ? ', which Orca updates itself' : ''}`)
+    if (offersUpdates(install) || update.pending !== pendingWas) await publish(snapshot)
+  }
+
+  /** Update pressed: keep where it goes, then run `orca plugin update`. Orca stops this worker when
+   *  it replaces the plugin; the new version finds the record and says it is done. */
+  async function startUpdate(): Promise<void> {
+    if (!offersUpdates(install) || updateRunning) return
+    const here = install
+    const release = newer(update, here.version)
+    const now = Date.now()
+    if (!release || (update.pending && now - update.pending.at < PENDING_GRACE_MS)) return
+    update = { ...update, pending: { from: here.version, to: release.version, at: now, fromHash: here.contentHash }, result: null }
+    await saveUpdate()
+    await publish(snapshot)
+    orca.log(`update: ${here.version} -> ${release.version}: orca plugin update ${here.pluginKey}`)
+    updateRunning = true
+    void updateIo()
+      .update(here.pluginKey)
+      .then(async (run) => {
+        updateRunning = false
+        // Stopped meanwhile (Orca replaced the plugin): the new version takes it from here.
+        if (mine !== generation) return
+        const outcome = outcomeOf(run, here.pluginKey, here.version)
+        const said = outcome.kind === 'failed' ? `failed: ${outcome.code} ${outcome.message}` : outcome.kind === 'unchanged' ? `unchanged: ${outcome.reason}` : outcome.kind
+        orca.log(`update to ${release.version}: ${said}`)
+        update = afterOutcome(update, outcome, Date.now())
+        if (update.pending) armPendingExpiry()
+        await saveUpdate()
+        await publish(snapshot)
+      })
+      .catch((error) => {
+        updateRunning = false
+        orca.log(`update failed: ${errorText(error)}`)
+      })
+  }
+
+  orca.panels.handle('update.run', async () => {
+    await loaded
+    await startUpdate()
+    return snapshot
+  })
+  orca.panels.handle('update.dismiss', async ({ version }) => {
+    await loaded
+    if (typeof version === 'string' && version === update.latest?.version) {
+      update = { ...update, dismissed: version }
+      orca.log(`update: no more reminders about ${version}`)
+      await saveUpdate()
+    }
+    return await publish(snapshot)
+  })
+
   orca.panels.handle('usage.get', async () => {
     await loaded
     return snapshot
@@ -1788,10 +2007,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.storage.get(SWITCHES_KEY),
     orca.storage.get(CONTINUE_KEY),
     orca.storage.get(DECISIONS_KEY),
-    orca.storage.get(WAITING_KEY)
+    orca.storage.get(WAITING_KEY),
+    orca.storage.get(UPDATE_KEY)
   ]).then(
-    async ([stored, locale, seen, history, storedModeKey, legacyFable, switchHistory, continueStored, decisionHistory, waitingStored]) => {
+    async ([stored, locale, seen, history, storedModeKey, legacyFable, switchHistory, continueStored, decisionHistory, waitingStored, updateStored]) => {
       mode = storedMode(storedModeKey, legacyFable)
+      update = storedUpdate(updateStored)
       continueOn = continueStored === true
       // The sessions the plugin waited for before it restarted (none can be left before this read:
       // each stop waits for it). Their times carry over, so the 30-minute and 6-hour limits hold.
@@ -1808,7 +2029,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (locale === 'en' || locale === 'zh') orcaLang = locale
       await applyLanguage()
       const last = stored as Snapshot | null
-      if (last && Array.isArray(last.rows)) snapshot = { ...last, refreshing: false, continueStuck: continueOn }
+      // The update line is worked out again once this copy is known (startUpdates).
+      if (last && Array.isArray(last.rows)) snapshot = { ...last, refreshing: false, continueStuck: continueOn, update: null }
       if (seen === 'pending' || seen === 'again' || seen === 'done') welcome = seen
       else {
         // First start of this version: a stored snapshot means an upgrade from 1.1 or older, whose
@@ -1821,6 +2043,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
   void (async () => {
     await loaded
+    void startUpdates().catch((error) => orca.log(`update check not started: ${errorText(error)}`))
     // Sessions restored from storage that wait for background work are checked again.
     armRecheck()
     await paintStatusBar()
@@ -1836,4 +2059,6 @@ export function deactivate(): void {
   stopTimer = null
   stopRecheck?.()
   stopRecheck = null
+  stopUpdates?.()
+  stopUpdates = null
 }
