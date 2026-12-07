@@ -56,6 +56,14 @@ button:disabled { opacity:.5; cursor:default; }
 .btn { border:1px solid var(--orca-border); background:var(--orca-background); color:var(--orca-foreground); border-radius:6px; padding:4px 10px; font-size:12px; cursor:pointer; transition:background-color .15s ease; }
 @media (hover:hover) { .btn:hover:not(:disabled) { background:var(--hover); } }
 .btn:active:not(:disabled) { transform:scale(.97); }
+.btn:disabled { opacity:1; color:var(--orca-muted-foreground); }
+/* The primary button keeps its own colours on hover and press: the plain .btn hover above outranks
+   .btn.pri and would put the light --hover behind the primary's light text. Disabled, it greys out
+   with muted text instead of fading, so the words stay readable. */
+.btn.pri { background:var(--orca-primary); color:var(--orca-primary-foreground); border-color:transparent; font-weight:600; padding:5px 14px; }
+@media (hover:hover) { .btn.pri:hover:not(:disabled) { background:color-mix(in srgb, var(--orca-primary) 86%, var(--orca-background)); } }
+.btn.pri:active:not(:disabled) { background:color-mix(in srgb, var(--orca-primary) 78%, var(--orca-background)); }
+.btn.pri:disabled { background:color-mix(in srgb, var(--orca-foreground) 9%, var(--orca-background)); color:var(--orca-muted-foreground); }
 .lnk { border:0; background:transparent; padding:0; cursor:pointer; color:var(--orca-muted-foreground); text-decoration:underline; text-decoration-color:var(--orca-border); text-underline-offset:3px; font-size:11.5px; }
 @media (hover:hover) { .lnk:hover { color:var(--orca-foreground); } }
 .more { display:grid; grid-template-rows:0fr; transition:grid-template-rows .2s var(--ease-out); }

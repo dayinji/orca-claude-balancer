@@ -536,7 +536,6 @@ const PANEL_CSS = `
 .guide ol { margin:6px 0 2px; padding-left:18px; }
 .guide li { margin:4px 0; }
 .guide .row { display:flex; gap:8px; margin-top:10px; }
-.btn.pri { background:var(--orca-primary); color:var(--orca-primary-foreground); border-color:transparent; font-weight:600; padding:5px 14px; }
 
 @container (min-width: 600px) {
   .pn { padding:14px 24px 22px; }

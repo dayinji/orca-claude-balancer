@@ -266,6 +266,22 @@ test('the new version starts with the record: one notification that it is done, 
   void f
 })
 
+test('the record says 1.3.21 to 1.3.22 but Orca installed a newer 1.3.23: it says updated to 1.3.23, the version that runs', async () => {
+  // A release came out between the check and the press, and Orca updates to the latest tag.
+  const at = Date.now() - 20_000
+  fakeUpdates({ ...git, version: '1.3.23', contentHash: HASH_B })
+  worker = await mountWorker(main, {
+    host: host({ update: { latest: { version: '1.3.22', url: page('1.3.22') }, notified: '1.3.22', pending: { from: '1.3.21', to: '1.3.22', at, fromHash: HASH_A } } })
+  })
+  await settle()
+  assert.deepEqual(notices(worker), [{ title: 'Claude Balancer 已更新到 1.3.23', body: '设置和自动换号都照旧。' }])
+  assert.ok(!notices(worker).some((n) => n.title.includes('1.3.22')), 'not the version the record named')
+  assert.equal(stored(worker).pending, null)
+  assert.equal(stored(worker).result, null)
+  assert.equal(await view(worker), null, 'nothing newer than what runs: no line')
+  assert.ok(worker.logs.includes('update: now running 1.3.23 (updated from 1.3.21)'))
+})
+
 test('a restart of the old version while its update may still run: updating, then lost after ten minutes', async () => {
   const f = fakeUpdates(git)
   worker = await mountWorker(main, {

@@ -240,6 +240,7 @@ test('the worker being stopped mid-update is not a failure: the CLI was ended, n
 test('a start with an update pending: a new version is done, the same files wait, then count as lost', () => {
   const pending = { from: '1.3.21', to: '1.3.22', at: NOW, fromHash: HASH_A }
   assert.equal(pendingOnStart(pending, { ...git, version: '1.3.22', contentHash: HASH_B }, NOW + MIN), 'updated')
+  assert.equal(pendingOnStart(pending, { ...git, version: '1.3.23', contentHash: HASH_B }, NOW + MIN), 'updated', 'newer than the record named')
   assert.equal(pendingOnStart(pending, { ...git, contentHash: HASH_B }, NOW + MIN), 'unchanged', 'other files, same version')
   assert.equal(pendingOnStart(pending, git, NOW + MIN), 'waiting')
   assert.equal(pendingOnStart(pending, git, NOW + PENDING_GRACE_MS), 'lost')

@@ -460,6 +460,24 @@ test('one look: Orca theme colours, light and dark, no style left over, motion t
   assert.equal(effectiveLang('en', 'zh-CN'), 'en')
 })
 
+test('the primary button (Update, Got it) keeps readable words when hovered, pressed or disabled, on both pages', () => {
+  for (const css of [panelCss(), SETTINGS_CSS]) {
+    // The plain hover (.btn:hover:not(:disabled), three classes) outranks .btn.pri (two), so the
+    // primary needs its own hover and press of as many classes, still on the primary colour.
+    assert.match(css, /@media \(hover:hover\) \{ \.btn:hover:not\(:disabled\) \{ background:var\(--hover\); \} \}/)
+    assert.match(css, /@media \(hover:hover\) \{ \.btn\.pri:hover:not\(:disabled\) \{ background:color-mix\(in srgb, var\(--orca-primary\) \d+%, var\(--orca-background\)\); \} \}/)
+    assert.match(css, /\.btn\.pri:active:not\(:disabled\) \{ background:color-mix\(in srgb, var\(--orca-primary\) \d+%, var\(--orca-background\)\); \}/)
+    assert.match(css, /\.btn\.pri \{ background:var\(--orca-primary\); color:var\(--orca-primary-foreground\);/)
+    // Disabled: muted words on a grey of its own, not the whole button faded to half.
+    assert.match(css, /\.btn:disabled \{ opacity:1; color:var\(--orca-muted-foreground\); \}/)
+    assert.match(css, /\.btn\.pri:disabled \{ background:color-mix\(in srgb, var\(--orca-foreground\) \d+%, var\(--orca-background\)\); color:var\(--orca-muted-foreground\); \}/)
+    // Defined once, before anything that places it (.upd .btn sets its padding afterwards).
+    assert.equal(css.match(/\.btn\.pri \{/g)?.length, 1)
+  }
+  const css = panelCss()
+  assert.ok(css.indexOf('.btn.pri {') < css.indexOf('.upd .btn {'))
+})
+
 test('time words: short resets for narrow tiles, past times for the switch log', () => {
   assert.equal(shortWhen(NOW + 2 * H, NOW), '17:20')
   assert.equal(shortWhen(NOW + 20 * H, NOW), '明天')

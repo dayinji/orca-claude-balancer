@@ -349,7 +349,9 @@ root.addEventListener('click', (event) => {
     })
   } else if (action === 'update-run') {
     // Answered at once; Orca stops this worker if it installs the new version, and the new one
-    // posts its snapshot when it starts.
+    // posts its snapshot when it starts. The button stays disabled until the answer redraws the
+    // line, so a second press sends nothing; if the line comes back the same, it is pressable again.
+    button.disabled = true
     void orca.plugin
       .request('update.run', undefined, { timeoutMs: 60_000 })
       .then((next) => {
@@ -357,6 +359,9 @@ root.addEventListener('click', (event) => {
         draw()
       })
       .catch(() => undefined)
+      .finally(() => {
+        if (button.isConnected) button.disabled = false
+      })
   } else if (action === 'update-dismiss' && button.dataset.version) {
     const version = button.dataset.version
     void busy(async () => {
