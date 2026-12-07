@@ -60,7 +60,9 @@ test('a move or a failed try is never folded into another line', () => {
   list = withDecision(list, rec({ at: T + MIN, result: 'moved', reason: undefined }))
   list = withDecision(list, rec({ at: T + 2 * MIN, result: 'failed', reason: 'send' }))
   list = withDecision(list, rec({ at: T + 3 * MIN, result: 'failed', reason: 'send' }))
-  assert.equal(list.length, 4)
+  list = withDecision(list, rec({ at: T + 4 * MIN, result: 'resumed', reason: undefined }))
+  list = withDecision(list, rec({ at: T + 5 * MIN, result: 'resumed', reason: undefined }))
+  assert.equal(list.length, 6)
 })
 
 test('fifty are kept, and ordinary errors never take more than twenty of them', () => {
@@ -82,6 +84,7 @@ test('what is stored is kept only when it looks like a decision', () => {
   const good = rec()
   const list = storedDecisions([good, { ...good, result: 'exploded' }, { ...good, account: { team: 1 } }, null, 'x', { ...good, trigger: 'later' }])
   assert.deepEqual(list, [good])
+  assert.deepEqual(storedDecisions([rec({ result: 'resumed', reason: undefined })]).length, 1, 'a “Continue” after the process was gone (1.3.21)')
   assert.deepEqual(storedDecisions({ not: 'a list' }), [])
   assert.equal(storedDecisions(Array.from({ length: 70 }, (_, i) => rec({ at: i }))).length, DECISIONS_KEPT)
 })
@@ -118,12 +121,22 @@ test('each decision reads as one plain sentence, in Chinese and English', () => 
   assert.equal(decisionText(rec({ result: 'notice', reason: undefined, account: null })), '撞上了额度上限；已发通知提醒你')
   assert.equal(decisionText(rec({ result: 'working-full', reason: undefined, trigger: 'working' })), '还显示在工作，但 Team a 已用满；可能在等额度重置')
   assert.equal(decisionText(rec({ result: 'dropped', reason: 'gone' })), '不再等它：会话已经不在了')
+  assert.equal(decisionText(rec({ result: 'resumed', reason: undefined })), '进程没了，替它发了「继续」，已在 Team b 接着跑')
+  assert.equal(decisionText(rec({ result: 'dropped', reason: 'closed' })), '没发「继续」：进程没了，Orca 也不再列出它（关掉、归档或被停掉了）')
+  assert.equal(decisionText(rec({ result: 'dropped', reason: 'task-closed' })), '没发「继续」：进程没了，它的派发任务也已经结束')
+  assert.equal(decisionText(rec({ result: 'dropped', reason: 'busy' })), '没发「继续」：进程没了，Orca 显示它在工作或在等人')
+  assert.equal(decisionText(rec({ result: 'dropped', reason: 'restarted' })), '没发「继续」：已经有新的进程在跑它')
+  assert.equal(decisionText(rec({ result: 'dropped', reason: 'cancelled' })), '没发「继续」：等的时候它的一轮被停掉了')
+  assert.equal(decisionText(rec({ result: 'dropped', reason: 'tried' })), '没发「继续」：已经替它补发过一次')
+  assert.equal(decisionText(rec({ result: 'dropped', reason: 'unsure' })), '没发「继续」：拿不准它的状态，见记录')
   setLang('en')
   try {
     assert.equal(decisionText(rec({ result: 'moved', reason: undefined })), 'Moved to Team b and sent “Continue”')
     assert.equal(decisionText(rec({ reason: 'default-full', notice: 'sent' })), 'Waits: the default Team b has no room either; you got a notification')
     assert.equal(decisionText(rec({ result: 'unchecked', reason: undefined })), 'Not looked into: no account is used up')
     assert.equal(decisionText(rec({ result: 'working-full', reason: undefined })), 'Still working while Team a is used up; it may be waiting for the reset')
+    assert.equal(decisionText(rec({ result: 'resumed', reason: undefined })), 'Its process was gone; sent “Continue” and it went on, on Team b')
+    assert.equal(decisionText(rec({ result: 'dropped', reason: 'closed' })), 'No “Continue”: its process is gone and Orca no longer lists it (closed, archived or stopped)')
   } finally {
     setLang('zh')
   }
@@ -136,6 +149,9 @@ test('marks: blue for a move, amber for a failure or a used-up account at work, 
   assert.equal(decisionTone(rec()), 'wait')
   assert.equal(decisionTone(rec({ result: 'notice' })), 'wait')
   assert.equal(decisionTone(rec({ result: 'unchecked' })), 'quiet')
+  assert.equal(decisionTone(rec({ result: 'resumed' })), 'moved')
+  assert.equal(decisionTone(rec({ result: 'dropped', reason: 'unsure' })), 'warn')
+  assert.equal(decisionTone(rec({ result: 'dropped', reason: 'closed' })), 'quiet')
 })
 
 test('opened, a decision shows why it was looked at, the two accounts with what they had left, repeats and the note', () => {

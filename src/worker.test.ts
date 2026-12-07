@@ -891,9 +891,11 @@ test('when the network is what keeps a sign-in from renewing, the notification s
 
 const STUCK_SID = '0b7e1c52-9a43-4d0e-8f6a-2c1d3e4f5a6b'
 const STUCK_ORCA = '5f2d8c1a-3b4e-4f6a-9c7d-8e9f0a1b2c3d'
+/** What goes to a waiting session whose process was gone (stuck.ts resumeText), in Chinese. */
+const RESUME_ZH = '继续。你之前的进程已经结束，在后台跑的命令或子 agent 也随之停了；还需要的话请重新启动。'
 
 /** A chat whose turn ended on an error, as Orca reports it: main agent done with outcome failure. */
-function stopped(over: { state?: 'done' | 'working'; lead?: 'done' | 'working'; outcome?: 'failure' | 'success' } = {}) {
+function stopped(over: { state?: 'done' | 'working'; lead?: 'done' | 'working'; outcome?: 'failure' | 'success' | 'cancellation' } = {}) {
   return {
     workspaceId: 'w1',
     paneKey: `structured-agent-session-${STUCK_ORCA}:8bba1f04-c0d3-490d-a42c-6b1570341f20`,
@@ -909,12 +911,13 @@ function stopped(over: { state?: 'done' | 'working'; lead?: 'done' | 'working'; 
  *  message makes "Orca" start it again on `resumeHome`. */
 function fakeProcesses(home: string, options: { resumeHome?: string; shells?: number; sendFails?: boolean } = {}) {
   let next = 4242
+  /** Run once at the next `sleep` (what Orca does while the plugin waits). */
+  let onSleep: (() => void) | null = null
   /** Callbacks armed with `later`, by id, and the delay each asked for. */
   const timers = new Map<number, { ms: number; fn: () => void }>()
   let timerId = 0
-  let running: ChatProcess[] = [
-    { pid: 601, ppid: 600, started: 'Fri Dec 4 10:00:00 2026', command: `claude --resume=${STUCK_SID}`, sessionId: STUCK_SID, configDir: home, model: 'claude-opus-5-5', shells: options.shells ?? 0 }
-  ]
+  const first: ChatProcess = { pid: 601, ppid: 600, started: 'Fri Dec 4 10:00:00 2026', command: `claude --resume=${STUCK_SID}`, sessionId: STUCK_SID, configDir: home, model: 'claude-opus-5-5', shells: options.shells ?? 0 }
+  let running: ChatProcess[] = [first]
   const calls = { find: 0, terminated: [] as number[], sent: [] as [string, string][] }
   const io: StuckIo = {
     async find(sessionId) {
@@ -932,10 +935,13 @@ function fakeProcesses(home: string, options: { resumeHome?: string; shells?: nu
     async send(id, text) {
       if (options.sendFails) throw new Error('chat not found')
       calls.sent.push([id, text])
-      const was = running[0] ?? null
-      running = [{ ...(was ?? { pid: 0, ppid: 600, started: '', command: '', sessionId: STUCK_SID, model: null, shells: 0 }), pid: next++, configDir: options.resumeHome ?? '/h/b', shells: 0 }]
+      running = [{ ...(running[0] ?? first), pid: next++, configDir: options.resumeHome ?? '/h/b', shells: 0 }]
     },
-    async sleep() {},
+    async sleep() {
+      const fn = onSleep
+      onSleep = null
+      fn?.()
+    },
     later(ms, fn) {
       const id = ++timerId
       timers.set(id, { ms, fn })
@@ -945,9 +951,13 @@ function fakeProcesses(home: string, options: { resumeHome?: string; shells?: nu
   ;(globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo = io
   return {
     calls,
+    /** Runs `fn` while the plugin next waits. */
+    duringSleep(fn: () => void) {
+      onSleep = fn
+    },
     /** Orca started another process for the session (a person continued it). */
     restart(home2: string) {
-      running = [{ ...running[0], pid: next++, configDir: home2 }]
+      running = [{ ...(running[0] ?? first), pid: next++, configDir: home2, shells: 0 }]
     },
     /** Its process is gone, and nothing runs the session on this computer. */
     gone() {
@@ -1087,16 +1097,33 @@ test('a new turn of a waiting chat whose process is still on the used-up account
   assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
 })
 
-test('a waiting chat whose process is gone is no longer waited for, and that is kept', async () => {
+test('a waiting chat whose process is gone while the default has no room keeps waiting; the default move sends “Continue”', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
   const procs = fakeProcesses('/h/a')
   const host = seenHost({ settings: { autoFailover: false, autoSelect: false }, storage: { continueStuck: true }, results: listed('done') })
   worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', stopped())
+  // Orca cleared its idle process away; the chat stays open, done, with its task.
   procs.gone()
   await worker.emit('agent.status.changed', stopped({ outcome: 'success' }))
-  const last = decisionsOf(worker).at(-1)
-  assert.deepEqual([last?.trigger, last?.result, last?.reason], ['went-on', 'dropped', 'no-process'])
+  assert.deepEqual(procs.calls.sent, [], 'the default a is used up too')
+  const kept = decisionsOf(worker).at(-1)
+  assert.deepEqual([kept?.trigger, kept?.result, kept?.reason], ['went-on', 'skipped', 'default-full'])
+  assert.match(kept?.detail ?? '', /^its process is gone \(Orca lists it as a worker with its task open\), but the default Team a: .*; waits for the default to move$/)
+  await settle()
+  assert.deepEqual((host.data().storage.waiting as { skip: string }[]).map((w) => w.skip), ['default-full'])
+  await worker.request('account.select', { id: 'b' })
+  await settle()
+  assert.deepEqual(procs.calls.terminated, [], 'nothing to end')
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, RESUME_ZH]])
+  assert.deepEqual(
+    decisionsOf(worker).map((d) => [d.trigger, d.result, d.reason ?? null]),
+    [
+      ['stopped', 'skipped', 'same-account'],
+      ['went-on', 'skipped', 'default-full'],
+      ['default-moved', 'resumed', null]
+    ]
+  )
   await settle()
   assert.deepEqual(host.data().storage.waiting, [])
 })
@@ -1425,6 +1452,236 @@ test('one try per stop: a failed try is reported once and never repeated for tha
   await worker.emit('agent.status.changed', stopped())
   assert.deepEqual(procs.calls.terminated, [601])
   assert.equal((host.callsOf('notifications.show') as unknown[]).length, notes.length)
+})
+
+// A waiting session whose process is gone (1.3.21). On 12-07 a worker stopped at the limit while
+// three background commands ran, so the plugin left it waiting. Two minutes later its process
+// ended and Orca reported the stop again; the plugin found no process and let it go. Its
+// coordinator had stopped it (orchestration worker-stop, which closes the worker's pane), so that
+// was right. But Orca also clears away the idle process of an open chat, when the default moves
+// or after it has been idle a while; such a chat waits for a message that never comes. It gets
+// one “Continue”; one that someone closed or stopped gets none.
+
+/** Orca lists the session again, as done: a worker with its task open, a worker whose task is no
+ *  longer open (`task: null`), or at work. */
+const listedAs = (over: { state?: 'done' | 'working'; task?: null }) => ({
+  agents: [{ terminalId: null, title: 'Port the parser', agent: 'claude', state: over.state ?? 'done', stateStartedAt: 1, sessionId: STUCK_SID, task: over.task === null ? null : { title: 'Port the parser' } }]
+})
+
+test('the 12-07 worker: waiting for background work, then stopped by its coordinator, gets no “Continue”', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 3 })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  await settle()
+  const saved = host.data().storage.waiting as { skip: string; worker?: boolean | null; fromId?: string; model?: string }[]
+  assert.deepEqual(saved.map((w) => [w.skip, w.worker, w.fromId, w.model]), [['background', true, 'a', 'claude-opus-5-5']])
+  // worker-stop closes its pane and ends its process; Orca reports the stop again.
+  host.respond('agents.list', { agents: [] })
+  procs.gone()
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.sent, [])
+  assert.deepEqual(procs.calls.terminated, [])
+  assert.deepEqual(
+    decisionsOf(worker).map((d) => [d.trigger, d.result, d.reason ?? null]),
+    [
+      ['stopped', 'skipped', 'background'],
+      ['stopped', 'dropped', 'closed']
+    ]
+  )
+  assert.equal(decisionsOf(worker).at(-1)?.detail, 'its process is gone, and Orca no longer lists it (closed, archived, or a worker its coordinator stopped); no “Continue”')
+  assert.equal(decisionsOf(worker).at(-1)?.account?.team, 'Team a')
+  assert.ok(worker.logs.some((l) => l.startsWith('continue: Port the parser no longer waited for (closed: ')))
+  await settle()
+  assert.deepEqual(host.data().storage.waiting, [])
+  assert.deepEqual(procs.armed(), [], 'no check left')
+  assert.deepEqual((host.callsOf('notifications.show') as { title: string }[]).map((n) => n.title), ['Port the parser 暂时没换号'])
+})
+
+test('the same steps, but Orca cleared the process away and the worker is still open: one “Continue” on the default', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 3 })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  procs.gone()
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [], 'nothing is ended')
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, RESUME_ZH]])
+  const last = decisionsOf(worker).at(-1)
+  assert.deepEqual([last?.trigger, last?.result, last?.worker], ['stopped', 'resumed', true])
+  assert.equal(last?.account?.team, 'Team a')
+  assert.equal(last?.defaultAccount?.team, 'Team b')
+  assert.equal(last?.model, 'claude-opus-5-5')
+  assert.equal(last?.detail, 'its process was gone; sent “Continue”; Orca started it again as pid 4242')
+  assert.ok(worker.logs.some((l) => l === 'continue: Port the parser: its process is gone and Orca lists it as a worker with its task open, done; “Continue” goes to it on Team b (it stopped)'))
+  assert.ok(worker.logs.some((l) => l.startsWith('switch [continue]: Team a -> Team b (Port the parser: resumed after its process was gone) · sent “Continue”; Orca started pid 4242')))
+  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.deepEqual(notes.at(-1), {
+    title: 'Port the parser 已换到 Team b 接着跑',
+    body: '它停在了 Team a 的额度上限，后来它的进程结束了。插件替你发了「继续」，Orca 已在 Team b 上把它接起来；它之前在后台跑的东西随旧进程停了。'
+  })
+  // The same stop reported again: it now runs on b, which has room. Nothing more.
+  await worker.emit('agent.status.changed', stopped())
+  assert.equal(procs.calls.sent.length, 1)
+  assert.equal(decisionsOf(worker).at(-1)?.result, 'resumed')
+  await settle()
+  assert.deepEqual(host.data().storage.waiting, [])
+})
+
+test('with no event at all, the 30-second check finds the process gone and sends “Continue”', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
+  worker = await mountWorker(main, { host })
+  // Its subagents still run: Orca reports the session as working.
+  await worker.emit('agent.status.changed', stopped({ state: 'working' }))
+  assert.deepEqual(procs.armed(), [30_000])
+  // They end, and Orca clears its process away, reporting nothing new.
+  host.respond('agents.list', listed('done')['agents.list'])
+  procs.gone()
+  await procs.tick()
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, RESUME_ZH]])
+  assert.deepEqual(decisionsOf(worker).at(-1)?.trigger, 'background-finished')
+  assert.deepEqual(decisionsOf(worker).at(-1)?.result, 'resumed')
+  assert.deepEqual(procs.armed(), [])
+})
+
+test('an open chat (no task) whose process is gone gets “Continue” too', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 1 })
+  const host = seenHost({ storage: { continueStuck: true }, results: chatListed })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  procs.gone()
+  await procs.tick()
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, RESUME_ZH]])
+  const last = decisionsOf(worker).at(-1)
+  assert.deepEqual([last?.result, last?.worker], ['resumed', false])
+})
+
+test('no “Continue” for a worker whose task is no longer open, or for a session Orca lists at work', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 1 })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  // Its coordinator closed its task but left its pane open.
+  host.respond('agents.list', listedAs({ task: null }))
+  procs.gone()
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.sent, [])
+  assert.deepEqual(decisionsOf(worker).at(-1)?.reason, 'task-closed')
+
+  await worker.deactivate()
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs2 = fakeProcesses('/h/a', { shells: 1 })
+  const host2 = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host: host2 })
+  await worker.emit('agent.status.changed', stopped())
+  // A turn runs again, but no process of it on this computer: Orca says it is at work.
+  host2.respond('agents.list', listedAs({ state: 'working' }))
+  procs2.gone()
+  await worker.emit('agent.status.changed', stopped({ state: 'working', lead: 'working' }))
+  assert.deepEqual(procs2.calls.sent, [])
+  const last = decisionsOf(worker).at(-1)
+  assert.deepEqual([last?.trigger, last?.result, last?.reason], ['went-on', 'dropped', 'busy'])
+})
+
+test('no “Continue” when a turn of it was stopped while it waited, even across a restart', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 1 })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  // A person sent a message and pressed Stop: Orca reports the turn as cancelled. Its process is
+  // still on a, used up, so it keeps waiting.
+  await worker.emit('agent.status.changed', stopped({ outcome: 'cancellation' }))
+  assert.ok(worker.logs.includes('continue: Port the parser: a turn of it was stopped (cancellation) while it waited'))
+  await settle()
+  assert.equal((host.data().storage.waiting as { cancelled?: boolean }[])[0]?.cancelled, true)
+  await worker.deactivate()
+  const storage = host.data().storage as Record<string, never>
+  const host2 = seenHost({ storage, results: listed('done') })
+  worker = await mountWorker(main, { host: host2 })
+  await worker.request('usage.get')
+  procs.gone()
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.sent, [])
+  assert.deepEqual(decisionsOf(worker).at(-1)?.reason, 'cancelled')
+})
+
+test('no “Continue” when Orca starts it again by itself while the plugin waits', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 1 })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  procs.gone()
+  procs.duringSleep(() => procs.restart('/h/b'))
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.sent, [])
+  const last = decisionsOf(worker).at(-1)
+  assert.deepEqual([last?.result, last?.reason], ['dropped', 'restarted'])
+  assert.equal(last?.detail, 'a process runs it again (pid 4242); no “Continue”')
+})
+
+test('one “Continue” per session, across a restart; none when it is not known whether it was a worker', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 1 })
+  const had: DecisionRecord = {
+    at: Date.now() - H,
+    sessionId: STUCK_SID,
+    title: 'Port the parser',
+    worker: true,
+    trigger: 'stopped',
+    account: null,
+    defaultAccount: null,
+    result: 'resumed',
+    detail: 'its process was gone; sent “Continue”; Orca started it again as pid 7'
+  }
+  const host = seenHost({ storage: { continueStuck: true, decisions: [had] }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  procs.gone()
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.sent, [])
+  assert.deepEqual(decisionsOf(worker).at(-1)?.reason, 'tried')
+
+  // Left waiting by 1.3.20, which did not keep whether it was a worker; Orca now lists no task.
+  await worker.deactivate()
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs2 = fakeProcesses('/h/a')
+  procs2.gone()
+  const old = { sessionId: STUCK_SID, orcaSessionId: STUCK_ORCA, workspaceId: 'w1', title: 'Port the parser', lead: 'done', outcome: 'failure', state: 'done', at: Date.now(), skip: 'background', bgSince: Date.now() }
+  const host2 = seenHost({ storage: { continueStuck: true, waiting: [old] }, results: chatListed })
+  worker = await mountWorker(main, { host: host2 })
+  await worker.request('usage.get')
+  await settle()
+  await procs2.tick()
+  assert.deepEqual(procs2.calls.sent, [])
+  // The first look after the restart (the startup refresh or the 30-second check) decides, once.
+  assert.deepEqual(decisionsOf(worker).map((d) => [d.result, d.reason]), [['dropped', 'unsure']])
+  assert.match(decisionsOf(worker)[0].detail, /whether it was a worker is not known; no “Continue”$/)
+  await settle()
+  assert.deepEqual(host2.data().storage.waiting, [])
+})
+
+test('a “Continue” that Orca does not answer is kept as failed, told once, and never tried again', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 1, sendFails: true })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  procs.gone()
+  await worker.emit('agent.status.changed', stopped())
+  const last = decisionsOf(worker).at(-1)
+  assert.deepEqual([last?.result, last?.reason], ['failed', 'send'])
+  assert.equal(last?.detail, 'its process was gone; failed at send: chat not found')
+  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.equal(notes.at(-1)?.title, '没能让 Port the parser 在 Team b 接着跑')
+  assert.match(notes.at(-1)!.body, /「继续」没发出去。插件不会再为它重试/)
 })
 
 // The out-of-quota notice for a turn that ended on an error (Orca: main agent done, outcome

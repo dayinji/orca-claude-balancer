@@ -6,6 +6,7 @@ import {
   backgroundCapNotice,
   chatProcessesOf,
   configDirOf,
+  goneVerdict,
   limitStop,
   moveNotice,
   moveSession,
@@ -13,15 +14,20 @@ import {
   outOfQuota,
   parsePs,
   processAccount,
+  resumeNotice,
+  resumeSession,
+  resumeText,
   shellsUnder,
   stillOut,
+  stoppedOutcome,
   storedWaiting,
   stuckVerdict,
   wentOnVerdict,
   WAITING_KEPT,
   type ChatProcess,
   type StuckInput,
-  type StuckIo
+  type StuckIo,
+  type Waiting
 } from './stuck'
 
 setLang('zh')
@@ -370,9 +376,150 @@ test('the stored waiting sessions are kept only where each still looks like one'
     { sessionId: SID, orcaSessionId: ORCA_ID, workspaceId: 'w1', title: 'Port the parser', lead: 'done', outcome: 'failure', state: 'working', at: NOW, skip: 'background' }
   ])
   assert.deepEqual(storedWaiting([{ ...ok, orcaSessionId: null, workspaceId: null, outcome: null }]).length, 1)
+  // What a gone process needs (1.3.21) is kept when it looks right, and left out when it does not.
+  const full = { ...ok, worker: true, fromId: 'a', model: 'claude-opus-5-5', cancelled: true }
+  assert.deepEqual(storedWaiting([full]), [full])
+  assert.deepEqual(storedWaiting([{ ...ok, worker: null }]), [{ ...ok, worker: null }])
+  assert.deepEqual(storedWaiting([{ ...ok, worker: 'yes', fromId: 3, model: '', cancelled: 'no' }]), [ok])
   for (const bad of [null, 'x', { ...ok, sessionId: '' }, { ...ok, at: 'now' }, { ...ok, state: 'idle' }, { ...ok, skip: 1 }, { ...ok, title: undefined }]) {
     assert.deepEqual(storedWaiting([bad]), [], JSON.stringify(bad))
   }
   assert.deepEqual(storedWaiting('x'), [])
   assert.equal(storedWaiting(Array.from({ length: WAITING_KEPT + 5 }, (_, i) => ({ ...ok, sessionId: `s${i}` }))).length, WAITING_KEPT)
+})
+
+// A waiting session whose process is gone (1.3.21): “Continue” once when Orca only cleared its
+// process away, nothing when it was closed or stopped, or when the plugin cannot tell.
+
+function waiting(over: Partial<Waiting> = {}): Waiting {
+  return {
+    sessionId: SID,
+    orcaSessionId: ORCA_ID,
+    workspaceId: 'w1',
+    title: 'Port the parser',
+    lead: 'done',
+    outcome: 'failure',
+    state: 'done',
+    at: NOW,
+    skip: 'background',
+    worker: true,
+    fromId: 'a',
+    model: 'claude-opus-5-5',
+    ...over
+  }
+}
+
+function gone(over: Partial<Parameters<typeof goneVerdict>[0]> = {}) {
+  return goneVerdict({
+    session: waiting(),
+    tried: false,
+    procs: [],
+    listing: { listed: true, state: 'done', task: true },
+    rows: [row('a', { fiveHour: 100 }), row('b')],
+    defaultId: 'b',
+    rules: DEFAULT_RULES,
+    ...over
+  })
+}
+
+test('a waiting session Orca still lists, done, with its task open, gets “Continue” on a default with room', () => {
+  assert.deepEqual(gone(), { kind: 'send', detail: 'its process is gone and Orca lists it as a worker with its task open, done; “Continue” goes to it on Team b' })
+  // An ordinary chat (Orca listed no task when it first waited) is the same.
+  assert.equal(gone({ session: waiting({ worker: false }), listing: { listed: true, state: 'done', task: false } }).kind, 'send')
+})
+
+test('nothing for a session closed, archived or stopped, at work, started again, or whose task ended', () => {
+  const why = (v: ReturnType<typeof goneVerdict>) => (v.kind === 'drop' ? v.reason : v.kind)
+  assert.equal(why(gone({ listing: { listed: false } })), 'closed')
+  assert.equal(why(gone({ listing: { listed: true, state: 'working', task: true } })), 'busy')
+  assert.equal(why(gone({ listing: { listed: true, state: 'waiting', task: true } })), 'busy')
+  assert.equal(why(gone({ procs: [proc({ pid: 700, configDir: HOME_B })] })), 'restarted')
+  assert.equal(why(gone({ listing: { listed: true, state: 'done', task: false } })), 'task-closed')
+  assert.equal(why(gone({ session: waiting({ cancelled: true }) })), 'cancelled')
+  assert.equal(why(gone({ tried: true })), 'tried')
+})
+
+test('when the plugin cannot tell, it sends nothing', () => {
+  const why = (v: ReturnType<typeof goneVerdict>) => (v.kind === 'drop' ? v.reason : v.kind)
+  assert.equal(why(gone({ listing: null })), 'unsure', 'Orca could not be asked')
+  assert.equal(why(gone({ session: waiting({ worker: undefined }), listing: { listed: true, state: 'done', task: false } })), 'unsure', 'kept by 1.3.20')
+  assert.equal(why(gone({ session: waiting({ worker: null }), listing: { listed: true, state: 'done', task: false } })), 'unsure', 'Orca did not list it then')
+  assert.equal(why(gone({ session: waiting({ orcaSessionId: null }) })), 'unsure', 'not a chat')
+  // Orca lists its task now, so it is a worker with its task open, whatever was known before.
+  assert.equal(gone({ session: waiting({ worker: undefined }) }).kind, 'send')
+})
+
+test('with no room on the default, it keeps waiting for the default to move', () => {
+  const full = gone({ rows: [row('a', { fiveHour: 100 }), row('b', { fiveHour: 97 })] })
+  assert.equal(full.kind, 'wait')
+  assert.equal(full.kind === 'wait' ? full.skip : null, 'default-full')
+  const own = gone({ defaultId: null })
+  assert.equal(own.kind === 'wait' ? own.skip : null, 'no-default')
+  // A Fable session needs Fable on the default.
+  const fable = gone({ session: waiting({ model: 'claude-fable-5-2' }), rows: [row('a', { fiveHour: 100 }), row('b', { modelQuotas: [] })] })
+  assert.equal(fable.kind, 'wait')
+})
+
+test('a stopped turn is cancellation or interruption; other outcomes are not', () => {
+  assert.ok(stoppedOutcome('cancellation'))
+  assert.ok(stoppedOutcome('interruption'))
+  for (const o of ['success', 'failure', 'superseded', 'unconfirmed', null, undefined]) assert.ok(!stoppedOutcome(o), String(o))
+})
+
+test('“Continue” to a gone session: sent, then seen on the default, or what went wrong; nothing is ended', async () => {
+  /** No process of the session until a message starts one on `resumeHome` (null: none starts). */
+  const goneIo = (options: { resumeHome?: string | null; sendFails?: boolean } = {}) => {
+    const running: ChatProcess[] = []
+    const log: string[] = []
+    const io: StuckIo = {
+      async find(sessionId) {
+        return running.filter((p) => p.sessionId === sessionId)
+      },
+      async terminate(p) {
+        log.push(`term ${p.pid}`)
+        return true
+      },
+      async alive() {
+        return false
+      },
+      async send(id, text) {
+        if (options.sendFails) throw new Error('chat not found')
+        log.push(`send ${id} ${text}`)
+        if (options.resumeHome !== null) running.push(proc({ pid: 4242, configDir: options.resumeHome ?? HOME_B }))
+      },
+      async sleep() {},
+      later() {
+        return () => {}
+      }
+    }
+    return { io, log }
+  }
+  const plan2 = { sessionId: SID, orcaSessionId: ORCA_ID, toHome: HOME_B, text: '继续' }
+  const ok = goneIo()
+  assert.deepEqual(await resumeSession(ok.io, plan2, quick), { ok: true, pid: 4242 })
+  assert.deepEqual(ok.log, [`send ${ORCA_ID} 继续`], 'nothing ended, one message')
+  const send = await resumeSession(goneIo({ sendFails: true }).io, plan2, quick)
+  assert.deepEqual(send, { ok: false, step: 'send', detail: 'chat not found' })
+  const none = await resumeSession(goneIo({ resumeHome: null }).io, plan2, quick)
+  assert.equal(none.ok ? null : none.step, 'resume')
+  const wrong = await resumeSession(goneIo({ resumeHome: HOME_A }).io, plan2, quick)
+  assert.deepEqual(wrong, { ok: false, step: 'wrong-account', detail: `Orca started it again on ${HOME_A}` })
+})
+
+test('the notices after “Continue” to a gone session', () => {
+  assert.equal(resumeText(), '继续。你之前的进程已经结束，在后台跑的命令或子 agent 也随之停了；还需要的话请重新启动。')
+  assert.deepEqual(resumeNotice({ ok: true, pid: 1 }, { title: 'Port the parser', from: 'Claude Team A', to: 'Claude Team B' }), {
+    title: 'Port the parser 已换到 Team B 接着跑',
+    body: '它停在了 Team A 的额度上限，后来它的进程结束了。插件替你发了「继续」，Orca 已在 Team B 上把它接起来；它之前在后台跑的东西随旧进程停了。'
+  })
+  const failed = resumeNotice({ ok: false, step: 'resume', detail: '' }, { title: 'Port the parser', from: null, to: 'Team B' })
+  assert.equal(failed.title, '没能让 Port the parser 在 Team B 接着跑')
+  assert.equal(failed.body, '它停在了所在账号的额度上限，后来它的进程结束了；发了「继续」，但 Orca 没有把它接起来。插件不会再为它重试：请打开这个会话发一条消息。')
+  setLang('en')
+  try {
+    assert.equal(resumeText(), 'Continue. Your previous process has ended, and the background commands or subagents it ran ended with it; start them again if you still need them.')
+    assert.equal(resumeNotice({ ok: false, step: 'wrong-account', detail: '' }, { title: 'Port the parser', from: 'Team A', to: 'Team B' }).title, 'Could not continue Port the parser on Team B')
+  } finally {
+    setLang('zh')
+  }
 })

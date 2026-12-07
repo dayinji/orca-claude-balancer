@@ -302,8 +302,20 @@ export type StoppedSession = {
 
 /** A session left stuck: its stop as reported, when it was first left, why it waits (a StuckSkip,
  *  or 'no-home'), and for background work since when it has waited for that and whether the check
- *  every 30 seconds gave up on it. */
-export type Waiting = StoppedSession & { at: number; skip: string; bgSince?: number; bgCapped?: boolean }
+ *  every 30 seconds gave up on it. Also what is needed should its process be gone later
+ *  (goneVerdict): whether Orca listed it as a worker with its task open when it first waited
+ *  (null: Orca did not say), the account its process ran on and its model, and whether a turn of it
+ *  was stopped (cancelled or interrupted) while it waited. */
+export type Waiting = StoppedSession & {
+  at: number
+  skip: string
+  bgSince?: number
+  bgCapped?: boolean
+  worker?: boolean | null
+  fromId?: string
+  model?: string
+  cancelled?: boolean
+}
 
 /** Only the stop's own fields, without what waiting added. */
 export function stoppedOf(s: StoppedSession): StoppedSession {
@@ -345,7 +357,11 @@ export function storedWaiting(value: unknown): Waiting[] {
       at: w.at,
       skip: w.skip,
       ...(typeof w.bgSince === 'number' && Number.isFinite(w.bgSince) ? { bgSince: w.bgSince } : {}),
-      ...(w.bgCapped === true ? { bgCapped: true } : {})
+      ...(w.bgCapped === true ? { bgCapped: true } : {}),
+      ...(typeof w.worker === 'boolean' || w.worker === null ? { worker: w.worker } : {}),
+      ...(typeof w.fromId === 'string' && w.fromId ? { fromId: w.fromId } : {}),
+      ...(typeof w.model === 'string' && w.model ? { model: w.model } : {}),
+      ...(w.cancelled === true ? { cancelled: true } : {})
     })
   }
   return out.slice(-WAITING_KEPT)
@@ -388,6 +404,87 @@ export function wentOnVerdict(input: {
   return { keep: false, reason: 'continued', detail: `pid ${proc.pid} runs on ${from.team}, which has ${room}`, proc, from }
 }
 
+/** Mainagent outcomes that mean its turn was stopped, by a person or by Orca, not that it ended. */
+export function stoppedOutcome(outcome: string | null | undefined): boolean {
+  return outcome === 'cancellation' || outcome === 'interruption'
+}
+
+/** The session as Orca lists it now (`agents.list` of its workspace): not listed (its pane is
+ *  closed: the chat was closed or archived, or its coordinator stopped the worker), or listed with
+ *  its state and whether its task is open. */
+export type GoneListing = { listed: false } | { listed: true; state: AgentState; task: boolean }
+
+/** What to do about a waiting session whose Claude process is gone: send it “Continue” so that Orca
+ *  starts it again on the default, keep waiting for the default to move, or let it go (`reason` says
+ *  why, for the decision history). */
+export type GoneVerdict =
+  | { kind: 'send'; detail: string }
+  | { kind: 'wait'; skip: 'no-default' | 'default-full'; detail: string }
+  | { kind: 'drop'; reason: 'tried' | 'cancelled' | 'unsure' | 'restarted' | 'closed' | 'busy' | 'task-closed'; detail: string }
+
+/** The checks that need nothing but what the plugin already knows: one “Continue” per session, a
+ *  turn stopped while it waited, a chat to send to. Null when none of them stops it. */
+export function goneEarly(session: Waiting, tried: boolean): GoneVerdict | null {
+  if (tried) return { kind: 'drop', reason: 'tried', detail: 'its process is gone; it already had its one “Continue” (or a try that failed)' }
+  if (session.cancelled) {
+    return { kind: 'drop', reason: 'cancelled', detail: 'its process is gone, and a turn of it was stopped (cancelled or interrupted) while it waited; no “Continue”' }
+  }
+  if (!session.orcaSessionId) return { kind: 'drop', reason: 'unsure', detail: 'its process is gone, and it is not an Orca chat to send “Continue” to' }
+  return null
+}
+
+/** A session left waiting at the limit (stuck at a used-up account, or held by background work) has
+ *  no Claude process any more. Orca ends the process of a chat that owes no work when the default
+ *  account moves or after it has been idle a while, and leaves the chat open; such a chat starts
+ *  again on the default with its next message, so “Continue” is sent once. But a process also ends
+ *  when its coordinator stops a worker, when a person closes or archives the chat, or stops it. So
+ *  this looks again after Orca has settled: still no process of it (none started it again); Orca
+ *  still lists it (its pane is open), as done (not at work, not asking a person); a worker (as Orca
+ *  listed it when it first waited) still has its task open; and the default is an Orca account with
+ *  room. When the plugin cannot tell (Orca could not be asked, or it is not known whether it was a
+ *  worker and Orca lists no task), it sends nothing. `listing` is null when Orca could not be asked. */
+export function goneVerdict(input: {
+  session: Waiting
+  tried: boolean
+  procs: readonly ChatProcess[]
+  listing: GoneListing | null
+  rows: readonly AccountUsage[]
+  defaultId: string | null
+  rules: Rules
+}): GoneVerdict {
+  const early = goneEarly(input.session, input.tried)
+  if (early) return early
+  const { session, procs, listing } = input
+  if (procs.length > 0) {
+    return { kind: 'drop', reason: 'restarted', detail: `a process runs it again (pid ${procs.map((p) => p.pid).join(', ')}); no “Continue”` }
+  }
+  if (!listing) return { kind: 'drop', reason: 'unsure', detail: 'its process is gone, and Orca could not be asked whether it is still open; no “Continue”' }
+  if (!listing.listed) {
+    return {
+      kind: 'drop',
+      reason: 'closed',
+      detail: 'its process is gone, and Orca no longer lists it (closed, archived, or a worker its coordinator stopped); no “Continue”'
+    }
+  }
+  if (listing.state !== 'done') {
+    return { kind: 'drop', reason: 'busy', detail: `its process is gone, and Orca lists it as ${listing.state}; no “Continue”` }
+  }
+  if (!listing.task && session.worker === true) {
+    return { kind: 'drop', reason: 'task-closed', detail: 'its process is gone, and the task it ran as a worker is no longer open (stopped, done or cancelled); no “Continue”' }
+  }
+  if (!listing.task && session.worker !== false) {
+    return { kind: 'drop', reason: 'unsure', detail: 'its process is gone, Orca lists no task for it, and whether it was a worker is not known; no “Continue”' }
+  }
+  const what = listing.task ? 'a worker with its task open' : 'an open chat'
+  if (!input.defaultId) return { kind: 'wait', skip: 'no-default', detail: `its process is gone (Orca lists it as ${what}), but the default is Claude’s own sign-in; waits for the default to move` }
+  const to = input.rows.find((r) => r.id === input.defaultId)
+  const noRoom = noRoomReason(input.rows, input.defaultId, input.rules, session.model ?? null)
+  if (!to || noRoom) {
+    return { kind: 'wait', skip: 'default-full', detail: `its process is gone (Orca lists it as ${what}), but the default ${to?.team ?? input.defaultId}: ${noRoom}; waits for the default to move` }
+  }
+  return { kind: 'send', detail: `its process is gone and Orca lists it as ${what}, done; “Continue” goes to it on ${to.team}` }
+}
+
 export type MoveResult =
   | { ok: true; pid: number }
   | { ok: false; step: 'changed' | 'exit' | 'send' | 'resume' | 'wrong-account'; detail: string }
@@ -407,6 +504,28 @@ export async function moveSession(
     if (Date.now() >= exitBy) return { ok: false, step: 'exit', detail: `pid ${proc.pid} did not exit after SIGTERM` }
     await io.sleep(pollMs)
   }
+  return await sendAndWatch(io, { ...plan, sessionId: proc.sessionId, oldPid: proc.pid }, { ...waits, pollMs })
+}
+
+export type ResumeResult = { ok: true; pid: number } | { ok: false; step: 'send' | 'resume' | 'wrong-account'; detail: string }
+
+/** For a session whose process is already gone (goneVerdict): send the chat `text`, then wait for
+ *  Orca to start it again signed in to `toHome`. Nothing is ended. */
+export async function resumeSession(
+  io: StuckIo,
+  plan: { sessionId: string; orcaSessionId: string; toHome: string; text: string },
+  waits: { resumeMs?: number; pollMs?: number } = {}
+): Promise<ResumeResult> {
+  return await sendAndWatch(io, { ...plan, oldPid: null }, waits)
+}
+
+/** Sends `text`, then waits for a process of the session other than `oldPid` signed in to `toHome`. */
+async function sendAndWatch(
+  io: StuckIo,
+  plan: { sessionId: string; orcaSessionId: string; toHome: string; text: string; oldPid: number | null },
+  waits: { resumeMs?: number; pollMs?: number }
+): Promise<ResumeResult> {
+  const pollMs = waits.pollMs ?? POLL_MS
   try {
     await io.send(plan.orcaSessionId, plan.text)
   } catch (error) {
@@ -414,7 +533,7 @@ export async function moveSession(
   }
   const resumeBy = Date.now() + (waits.resumeMs ?? RESUME_WAIT_MS)
   for (;;) {
-    const next = (await io.find(proc.sessionId)).filter((p) => p.pid !== proc.pid)
+    const next = (await io.find(plan.sessionId)).filter((p) => p.pid !== plan.oldPid)
     const moved = next.find((p) => p.configDir === plan.toHome)
     if (moved) return { ok: true, pid: moved.pid }
     if (next.length > 0) {
@@ -422,6 +541,45 @@ export async function moveSession(
     }
     if (Date.now() >= resumeBy) return { ok: false, step: 'resume', detail: 'Orca did not start the chat again' }
     await io.sleep(pollMs)
+  }
+}
+
+/** What is sent to a session whose process was gone: “Continue”, and that what it ran in the
+ *  background ended with that process. */
+export function resumeText(): string {
+  return tr(
+    'Continue. Your previous process has ended, and the background commands or subagents it ran ended with it; start them again if you still need them.',
+    '继续。你之前的进程已经结束，在后台跑的命令或子 agent 也随之停了；还需要的话请重新启动。'
+  )
+}
+
+/** The notification after “Continue” went to a session whose process was gone. `from`: the
+ *  used-up account it waited on, null when not known. */
+export function resumeNotice(result: ResumeResult, input: { title: string; from: string | null; to: string }): { title: string; body: string } {
+  const to = displayTeam(input.to)
+  const from = input.from ? displayTeam(input.from) : null
+  const limit = tr(`It stopped at the usage limit of ${from ?? 'its account'}`, `它停在了${from ? ` ${from} ` : '所在账号'}的额度上限`)
+  if (result.ok) {
+    return {
+      title: tr(`${input.title} continues on ${to}`, `${input.title} 已换到 ${to} 接着跑`),
+      body: tr(
+        `${limit}, and its process ended later. The plugin sent it “Continue”, and Orca started it again on ${to}. What it ran in the background ended with the old process.`,
+        `${limit}，后来它的进程结束了。插件替你发了「继续」，Orca 已在 ${to} 上把它接起来；它之前在后台跑的东西随旧进程停了。`
+      )
+    }
+  }
+  const what =
+    result.step === 'send'
+      ? tr('“Continue” could not be sent', '「继续」没发出去')
+      : result.step === 'wrong-account'
+        ? tr(`Orca started it again, but not on ${to}`, `Orca 把它接起来了，但用的不是 ${to}`)
+        : tr('Orca did not start it again after “Continue”', '发了「继续」，但 Orca 没有把它接起来')
+  return {
+    title: tr(`Could not continue ${input.title} on ${to}`, `没能让 ${input.title} 在 ${to} 接着跑`),
+    body: tr(
+      `${limit}, and its process ended later; ${what}. The plugin will not try again for it: open the chat and send a message.`,
+      `${limit}，后来它的进程结束了；${what}。插件不会再为它重试：请打开这个会话发一条消息。`
+    )
   }
 }
 

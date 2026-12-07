@@ -41,20 +41,37 @@ export const DECISION_TRIGGERS: readonly DecisionTrigger[] = [
   'turned-off'
 ]
 
-/** 'moved': its process was ended and Orca resumed it on the default. 'failed': a step of that
- *  failed (`reason`: the step). 'skipped': left alone (`reason`: a StuckSkip, or 'still-out': it
+/** 'moved': its process was ended and Orca resumed it on the default. 'resumed': it waited, its
+ *  process was gone (Orca cleared it away), and “Continue” made Orca start it on the default.
+ *  'failed': a step of either failed (`reason`: the step; the detail of a session whose process was
+ *  gone starts “its process was gone;”). 'skipped': left alone (`reason`: a StuckSkip, or 'still-out': it
  *  went on in name only and keeps waiting, its process still on the used-up account). 'unchecked':
  *  not looked into, as no account is used up, so no stop can be the limit. 'error': its processes
  *  could not be listed (`reason` 'exception': something else went wrong). 'notice': it stopped at
  *  the limit and the out-of-quota notification went out. 'not-limit': it ended on an error that is
  *  not the usage limit. 'dropped': no longer waited for (`reason`: 'gone', 'expired', 'background':
  *  no longer checked every 30 seconds, as its background work still ran after 30 minutes;
- *  'continued': its process runs on an account with room; 'no-process': no process of it any more;
- *  'not-orca': its process is not signed in to an Orca account; 'off': the switch was turned off).
+ *  'continued': its process runs on an account with room; 'no-process': no process of it any more
+ *  (before 1.3.21); 'not-orca': its process is not signed in to an Orca account; 'off': the switch
+ *  was turned off; and, when its process was gone, why no “Continue” went to it: 'closed': Orca no
+ *  longer lists it, 'task-closed': the task it ran as a worker is no longer open, 'busy': Orca lists
+ *  it at work or asking a person, 'restarted': a process runs it again, 'cancelled': a turn of it
+ *  was stopped while it waited, 'tried': it had its one already, 'unsure': the plugin cannot tell).
  *  'working-full': still at work while its account is used up. */
-export type DecisionResult = 'moved' | 'failed' | 'skipped' | 'unchecked' | 'error' | 'notice' | 'not-limit' | 'dropped' | 'working-full'
+export type DecisionResult = 'moved' | 'resumed' | 'failed' | 'skipped' | 'unchecked' | 'error' | 'notice' | 'not-limit' | 'dropped' | 'working-full'
 
-export const DECISION_RESULTS: readonly DecisionResult[] = ['moved', 'failed', 'skipped', 'unchecked', 'error', 'notice', 'not-limit', 'dropped', 'working-full']
+export const DECISION_RESULTS: readonly DecisionResult[] = [
+  'moved',
+  'resumed',
+  'failed',
+  'skipped',
+  'unchecked',
+  'error',
+  'notice',
+  'not-limit',
+  'dropped',
+  'working-full'
+]
 
 export type DecisionRecord = {
   /** When it was decided (the latest time, for merged repeats). */
@@ -123,10 +140,10 @@ export function isQuiet(d: DecisionRecord): boolean {
  *  error dropped past QUIET_KEPT of them. The same decision about the same session as its latest
  *  record, within MERGE_MS of it, is folded into that record (counted, moved to the end, with the
  *  newer numbers), so the many reports of one stop or a run of errors in one session take one line.
- *  A move or a failed one is never folded. */
+ *  A move, a “Continue” after the process was gone, or a failed one is never folded. */
 export function withDecision(history: readonly DecisionRecord[], entry: DecisionRecord): DecisionRecord[] {
   let next: DecisionRecord[] | null = null
-  if (entry.result !== 'moved' && entry.result !== 'failed') {
+  if (entry.result !== 'moved' && entry.result !== 'resumed' && entry.result !== 'failed') {
     let i = history.length - 1
     while (i >= 0 && history[i].sessionId !== entry.sessionId) i--
     const was = i >= 0 ? history[i] : null
@@ -179,9 +196,9 @@ export function storedDecisions(value: unknown): DecisionRecord[] {
 export type DecisionTone = 'moved' | 'warn' | 'wait' | 'quiet'
 
 export function decisionTone(d: DecisionRecord): DecisionTone {
-  if (d.result === 'moved') return 'moved'
+  if (d.result === 'moved' || d.result === 'resumed') return 'moved'
   if (d.result === 'failed' || d.result === 'error' || d.result === 'working-full') return 'warn'
-  if (d.result === 'dropped' && d.reason === 'background') return 'warn'
+  if (d.result === 'dropped' && (d.reason === 'background' || d.reason === 'unsure')) return 'warn'
   if (
     d.result === 'skipped' &&
     (d.reason === 'same-account' || d.reason === 'default-full' || d.reason === 'no-default' || d.reason === 'background' || d.reason === 'still-out')
@@ -202,6 +219,8 @@ export function decisionText(d: DecisionRecord): string {
   switch (d.result) {
     case 'moved':
       return tr(`Moved to ${def} and sent “Continue”`, `已换到 ${def}，替你发了「继续」`)
+    case 'resumed':
+      return tr(`Its process was gone; sent “Continue” and it went on, on ${def}`, `进程没了，替它发了「继续」，已在 ${def} 接着跑`)
     case 'failed':
       return d.reason === 'changed'
         ? tr('Not moved: its process changed first', '没换成：结束前它的进程变了')
@@ -236,6 +255,20 @@ export function decisionText(d: DecisionRecord): string {
           return tr('No longer waited for: it now runs on a sign-in outside Orca', '不再等它：它现在用的不是 Orca 里的账号')
         case 'off':
           return tr('No longer waited for: the switch was turned off', '不再等它：开关关掉了')
+        case 'closed':
+          return tr('No “Continue”: its process is gone and Orca no longer lists it (closed, archived or stopped)', '没发「继续」：进程没了，Orca 也不再列出它（关掉、归档或被停掉了）')
+        case 'task-closed':
+          return tr('No “Continue”: its process is gone and its task is no longer open', '没发「继续」：进程没了，它的派发任务也已经结束')
+        case 'busy':
+          return tr('No “Continue”: its process is gone and Orca shows it at work or asking you', '没发「继续」：进程没了，Orca 显示它在工作或在等人')
+        case 'restarted':
+          return tr('No “Continue”: a new process already runs it', '没发「继续」：已经有新的进程在跑它')
+        case 'cancelled':
+          return tr('No “Continue”: a turn of it was stopped while it waited', '没发「继续」：等的时候它的一轮被停掉了')
+        case 'tried':
+          return tr('No “Continue”: it already had its one', '没发「继续」：已经替它补发过一次')
+        case 'unsure':
+          return tr('No “Continue”: its state was unclear; see the note', '没发「继续」：拿不准它的状态，见记录')
         default:
           return tr('No longer waited for: the session is gone', '不再等它：会话已经不在了')
       }

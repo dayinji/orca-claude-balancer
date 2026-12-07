@@ -66,21 +66,30 @@ import {
 import {
   backgroundCapNotice,
   backgroundNotice,
+  goneEarly,
+  goneVerdict,
   limitStop,
   moveNotice,
   moveSession,
   orcaSessionOf,
   outOfQuota,
   processAccount,
+  resumeNotice,
+  resumeSession,
+  resumeText,
   stillOut,
   stoppedOf,
+  stoppedOutcome,
   storedWaiting,
   stuckVerdict,
   wentOnVerdict,
   WAITING_KEPT,
   type AgentState,
   type ChatProcess,
+  type GoneListing,
+  type GoneVerdict,
   type MoveResult,
+  type ResumeResult,
   type StoppedSession,
   type StuckIo,
   type Waiting
@@ -129,6 +138,11 @@ const MOVE_ECHO_MS = 10 * 60_000
 const BACKGROUND_CHECK_MS = 30_000
 /** ...for at most this long after background work first held it. Nothing is ended past that. */
 const BACKGROUND_MAX_MS = 30 * 60_000
+/** A waiting session found without a process is looked at again this long after (goneVerdict), so
+ *  that Orca has closed its pane (a chat closed or archived, a worker stopped) or started it again. */
+const GONE_SETTLE_MS = 15_000
+/** How the decision history marks “Continue” sent to a session whose process was gone. */
+const GONE_PREFIX = 'its process was gone; '
 type WelcomeState = 'pending' | 'again' | 'done'
 /** Re-check the current account at most this often when an agent stops for a person. */
 const LIMIT_CHECK_MS = 2 * 60_000
@@ -255,6 +269,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Process ids of each session that had their one try, and sessions whose try failed. */
   const tried = new Map<string, Set<number>>()
   const gaveUp = new Set<string>()
+  /** Sessions that had their one “Continue” after their process was gone (goneVerdict). */
+  const resent = new Set<string>()
   /** Sessions that stopped at the limit and were left (their account was still the default, the
    *  default had no room, or a background command ran): looked at again when the default moves,
    *  and those left for background work also every BACKGROUND_CHECK_MS. */
@@ -948,7 +964,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const outcome = payload.mainAgent?.outcome ?? null
     if (lead !== 'done' || outcome !== 'failure') {
       // A new turn, one that ended well, or a question: it may have gone on. Its process decides.
-      if (chat) await onWentOn(payload.sessionId!)
+      if (chat) await onWentOn(payload.sessionId!, outcome)
       return
     }
     // The switch is read from storage at startup.
@@ -1101,8 +1117,16 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  any decision already under way for it: still on the used-up account, it keeps waiting (and is
    *  still checked as before); gone, or on an account with room, it is no longer waited for. Each
    *  is kept as a decision. */
-  async function onWentOn(sessionId: string): Promise<void> {
-    if (!continueOn || !stuck.has(sessionId) || wentOnQueued.has(sessionId)) return
+  async function onWentOn(sessionId: string, outcome: string | null): Promise<void> {
+    if (!continueOn || !stuck.has(sessionId)) return
+    // A turn of it was stopped (cancelled or interrupted) while it waited: someone stopped it, so
+    // should its process be gone later, it gets no “Continue” (goneVerdict). Kept with it in storage.
+    const was = stuck.get(sessionId)!
+    if (stoppedOutcome(outcome) && !was.cancelled) {
+      orca.log(`continue: ${was.title}: a turn of it was stopped (${outcome}) while it waited`)
+      wait(sessionId, { ...was, cancelled: true })
+    }
+    if (wentOnQueued.has(sessionId)) return
     wentOnQueued.add(sessionId)
     const run = moving.then(() => {
       wentOnQueued.delete(sessionId)
@@ -1139,6 +1163,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     // A decision about it may have come in while the process list was read.
     if (stuck.get(sessionId) !== session) return
     const verdict = wentOnVerdict({ procs, accountByHome, rows: snapshot.rows.map(numbersOf), now: Date.now() })
+    if (!verdict.keep && verdict.reason === 'no-process') {
+      // Gone while it waited: “Continue” once, if Orca only cleared its process away (resumeGone).
+      const { part } = await resumeGone(session, 'Orca reported it going on')
+      if (part) await recordDecision(subject, 'went-on', part)
+      return
+    }
     const model = verdict.proc?.model ?? null
     const numbers = { account: accountAt(verdict.from ?? null, model), defaultAccount: accountAt(defaultAccount, model), ...(model ? { model } : {}) }
     if (verdict.keep) {
@@ -1297,13 +1327,112 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Is the session an orchestration worker with its task open (Orca lists its task). */
   async function isWorker(session: StoppedSession): Promise<boolean> {
-    if (!session.workspaceId) return false
+    return (await workerOf(session)) === true
+  }
+
+  /** Whether Orca lists the session as an orchestration worker with its task open: null when Orca
+   *  could not be asked or does not list it. */
+  async function workerOf(session: StoppedSession): Promise<boolean | null> {
+    const listing = await listingOf(session)
+    return listing?.listed ? listing.task : null
+  }
+
+  /** The session as Orca lists it now in its workspace; null when Orca could not be asked. */
+  async function listingOf(session: StoppedSession): Promise<GoneListing | null> {
+    if (!session.workspaceId) return null
     try {
       const { agents } = await orca.host.call('agents.list', { workspaceId: session.workspaceId })
-      return !!agents.find((a) => a.sessionId === session.sessionId)?.task
+      const agent = agents.find((a) => a.sessionId === session.sessionId)
+      return agent ? { listed: true, state: agent.state, task: !!agent.task } : { listed: false }
     } catch {
-      return false
+      return null
     }
+  }
+
+  /** A session left waiting has no Claude process any more (stuckVerdict or wentOnVerdict said
+   *  'no-process'). It is no longer waited for on the used-up account. After GONE_SETTLE_MS, so
+   *  that Orca has finished closing or restarting it, goneVerdict decides: “Continue” once, so that
+   *  Orca starts it again on the default (when Orca only cleared away an idle process: the chat
+   *  is still open and done, and a worker still has its task); wait for the default to move (the
+   *  default has no room); or nothing (closed, archived, a worker its coordinator stopped, a turn
+   *  stopped while it waited, started again already, or the plugin cannot tell). Run inside the one
+   *  queue of tries. Every outcome is answered as a decision; its notice, when “Continue” went out,
+   *  stands for the out-of-quota one. */
+  async function resumeGone(session: Waiting, trigger: string): Promise<Considered> {
+    const { sessionId, title } = session
+    const model = session.model ?? null
+    const numbers = (): Pick<DecisionPart, 'account' | 'defaultAccount' | 'model'> => {
+      const from = session.fromId ? snapshot.rows.find((r) => r.id === session.fromId) : undefined
+      return {
+        account: accountAt(from, model),
+        defaultAccount: accountAt(snapshot.currentIsSystem ? null : current(), model),
+        ...(model ? { model } : {})
+      }
+    }
+    const drop = (verdict: Extract<GoneVerdict, { kind: 'drop' }>): Considered => {
+      forget(sessionId)
+      orca.log(`continue: ${title} no longer waited for (${verdict.reason}: ${verdict.detail}; ${trigger})`)
+      return { handled: true, part: { result: 'dropped', reason: verdict.reason, detail: verdict.detail, ...numbers() } }
+    }
+    const once = () => resent.has(sessionId) || gaveUp.has(sessionId)
+    const early = goneEarly(session, once())
+    if (early?.kind === 'drop') return drop(early)
+    await stuckIo().sleep(GONE_SETTLE_MS)
+    // Turned off meanwhile (kept as such), or a report about it changed what it waits as.
+    const now = stuck.get(sessionId)
+    if (!continueOn || !now) return { handled: true, part: null }
+    let procs: ChatProcess[]
+    try {
+      procs = await stuckIo().find(sessionId)
+    } catch (error) {
+      return drop({ kind: 'drop', reason: 'unsure', detail: `its process is gone, and processes cannot be listed (${error instanceof Error ? error.message : String(error)}); no “Continue”` })
+    }
+    const listing = await listingOf(now)
+    const defaultId = snapshot.currentIsSystem ? null : snapshot.currentId
+    const verdict = goneVerdict({ session: now, tried: once(), procs, listing, rows: snapshot.rows, defaultId, rules: await settings() })
+    if (verdict.kind === 'drop') return drop(verdict)
+    if (verdict.kind === 'wait') {
+      wait(sessionId, { ...now, skip: verdict.skip })
+      orca.log(`continue: ${title} left alone (${verdict.skip}: ${verdict.detail}; ${trigger})`)
+      return { handled: true, part: { result: 'skipped', reason: verdict.skip, detail: verdict.detail, ...numbers() } }
+    }
+    const to = snapshot.rows.find((r) => r.id === defaultId)!
+    const toHome = homeById.get(to.id)
+    if (!toHome) {
+      wait(sessionId, { ...now, skip: 'no-home' })
+      return { handled: true, part: { result: 'skipped', reason: 'no-home', detail: `its process is gone, but no Claude home is known for the default ${to.team}`, ...numbers() } }
+    }
+    const fromTeam = (now.fromId ? snapshot.rows.find((r) => r.id === now.fromId)?.team : undefined) ?? null
+    resent.add(sessionId)
+    forget(sessionId)
+    // Its notice (below) stands for the out-of-quota notice of this session.
+    noticeAt.set(sessionId, Date.now())
+    orca.log(`continue: ${title}: ${verdict.detail} (${trigger})`)
+    const result = await resumeSession(stuckIo(), { sessionId, orcaSessionId: now.orcaSessionId!, toHome, text: resumeText() })
+    if (!result.ok) gaveUp.add(sessionId)
+    else movedTo.set(sessionId, { id: to.id, at: Date.now() })
+    recordSwitch(
+      { at: Date.now(), from: fromTeam ?? '—', to: to.team, reason: `${title}: ${result.ok ? 'resumed after its process was gone' : `failed at ${result.step}`}`, kind: 'continue' },
+      result.ok ? `sent “Continue”; Orca started pid ${result.pid}` : result.detail
+    )
+    const notice = resumeNotice(result, { title, from: fromTeam, to: to.team })
+    await notify(notice.title, notice.body)
+    return {
+      handled: true,
+      part: { result: result.ok ? 'resumed' : 'failed', ...(result.ok ? {} : { reason: result.step }), detail: resumeDetail(result), ...numbers() }
+    }
+  }
+
+  /** What “Continue” to a session whose process was gone did, for the history. */
+  function resumeDetail(result: ResumeResult): string {
+    if (result.ok) return `${GONE_PREFIX}sent “Continue”; Orca started it again as pid ${result.pid}`
+    if (result.step === 'wrong-account') {
+      const home = /^Orca started it again on (.*)$/.exec(result.detail)?.[1] ?? ''
+      const id = accountByHome.get(home)
+      const team = id ? snapshot.rows.find((r) => r.id === id)?.team : undefined
+      return `${GONE_PREFIX}sent “Continue”, but Orca started it again on ${team ?? 'a sign-in that is not an Orca account'}`
+    }
+    return `${GONE_PREFIX}failed at ${result.step}: ${result.detail}`
   }
 
   /** Keeps one decision about a session in the history (storage), with its title and whether it
@@ -1437,6 +1566,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       tried: tried.get(sessionId) ?? new Set(),
       gaveUp: gaveUp.has(sessionId)
     })
+    if (!verdict.act && verdict.skip === 'no-process' && wasWaiting) {
+      // It waited, and its process is gone now: “Continue” once, if Orca only cleared it away.
+      const was = stuck.get(sessionId)
+      if (was) return await resumeGone(was, trigger)
+    }
     if (!verdict.act) {
       const waits = verdict.skip === 'same-account' || verdict.skip === 'default-full' || verdict.skip === 'no-default' || verdict.skip === 'background'
       if (waits) {
@@ -1444,12 +1578,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         const now = Date.now()
         const bg = verdict.skip === 'background'
         const since = bg ? (was?.skip === 'background' ? was.bgSince : undefined) ?? now : undefined
+        // Whether Orca lists it as a worker with its task open, asked once, when it first waits.
+        const worker = was && was.worker !== undefined ? was.worker : await workerOf(session)
+        const fromId = verdict.from?.id ?? was?.fromId
+        const model = verdict.proc?.model ?? was?.model
         wait(sessionId, {
           ...stoppedOf(session),
           at: was?.at ?? now,
           skip: verdict.skip,
           ...(since !== undefined ? { bgSince: since } : {}),
-          ...(bg && was?.bgCapped ? { bgCapped: true } : {})
+          ...(bg && was?.bgCapped ? { bgCapped: true } : {}),
+          worker,
+          ...(fromId ? { fromId } : {}),
+          ...(model ? { model } : {}),
+          ...(was?.cancelled ? { cancelled: true } : {})
         })
       } else forget(sessionId)
       orca.log(`continue: ${title} left alone (${verdict.skip}: ${verdict.detail}; ${trigger})`)
@@ -1659,6 +1801,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       switches = [...storedSwitches(switchHistory), ...switches].slice(-SWITCHES_KEPT)
       // So do decisions (none can be made before this read: each needs the snapshot's rows or waits for it).
       decisions = [...storedDecisions(decisionHistory), ...decisions].slice(-DECISIONS_KEPT)
+      // One “Continue” per session whose process was gone, across restarts too.
+      for (const d of decisions) if (d.result === 'resumed' || (d.result === 'failed' && d.detail.startsWith(GONE_PREFIX))) resent.add(d.sessionId)
       // Outcomes that arrived before this read come after the stored ones.
       renewals = [...storedRenewals(history), ...renewals].slice(-100)
       if (locale === 'en' || locale === 'zh') orcaLang = locale
