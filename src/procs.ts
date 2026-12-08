@@ -1,18 +1,34 @@
-// The real StuckIo (stuck.ts): reads processes with `ps`, ends one with SIGTERM, messages a chat
-// with the `orca agent send` CLI, and keeps time with setTimeout. Only stuck.ts's rules decide
-// which process; this file checks once more, right before the signal, that the pid is still that
-// same process.
+// The real StuckIo (stuck.ts): reads processes with `ps` and where their background shells write
+// with `lsof`, ends a process with SIGTERM (or SIGKILL, so its background commands live on), stops
+// a shell's process group, messages a chat with the `orca agent send` CLI, and keeps time with
+// setTimeout. Only stuck.ts's rules decide which process; this file checks once more, right before
+// each signal, that the pid is still that same process.
 import { execFile } from 'node:child_process'
-import { chatProcessesOf, configDirOf, parsePs, sessionOf, shellsUnder, type ChatProcess, type Proc, type StuckIo } from './stuck'
+import {
+  chatProcessesOf,
+  classifyShell,
+  configDirOf,
+  parseLsof,
+  parsePs,
+  sessionOf,
+  shellProcsUnder,
+  type ChatProcess,
+  type Proc,
+  type Shell,
+  type StuckIo
+} from './stuck'
 
 const ORCA_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
 const SIGTERM = 15
+const SIGKILL = 9
 
-function run(file: string, args: string[], timeoutMs = 15_000): Promise<string> {
+/** Runs `file`; its output, or an error. With `partial`, output it printed before failing counts
+ *  (lsof exits 1 when one of the processes asked about is gone). */
+function run(file: string, args: string[], timeoutMs = 15_000, partial = false): Promise<string> {
   return new Promise((resolve, reject) => {
     // LC_ALL=C keeps `ps`'s start times in one fixed format.
     execFile(file, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } }, (error, stdout) => {
-      if (error) reject(error)
+      if (error && !(partial && String(stdout).trim())) reject(error)
       else resolve(String(stdout))
     })
   })
@@ -32,14 +48,44 @@ async function configDir(proc: Proc): Promise<string | null> {
   }
 }
 
+/** Where each of `pids` writes its standard output; empty when lsof could not tell. */
+async function stdoutOf(pids: number[]): Promise<Map<number, { type: string; name: string }>> {
+  if (pids.length === 0) return new Map()
+  try {
+    return parseLsof(await run('/usr/sbin/lsof', ['-w', '-a', '-p', pids.join(','), '-d', '1', '-Fptn'], 15_000, true))
+  } catch {
+    return new Map()
+  }
+}
+
 async function describe(proc: Proc, all: readonly Proc[]): Promise<ChatProcess> {
   const model = /\s--model[= ](\S+)/.exec(proc.command)?.[1] ?? null
+  const shells = shellProcsUnder(all, proc.pid)
+  const out = await stdoutOf(shells.map((s) => s.pid))
   return {
     ...proc,
     sessionId: sessionOf(proc.command) ?? '',
     configDir: await configDir(proc),
     model,
-    shells: shellsUnder(all, proc.pid)
+    shells: shells.length,
+    background: shells.map((s) => classifyShell(s, out.get(s.pid)))
+  }
+}
+
+/** `proc` as it is now, if its pid is still that same process with the same config dir. */
+async function stillSame(proc: ChatProcess): Promise<boolean> {
+  const now = (await processes()).find((p) => p.pid === proc.pid)
+  if (!now || !same(now, proc)) return false
+  return (await configDir(now)) === proc.configDir
+}
+
+/** The process group of `pid`, from `ps -o pgid=`; null when it is gone. */
+async function groupOf(pid: number): Promise<number | null> {
+  try {
+    const out = (await run('ps', ['-o', 'pgid=', '-p', String(pid)])).trim()
+    return /^\d+$/.test(out) ? Number(out) : null
+  } catch {
+    return null
   }
 }
 
@@ -55,11 +101,28 @@ export const realStuckIo: StuckIo = {
   },
 
   async terminate(proc) {
-    const now = (await processes()).find((p) => p.pid === proc.pid)
-    if (!now || !same(now, proc)) return false
-    if ((await configDir(now)) !== proc.configDir) return false
+    if (!(await stillSame(proc))) return false
     process.kill(proc.pid, SIGTERM)
     return true
+  },
+
+  async kill(proc) {
+    if (!(await stillSame(proc))) return false
+    process.kill(proc.pid, SIGKILL)
+    return true
+  },
+
+  async stop(shell: Shell) {
+    const now = (await processes()).find((p) => p.pid === shell.pid)
+    if (!now || !same(now, shell)) return false
+    // Claude Code starts each shell as the leader of its own group; anything else is left alone.
+    if ((await groupOf(shell.pid)) !== shell.pid) return false
+    try {
+      process.kill(-shell.pid, SIGTERM)
+      return true
+    } catch {
+      return false
+    }
   },
 
   async alive(proc) {

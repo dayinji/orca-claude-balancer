@@ -36,8 +36,8 @@ function settingToggle(key: string, label: string, hint: string, on: boolean): s
 function continueRow(on: boolean): string {
   const label = tr('Continue stuck sessions on the new default', '停在上限的会话换到新默认号接着跑')
   const hint = tr(
-    'Ends the process of a session stuck at the limit and sends it “Continue” for you. Relies on how Orca works inside, so an Orca update may break it; background commands still running in that session are lost, and a worker’s coordinator gets a “worker exited” alert.',
-    '会结束停在上限的会话进程，并替你发「继续」。靠的是 Orca 的内部行为，Orca 升级后可能失效；会话里没跑完的后台命令会丢，派 worker 的 bot 会收到一条「worker 退出」提醒。'
+    'Ends the process of a session stuck at the limit and sends it “Continue” for you. Background commands keep running and the session is told where their output goes; Monitors, waits and subagents are stopped, and it is told to start them again if needed. Relies on how Orca works inside, so an Orca update may break it; a worker’s coordinator gets a “worker exited” alert.',
+    '会结束停在上限的会话进程，并替你发「继续」。后台命令不停，会告诉它输出在哪；Monitor、等待和子 agent 会停掉，并提醒它需要的话重新启动。靠的是 Orca 的内部行为，Orca 升级后可能失效；派 worker 的 bot 会收到一条「worker 退出」提醒。'
   )
   return toggleRow(`data-action="continue-stuck" data-on="${on ? 'false' : 'true'}"`, label, hint, on)
 }

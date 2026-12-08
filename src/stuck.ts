@@ -34,6 +34,25 @@ export type ChatProcess = Proc & {
   model: string | null
   /** Bash-tool shells still running under it. Once its turn is over, these are background commands. */
   shells: number
+  /** What is known of those shells (classifyShell); one missing from here counts as 'unknown'. */
+  background?: Shell[]
+}
+
+/** A shell Claude Code runs a Bash command or a Monitor in, once the turn is over:
+ *  - 'command': a background Bash command writing to its output file. It keeps running when
+ *    Claude's process is killed outright (SIGKILL), and the new process can read that file.
+ *  - 'wait': a plain `sleep`, there only to wake the session later. Cheap to start again.
+ *  - 'monitor': a Monitor, whose output goes straight to Claude's process; it cannot outlive it
+ *    usefully, and the agent starts it again if it still needs it.
+ *  - 'unknown': its output could not be looked up. */
+export type ShellKind = 'command' | 'wait' | 'monitor' | 'unknown'
+
+export type Shell = Proc & {
+  kind: ShellKind
+  /** The command it runs (what Claude Code passed to `eval`), on one line. */
+  script: string
+  /** Where its output goes, for a 'command'. */
+  output: string | null
 }
 
 /** Everything outside the plugin API the steps need: processes and the `orca` CLI. */
@@ -43,8 +62,14 @@ export type StuckIo = {
   /** SIGTERM `proc`, only if its pid is still that same process (start time, command and config
    *  dir unchanged). False when it is not, and nothing was sent. */
   terminate(proc: ChatProcess): Promise<boolean>
+  /** SIGKILL `proc`, with the same check. Claude then ends nothing of its own on the way out, so
+   *  its background commands keep running (each runs in a process group of its own). */
+  kill(proc: ChatProcess): Promise<boolean>
+  /** SIGTERM the process group of `shell` (its own: Claude Code starts each shell as a group
+   *  leader), only if its pid is still that same shell leading that group. False when not. */
+  stop(shell: Shell): Promise<boolean>
   /** Whether `proc` (that pid with that start time) still runs. */
-  alive(proc: ChatProcess): Promise<boolean>
+  alive(proc: Proc): Promise<boolean>
   /** Sends `text` to the chat as a message, by its Orca session id (`orca agent send`). */
   send(orcaSessionId: string, text: string): Promise<void>
   sleep(ms: number): Promise<void>
@@ -121,7 +146,71 @@ export function chatProcessesOf(procs: readonly Proc[], sessionId: string): Proc
 
 /** Bash-tool shells running under `pid` (Claude Code starts each from a shell snapshot). */
 export function shellsUnder(procs: readonly Proc[], pid: number): number {
-  return procs.filter((p) => p.ppid === pid && p.command.includes('/shell-snapshots/snapshot-')).length
+  return shellProcsUnder(procs, pid).length
+}
+
+export function shellProcsUnder(procs: readonly Proc[], pid: number): Proc[] {
+  return procs.filter((p) => p.ppid === pid && p.command.includes('/shell-snapshots/snapshot-'))
+}
+
+/** The command a Claude Code shell runs: `… && eval '<command>' < /dev/null && pwd -P >| …`,
+ *  unquoted, on one line. The whole command line when it does not look like that. */
+export function scriptOf(command: string): string {
+  const start = command.indexOf("eval '")
+  if (start < 0) return command.replace(/\s+/g, ' ').trim()
+  const body = command.slice(start + 6)
+  const end = body.lastIndexOf("' < /dev/null")
+  const quoted = end >= 0 ? body.slice(0, end) : body
+  return quoted
+    .replace(/'"'"'/g, "'")
+    .replace(/'\\''/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** A plain wait: `sleep 300`, maybe followed by an `echo`. */
+export function isWait(script: string): boolean {
+  return /^sleep\s+\d+(?:\.\d+)?[smhd]?(?:\s*(?:;|&&)\s*echo\b[^;&|<>`$()]*)?;?$/.test(script.trim())
+}
+
+/** Where each process's standard output goes, from `lsof -a -p <pids> -d 1 -Fptn`: 'REG' with a
+ *  path for a file, 'unix', 'PIPE', … for the rest. */
+export function parseLsof(text: string): Map<number, { type: string; name: string }> {
+  const out = new Map<number, { type: string; name: string }>()
+  let pid: number | null = null
+  let fd: string | null = null
+  let type = ''
+  for (const line of text.split('\n')) {
+    const tag = line[0]
+    const value = line.slice(1)
+    if (tag === 'p') {
+      pid = Number(value)
+      fd = null
+    } else if (tag === 'f') {
+      fd = value
+      type = ''
+    } else if (tag === 't') type = value
+    else if (tag === 'n' && pid !== null && fd === '1') out.set(pid, { type, name: value })
+  }
+  return out
+}
+
+/** What a shell under a Claude process is (Shell), from its command and where its output goes
+ *  (null when that could not be looked up). */
+export function classifyShell(proc: Proc, stdout: { type: string; name: string } | null | undefined): Shell {
+  const script = scriptOf(proc.command)
+  const base = { ...proc, script, output: null }
+  if (isWait(script)) return { ...base, kind: 'wait' }
+  if (!stdout) return { ...base, kind: 'unknown' }
+  if (stdout.type === 'REG' && stdout.name.startsWith('/')) return { ...base, kind: 'command', output: stdout.name }
+  if (stdout.type === 'unix' || stdout.type === 'PIPE' || stdout.type === 'FIFO') return { ...base, kind: 'monitor' }
+  return { ...base, kind: 'unknown' }
+}
+
+/** The shells of `proc`, every one not described counted as 'unknown'. */
+export function shellsOf(proc: ChatProcess): { known: Shell[]; unknown: number } {
+  const known = (proc.background ?? []).filter((s) => s.kind !== 'unknown')
+  return { known, unknown: Math.max(0, proc.shells - known.length) }
 }
 
 /** CLAUDE_CONFIG_DIR from `ps eww -o command= -p <pid>` (the command, then its environment);
@@ -247,15 +336,24 @@ export type StuckSkip =
   | 'default-full'
   | 'background'
 
+/** What a move does with the session's background work: shells to stop first (Monitors and
+ *  waits), commands to leave running (then Claude's process is killed outright, so they live on),
+ *  and whether subagents of the ended turn may still run (they end with the process). */
+export type MovePlan = { stop: Shell[]; keep: Shell[]; subagents: boolean }
+
 export type StuckVerdict =
-  | { act: true; proc: ChatProcess; from: AccountUsage; to: AccountUsage }
+  | ({ act: true; proc: ChatProcess; from: AccountUsage; to: AccountUsage } & MovePlan)
   | { act: false; skip: StuckSkip; detail: string; proc?: ChatProcess; from?: AccountUsage }
 
 /** Whether to end the session's process now so Orca resumes it on the default. Acts only when the
  *  person turned it on; the turn ended on an error (not running, not asking a person); exactly one
  *  Orca chat process runs the session, signed in to an Orca account that is out of quota and is
- *  not the default; that process has not had its try; the default has room; and nothing of the
- *  ended turn still runs in the background (ending the process would end it too). */
+ *  not the default; that process has not had its try; and the default has room. What still runs
+ *  of the ended turn does not hold it back: Monitors and waits are stopped (the agent is told to
+ *  start them again if it needs them), background commands are left running, and subagents end
+ *  with the process, as they cannot reach the model on a used-up account anyway. It waits only
+ *  for shells it cannot tell apart, and for subagents that might still get somewhere (the account
+ *  is out of Fable only, or has usage credits that can pay). */
 export function stuckVerdict(input: StuckInput): StuckVerdict {
   const skip = (s: StuckSkip, detail: string, extra: { proc?: ChatProcess; from?: AccountUsage } = {}): StuckVerdict => ({
     act: false,
@@ -282,11 +380,29 @@ export function stuckVerdict(input: StuckInput): StuckVerdict {
   const to = input.rows.find((r) => r.id === input.defaultId)
   const noRoom = noRoomReason(input.rows, input.defaultId, input.rules, proc.model)
   if (!to || noRoom) return skip('default-full', `the default ${to?.team ?? input.defaultId}: ${noRoom}`, { proc, from })
-  if (input.state !== 'done' || proc.shells > 0) {
-    const what = proc.shells > 0 ? `${proc.shells} background command(s)` : `session still ${input.state}`
-    return skip('background', what, { proc, from })
+  const { known, unknown } = shellsOf(proc)
+  if (unknown > 0) {
+    return skip('background', `${unknown} background shell(s) whose output could not be looked up, so whether they can outlive the process is not known`, { proc, from })
   }
-  return { act: true, proc, from, to }
+  if (input.state === 'blocked' || input.state === 'waiting') {
+    return skip('background', `session ${input.state}: something of it asks for a person`, { proc, from })
+  }
+  const subagents = input.state === 'working'
+  if (subagents && !outOfQuota(from, null)) {
+    return skip('background', `session still ${input.state}, and only ${from.team}'s Fable quota is used up: its subagents may still get somewhere on another model`, { proc, from })
+  }
+  if (subagents && creditsUsable(from)) {
+    return skip('background', `session still ${input.state}, and ${from.team} has usage credits that can pay: its subagents may still get somewhere`, { proc, from })
+  }
+  return {
+    act: true,
+    proc,
+    from,
+    to,
+    stop: known.filter((s) => s.kind === 'monitor' || s.kind === 'wait'),
+    keep: known.filter((s) => s.kind === 'command'),
+    subagents
+  }
 }
 
 /** A chat session that stopped on an error, as its status reported it. */
@@ -301,8 +417,9 @@ export type StoppedSession = {
 }
 
 /** A session left stuck: its stop as reported, when it was first left, why it waits (a StuckSkip,
- *  or 'no-home'), and for background work since when it has waited for that and whether the check
- *  every 30 seconds gave up on it. Also what is needed should its process be gone later
+ *  or 'no-home'), and for background work since when it has waited for that. (1.3.24 and before
+ *  also kept `bgCapped`, when the check every 30 seconds gave up on it; that check no longer gives
+ *  up, and the field is dropped.) Also what is needed should its process be gone later
  *  (goneVerdict): whether Orca listed it as a worker with its task open when it first waited
  *  (null: Orca did not say), the account its process ran on and its model, and whether a turn of it
  *  was stopped (cancelled or interrupted) while it waited. */
@@ -310,7 +427,6 @@ export type Waiting = StoppedSession & {
   at: number
   skip: string
   bgSince?: number
-  bgCapped?: boolean
   worker?: boolean | null
   fromId?: string
   model?: string
@@ -357,7 +473,6 @@ export function storedWaiting(value: unknown): Waiting[] {
       at: w.at,
       skip: w.skip,
       ...(typeof w.bgSince === 'number' && Number.isFinite(w.bgSince) ? { bgSince: w.bgSince } : {}),
-      ...(w.bgCapped === true ? { bgCapped: true } : {}),
       ...(typeof w.worker === 'boolean' || w.worker === null ? { worker: w.worker } : {}),
       ...(typeof w.fromId === 'string' && w.fromId ? { fromId: w.fromId } : {}),
       ...(typeof w.model === 'string' && w.model ? { model: w.model } : {}),
@@ -402,6 +517,23 @@ export function wentOnVerdict(input: {
   }
   const room = creditsUsable(from) && stillOut(from, proc.model, input.now) ? 'usage credits that can pay' : 'room'
   return { keep: false, reason: 'continued', detail: `pid ${proc.pid} runs on ${from.team}, which has ${room}`, proc, from }
+}
+
+/** How long a session's name may be in logs, the history and notices. */
+const NAME_MAX = 60
+
+/** A name for a session: its own title, else Orca's (the chat's, or its task's), else its
+ *  workspace's folder after "Claude session". */
+export function sessionName(own: string | undefined, listed: { title: string | null; task?: { title: string } | null } | undefined, workspaceId: string | null): string {
+  const clip = (text: string) => {
+    const line = text.replace(/\s+/g, ' ').trim()
+    return line.length > NAME_MAX ? `${line.slice(0, NAME_MAX - 1)}…` : line
+  }
+  const name = own?.trim() || listed?.title?.trim() || listed?.task?.title?.trim()
+  if (name) return clip(name)
+  const path = workspaceId?.split('::').pop() ?? ''
+  const folder = path.startsWith('/') ? path.replace(/\/+$/, '').split('/').pop() : ''
+  return folder ? `${tr('Claude session', 'Claude 会话')} · ${clip(folder)}` : tr('Claude session', 'Claude 会话')
 }
 
 /** Mainagent outcomes that mean its turn was stopped, by a person or by Orca, not that it ended. */
@@ -486,25 +618,32 @@ export function goneVerdict(input: {
 }
 
 export type MoveResult =
-  | { ok: true; pid: number }
-  | { ok: false; step: 'changed' | 'exit' | 'send' | 'resume' | 'wrong-account'; detail: string }
+  | { ok: true; pid: number; stopped: Shell[] }
+  | { ok: false; step: 'changed' | 'exit' | 'send' | 'resume' | 'wrong-account'; detail: string; stopped: Shell[] }
 
-/** The steps: end the process (SIGTERM only, after checking it is still the same one), wait until
- *  it has exited, send the chat `text`, then wait for Orca to start it again signed in to `toHome`. */
+/** The steps: stop the shells in `stop` (SIGTERM to each one's process group, after checking it is
+ *  still that shell), end the process (after checking it is still the same one: SIGTERM, or SIGKILL
+ *  when background commands in `keep` must outlive it), wait until it has exited, send the chat
+ *  `text`, then wait for Orca to start it again signed in to `toHome`. */
 export async function moveSession(
   io: StuckIo,
-  plan: { proc: ChatProcess; orcaSessionId: string; toHome: string; text: string },
+  plan: { proc: ChatProcess; orcaSessionId: string; toHome: string; text: string; stop?: readonly Shell[]; keep?: readonly Shell[] },
   waits: { exitMs?: number; resumeMs?: number; pollMs?: number } = {}
 ): Promise<MoveResult> {
   const { proc } = plan
   const pollMs = waits.pollMs ?? POLL_MS
-  if (!(await io.terminate(proc))) return { ok: false, step: 'changed', detail: `pid ${proc.pid} is no longer the same process` }
+  const stopped: Shell[] = []
+  for (const shell of plan.stop ?? []) if (await io.stop(shell)) stopped.push(shell)
+  const keep = (plan.keep ?? []).length > 0
+  if (!(await (keep ? io.kill(proc) : io.terminate(proc)))) {
+    return { ok: false, step: 'changed', detail: `pid ${proc.pid} is no longer the same process`, stopped }
+  }
   const exitBy = Date.now() + (waits.exitMs ?? EXIT_WAIT_MS)
   while (await io.alive(proc)) {
-    if (Date.now() >= exitBy) return { ok: false, step: 'exit', detail: `pid ${proc.pid} did not exit after SIGTERM` }
+    if (Date.now() >= exitBy) return { ok: false, step: 'exit', detail: `pid ${proc.pid} did not exit after ${keep ? 'SIGKILL' : 'SIGTERM'}`, stopped }
     await io.sleep(pollMs)
   }
-  return await sendAndWatch(io, { ...plan, sessionId: proc.sessionId, oldPid: proc.pid }, { ...waits, pollMs })
+  return { ...(await sendAndWatch(io, { ...plan, sessionId: proc.sessionId, oldPid: proc.pid }, { ...waits, pollMs })), stopped }
 }
 
 export type ResumeResult = { ok: true; pid: number } | { ok: false; step: 'send' | 'resume' | 'wrong-account'; detail: string }
@@ -553,21 +692,84 @@ export function resumeText(): string {
   )
 }
 
-/** The notification after “Continue” went to a session whose process was gone. `from`: the
- *  used-up account it waited on, null when not known. */
-export function resumeNotice(result: ResumeResult, input: { title: string; from: string | null; to: string }): { title: string; body: string } {
+const SCRIPT_SHOWN = 120
+
+/** A shell's command as the continue message shows it: one line, at most SCRIPT_SHOWN characters. */
+export function shortScript(script: string): string {
+  const line = script.replace(/\s+/g, ' ').trim()
+  return line.length > SCRIPT_SHOWN ? `${line.slice(0, SCRIPT_SHOWN - 1)}…` : line
+}
+
+/** What is sent to a session that was moved: “Continue”, and when background work of it was
+ *  stopped or left running, what and how to pick it up again. The commands left running keep
+ *  writing to their output files, but the new process is not told when they finish. */
+export function continueText(input: { keep: readonly Shell[]; stopped: readonly Shell[]; subagents: boolean }): string {
+  const { keep, stopped, subagents } = input
+  if (keep.length === 0 && stopped.length === 0 && !subagents) return tr('Continue', '继续')
+  const lines = [
+    tr('Continue.', '继续。'),
+    tr(
+      'You stopped at the usage limit; the plugin ended your old process and resumed you on another account.',
+      '你停在了额度上限，插件结束了旧进程，在另一个账号上把你接了起来。'
+    )
+  ]
+  if (keep.length > 0) {
+    lines.push(
+      tr(
+        'These background commands were left running, but you will not be told when they finish (check with `kill -0 <pid>`, read the output with `tail`):',
+        '下面这些后台命令没有停，还在跑，但跑完不会再通知你（用 `kill -0 <pid>` 看是否还在跑，用 `tail` 看输出）：'
+      )
+    )
+    for (const shell of keep) lines.push(`- pid ${shell.pid}: ${shortScript(shell.script)} → ${shell.output}`)
+  }
+  if (stopped.length > 0 || subagents) {
+    lines.push(tr('These background tasks were stopped; start them again if you still need them:', '下面这些后台任务已经停掉，还需要的话请重新启动：'))
+    for (const shell of stopped) lines.push(`- ${shell.kind === 'monitor' ? 'Monitor: ' : ''}${shortScript(shell.script)}`)
+    if (subagents) lines.push(tr('- subagents still running then, if any', '- 当时还在跑的子 agent（如果有）'))
+  }
+  return lines.join('\n')
+}
+
+/** The out-of-quota episode an account is in: its id and when the window it used up resets, so
+ *  that the many sessions stopping at one limit come to one notification. */
+export function limitEpisode(row: AccountUsage | null | undefined, now: number): string {
+  if (!row) return `none:${Math.floor(now / (30 * 60_000))}`
+  const at =
+    (row.fiveHour ?? 0) >= FULL ? row.fiveHourResetsAt : (row.sevenDay ?? 0) >= FULL ? row.sevenDayResetsAt : fableQuota(row)?.resetsAt
+  // Rounded to 10 minutes: two reads of one window may differ by a little.
+  return `${row.id}:${at ? Math.round(at / 600_000) : `h${Math.floor(now / (5 * 60 * 60_000))}`}`
+}
+
+/** The one line every notification about a limit ends with: later ones go to the panel only. */
+export function noticeTail(): string {
+  return tr(
+    ' Other sessions that stop at this limit are listed in the panel (Settings → Stuck sessions), without another notification.',
+    '同一个上限下再停下的会话会记在面板里（设置 → 停在上限的会话），不再另发通知。'
+  )
+}
+
+/** The notification when every account is used up and there is nothing to switch to. */
+export function allUsedNotice(input: { from: string; reason: string }): { title: string; body: string } {
+  const from = displayTeam(input.from)
+  return {
+    title: tr('Every Claude account is used up', 'Claude 所有账号额度都满了'),
+    body:
+      tr(
+        `${from}: ${input.reason}, and no other account has room. Sessions that stop now wait for a reset; the panel shows when each account resets.`,
+        `${from} ${input.reason}，其余账号也都没有余量。现在停下的会话只能等额度重置，面板里能看到每个号什么时候重置。`
+      ) + noticeTail()
+  }
+}
+
+/** The notification after “Continue” to a session whose process was gone did not work. `from`:
+ *  the used-up account it waited on, null when not known. */
+export function resumeFailedNotice(
+  result: Extract<ResumeResult, { ok: false }>,
+  input: { title: string; from: string | null; to: string }
+): { title: string; body: string } {
   const to = displayTeam(input.to)
   const from = input.from ? displayTeam(input.from) : null
   const limit = tr(`It stopped at the usage limit of ${from ?? 'its account'}`, `它停在了${from ? ` ${from} ` : '所在账号'}的额度上限`)
-  if (result.ok) {
-    return {
-      title: tr(`${input.title} continues on ${to}`, `${input.title} 已换到 ${to} 接着跑`),
-      body: tr(
-        `${limit}, and its process ended later. The plugin sent it “Continue”, and Orca started it again on ${to}. What it ran in the background ended with the old process.`,
-        `${limit}，后来它的进程结束了。插件替你发了「继续」，Orca 已在 ${to} 上把它接起来；它之前在后台跑的东西随旧进程停了。`
-      )
-    }
-  }
   const what =
     result.step === 'send'
       ? tr('“Continue” could not be sent', '「继续」没发出去')
@@ -576,33 +778,21 @@ export function resumeNotice(result: ResumeResult, input: { title: string; from:
         : tr('Orca did not start it again after “Continue”', '发了「继续」，但 Orca 没有把它接起来')
   return {
     title: tr(`Could not continue ${input.title} on ${to}`, `没能让 ${input.title} 在 ${to} 接着跑`),
-    body: tr(
-      `${limit}, and its process ended later; ${what}. The plugin will not try again for it: open the chat and send a message.`,
-      `${limit}，后来它的进程结束了；${what}。插件不会再为它重试：请打开这个会话发一条消息。`
-    )
+    body:
+      tr(
+        `${limit}, and its process ended later; ${what}. The plugin will not try again for it: open the chat and send a message.`,
+        `${limit}，后来它的进程结束了；${what}。插件不会再为它重试：请打开这个会话发一条消息。`
+      ) + noticeTail()
   }
 }
 
-/** The notification after a try: title and body. */
-export function moveNotice(
-  result: MoveResult,
-  input: { title: string; from: string; to: string; worker?: boolean }
+/** The notification after a move that did not work. */
+export function moveFailedNotice(
+  result: Extract<MoveResult, { ok: false }>,
+  input: { title: string; from: string; to: string }
 ): { title: string; body: string } {
   const to = displayTeam(input.to)
   const from = displayTeam(input.from)
-  if (result.ok) {
-    // Orca tells a worker's coordinator, at once and for good, that the worker exited.
-    const alert = input.worker
-      ? tr(' Its coordinator gets a “Worker exited without reporting” alert; the worker already runs again.', '派它的 bot 会收到一条「worker 没汇报就退出了」，它其实已经接着跑了。')
-      : ''
-    return {
-      title: tr(`${input.title} continues on ${to}`, `${input.title} 已换到 ${to} 接着跑`),
-      body: tr(
-        `It stopped at the usage limit of ${from}; the plugin restarted it on ${to} and sent it “Continue”.${alert}`,
-        `它停在了 ${from} 的额度上限；插件已把它换到 ${to}，并替你发了「继续」。${alert}`
-      )
-    }
-  }
   const what =
     result.step === 'changed'
       ? tr('its process changed before it could be ended, so nothing was done', '结束前它的进程变了，所以没动它')
@@ -615,40 +805,10 @@ export function moveNotice(
             : tr('its process ended, but Orca did not start it again', '进程已结束，但 Orca 没有把它接起来')
   return {
     title: tr(`Could not move ${input.title} to ${to}`, `没能把 ${input.title} 换到 ${to}`),
-    body: tr(
-      `It stopped at the usage limit of ${from}; ${what}. The plugin will not try again for it: open the chat and send a message, or use ⇆ Switch account in its "limit hit" bar.`,
-      `它停在了 ${from} 的额度上限；${what}。插件不会再为它重试：请打开这个会话发一条消息，或在底部「已达上限」那一栏点 ⇆「切换账号」。`
-    )
-  }
-}
-
-/** The notification when the session is left alone because something of its turn still runs. */
-export function backgroundNotice(input: { title: string; from: string; to: string; shells: number }): { title: string; body: string } {
-  const to = displayTeam(input.to)
-  const from = displayTeam(input.from)
-  return {
-    title: tr(`${input.title} stays on ${from} for now`, `${input.title} 暂时没换号`),
-    body: tr(
-      `It stopped at the usage limit of ${from}, but a background command or subagent of it still runs, and ending its process would end that too. Once it finishes, the plugin tries again to move the chat to ${to}.`,
-      `它停在了 ${from} 的额度上限，但还有后台命令或子 agent 在跑，结束进程会把它们一起结束，所以插件没动它。等它们跑完，插件会再试着把会话换到 ${to}。`
-    )
-  }
-}
-
-/** The notification when the plugin stops checking a session whose background command or subagent
- *  has run for `minutes` since it first held the session. Nothing was ended. `from`: the used-up
- *  account it runs on, null when no process names it; `to`: the default, when it is another one. */
-export function backgroundCapNotice(input: { title: string; from: string | null; to: string | null; minutes: number }): { title: string; body: string } {
-  const from = input.from ? displayTeam(input.from) : null
-  const to = input.to ? displayTeam(input.to) : null
-  const pick = to ? tr(` and pick ${to}`, `，选 ${to}`) : ''
-  return {
-    title: from
-      ? tr(`${input.title} still waits on ${from}`, `${input.title} 还停在 ${from}`)
-      : tr(`${input.title} still waits for its background work`, `${input.title} 还在等后台跑完`),
-    body: tr(
-      `It stopped at the usage limit of ${from ?? 'its account'}, and a background command or subagent of it has run for ${input.minutes} minutes since. The plugin ended nothing and stops checking it every 30 seconds; it looks again when the default account changes. Once that work is done, click ⇆ Switch account in the "limit hit" bar at the bottom of the chat${pick}.`,
-      `它停在了${from ? ` ${from} ` : '所在账号'}的额度上限，后台命令或子 agent 已经又跑了 ${input.minutes} 分钟。插件没有结束任何东西，也不再每 30 秒看一次它；默认号换了时还会再看。等后台跑完，请在聊天底部「已达上限」那一栏点 ⇆「切换账号」${pick}。`
-    )
+    body:
+      tr(
+        `It stopped at the usage limit of ${from}; ${what}. The plugin will not try again for it: open the chat and send a message, or use ⇆ Switch account in its "limit hit" bar.`,
+        `它停在了 ${from} 的额度上限；${what}。插件不会再为它重试：请打开这个会话发一条消息，或在底部「已达上限」那一栏点 ⇆「切换账号」。`
+      ) + noticeTail()
   }
 }

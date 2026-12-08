@@ -1,6 +1,7 @@
 // The plugin's worker: refreshes every account's usage on a timer, keeps the status bar current,
-// picks the default account for new Claude sessions, and notifies when a waiting session is out
-// of quota. Orca keeps it running while the plugin is enabled because it owns a status bar item.
+// picks the default account for new Claude sessions, moves sessions stuck at a used-up account's
+// limit, and notifies only when the person has to do something (at most once per limit). Orca
+// keeps it running while the plugin is enabled because it owns a status bar item.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { realBackend, setBackendLog, type Backend } from './backend'
 import { accountAt, scrub, storedDecisions, withDecision, DECISIONS_KEPT, type DecisionRecord, type DecisionTrigger } from './decisions'
@@ -64,19 +65,22 @@ import {
   type Stage
 } from './scoring'
 import {
-  backgroundCapNotice,
-  backgroundNotice,
+  allUsedNotice,
+  continueText,
   goneEarly,
   goneVerdict,
+  limitEpisode,
   limitStop,
-  moveNotice,
+  moveFailedNotice,
   moveSession,
+  noticeTail,
   orcaSessionOf,
   outOfQuota,
   processAccount,
-  resumeNotice,
+  resumeFailedNotice,
   resumeSession,
   resumeText,
+  sessionName,
   stillOut,
   stoppedOf,
   stoppedOutcome,
@@ -154,12 +158,11 @@ const WORKING_CHECK_MS = 10 * 60_000
 /** After a move, the same stop reported again finds the session on the default with room: that
  *  report is not a decision of its own for this long. */
 const MOVE_ECHO_MS = 10 * 60_000
-/** A session left for a background command or subagent is looked at again this often: when that
- *  work ends under a chat whose turn is already over, Orca may report nothing new, so no stop event
- *  would bring it back... */
+/** A session left for background work it cannot tell apart is looked at again this often, until
+ *  that work is gone, its account has room again, or STUCK_KEPT_MS have passed: when the work ends
+ *  under a chat whose turn is already over, Orca may report nothing new, so no stop event would
+ *  bring it back. */
 const BACKGROUND_CHECK_MS = 30_000
-/** ...for at most this long after background work first held it. Nothing is ended past that. */
-const BACKGROUND_MAX_MS = 30 * 60_000
 /** A waiting session found without a process is looked at again this long after (goneVerdict), so
  *  that Orca has closed its pane (a chat closed or archived, a worker stopped) or started it again. */
 const GONE_SETTLE_MS = 15_000
@@ -174,8 +177,12 @@ const STALE_MS = 60 * 60_000
 const SIGN_IN_NOTICE_MS = 24 * 60 * 60_000
 /** A stored snapshot younger than this is shown at startup without refreshing. */
 const STARTUP_FRESH_MS = 3 * 60_000
-/** Tell the person about one session's limit at most this often. */
+/** One report of a stop per session within this long; also how often to suggest a switch with
+ *  auto-switch off. */
 const LIMIT_NOTICE_MS = 30 * 60_000
+/** Skips that the plugin resolves by itself once the default moves, as automatic failover does. */
+const AUTO_WAITS: readonly string[] = ['same-account', 'default-full', 'background', 'no-home']
+
 /** Ask Orca which agent runs in a workspace's sessions at most this often per workspace. */
 const KIND_LOOKUP_MS = 60_000
 /** Workspaces whose agents are listed again before a switch that waited: those with a status
@@ -224,8 +231,9 @@ type DecisionSubject = { sessionId?: string; terminalId?: string; paneKey: strin
  *  notice then stands for the out-of-quota one), and what it decided, for the history. */
 type Considered = { handled: boolean; part: DecisionPart | null }
 
-/** The out-of-quota notice's side of a stop: sent, or none because it was not the limit. */
-type NoticeOutcome = { notice: 'sent' | 'not-limit'; why: string; account: AccountUsage | null; before: AccountUsage | null }
+/** The out-of-quota notice's side of a stop: sent; folded into the one already sent for this
+ *  limit; none because the person need not act; or none because it was not the limit. */
+type NoticeOutcome = { notice: 'sent' | 'merged' | 'none' | 'not-limit'; why: string; account: AccountUsage | null; before: AccountUsage | null }
 
 /** An account's numbers without what ranking adds (and without `onCredits`, which 1.3.8 snapshots
  *  still carry). */
@@ -531,14 +539,22 @@ export default function activate(orca: OrcaWorkerApi): void {
         lastFailover = { at: now, from, to, reason: ranOut.reason }
         lastDecision = tr(`${displayTeam(from)}: ${ranOut.reason}; switched to ${displayTeam(to)}${pays}`, `${displayTeam(from)} ${ranOut.reason}，已自动切到 ${displayTeam(to)}${pays}`)
         waiting = null
+        // Shown in the panel and kept in the switch history; no notification (nothing to do), unless
+        // it now pays with usage credits: every plan's quota is used up and it costs real money.
         recordSwitch({ at: now, from, to, reason: ranOut.reason, kind: 'must' }, pays ? 'usage credits' : '')
-        void notify(
-          tr(`Claude default switched to ${displayTeam(to)}${pays}`, `Claude 默认账号已切到 ${displayTeam(to)}${pays}`),
-          tr(
-            `${displayTeam(from)}: ${ranOut.reason}. New sessions, and usually a chat's next message, now use ${displayTeam(to)}.`,
-            `${displayTeam(from)} ${ranOut.reason}，新会话和聊天的下一条消息一般会改用 ${displayTeam(to)}。`
+        if (pays) {
+          void needsYou(
+            limitEpisode(usages.find((u) => u.id === currentId), now),
+            {
+              title: tr(`Claude default switched to ${displayTeam(to)}${pays}`, `Claude 默认账号已切到 ${displayTeam(to)}${pays}`),
+              body: tr(
+                `${displayTeam(from)}: ${ranOut.reason}. Every plan's quota is used up, so new sessions, and usually a chat's next message, now pay with ${displayTeam(to)}'s usage credits.`,
+                `${displayTeam(from)} ${ranOut.reason}。套餐额度都用完了，新会话和聊天的下一条消息一般会改用 ${displayTeam(to)} 的用量额度（花真钱）。`
+              )
+            },
+            `default moved to ${to}, paying with usage credits`
           )
-        )
+        }
         currentId = ranOut.switchTo.id
         currentIsSystem = false
       } else if (ranOut && mayAct) {
@@ -548,6 +564,11 @@ export default function activate(orca: OrcaWorkerApi): void {
           `${from} ${ranOut.reason}，但按「${modeName(mode)}」没有可切换的账号`
         )
         orca.log(`failover: current account ${ranOut.reason}, but no candidate to switch to`)
+        // Nothing the plugin can do: the person may want to know, once for this limit.
+        const row = usages.find((u) => u.id === currentId)
+        if (rules.notifyOnLimit) {
+          void needsYou(limitEpisode(row, now), allUsedNotice({ from: row?.team ?? tr('The current account', '当前账号'), reason: ranOut.reason }), 'every account is used up')
+        }
         waiting = null
       } else if (!ranOut && mayAct && (options.autoSelect ?? rules.autoSelect) && !options.currentOnly && usages.length > 0) {
         const decision = decide(usages, currentId, rules, now)
@@ -894,6 +915,38 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /** A notification about a used-up account that the person has to act on, at most one per
+   *  `episode` (limitEpisode: the account and the window it used up). Everything else about that
+   *  limit (each stop, move or wait) is in the log and the panel. True when this call sent it. */
+  async function needsYou(episode: string, notice: { title: string; body: string }, what: string): Promise<boolean> {
+    const key = `limit:${episode}`
+    if (noticeAt.has(key)) {
+      orca.log(`no notification, one already went out for this limit: ${what}`)
+      return false
+    }
+    noticeAt.set(key, Date.now())
+    orca.log(`notification: ${what}`)
+    await notify(notice.title, notice.body)
+    return true
+  }
+
+  /** Orca's entry for the session in its workspace; undefined when not listed or not asked. */
+  async function listedEntry(payload: { workspaceId: string | null; terminalId?: string; sessionId?: string }) {
+    if (!payload.workspaceId) return undefined
+    try {
+      const { agents } = await orca.host.call('agents.list', { workspaceId: payload.workspaceId })
+      return agents.find((a) => (payload.terminalId && a.terminalId === payload.terminalId) || (!!payload.sessionId && a.sessionId === payload.sessionId))
+    } catch {
+      return undefined
+    }
+  }
+
+  /** The session's name (sessionName): its own title, Orca's, or its workspace's folder. */
+  async function nameOf(payload: { workspaceId: string | null; terminalId?: string; sessionId?: string; title?: string }): Promise<string> {
+    if (payload.title?.trim()) return sessionName(payload.title, undefined, payload.workspaceId)
+    return sessionName(undefined, await listedEntry(payload), payload.workspaceId)
+  }
+
   async function terminalLimited(terminalId: string): Promise<boolean> {
     try {
       const { lines } = await orca.host.call('terminal.read', { terminalId, maxLines: 60 })
@@ -924,14 +977,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return !snapshot.refreshedAt || Date.now() - snapshot.refreshedAt > LIMIT_CHECK_MS
   }
 
-  /** The out-of-quota notice for one session, at most once per LIMIT_NOTICE_MS: `out` is the full
-   *  account (null when only the terminal shows the limit). Checked and marked with no wait in
-   *  between, so two reports of one stop send one notice. True when this call sent it. */
+  /** The out-of-quota notice for one session that needs the person: `out` is the full account
+   *  (null when only the terminal shows the limit). One report per session within LIMIT_NOTICE_MS
+   *  (checked and marked with no wait in between, so two reports of one stop count once: null for
+   *  the second), and one notification per limit (needsYou): 'merged' when one already went out. */
   async function sendLimitNotice(
     rules: Settings,
-    input: { key: string; title?: string; out: AccountUsage | null; worker: boolean; continueOn: boolean; note?: string }
-  ): Promise<boolean> {
-    if (Date.now() - (noticeAt.get(input.key) ?? 0) < LIMIT_NOTICE_MS) return false
+    input: { key: string; title: string; out: AccountUsage | null; worker: boolean; continueOn: boolean; note?: string }
+  ): Promise<'sent' | 'merged' | null> {
+    if (Date.now() - (noticeAt.get(input.key) ?? 0) < LIMIT_NOTICE_MS) return null
     noticeAt.set(input.key, Date.now())
     const { out } = input
     const team = out ? displayTeam(out.team) : null
@@ -940,21 +994,25 @@ export default function activate(orca: OrcaWorkerApi): void {
     const now = current()
     const moved = now && !now.error && (now.fiveHour ?? 0) < 99 && !exhaustedReason(now, active) ? now.team : null
     const best = moved ? null : pickBest(snapshot.rows, active, Date.now(), snapshot.currentId)
-    orca.log(
-      `limit notice: ${team ? `${team} 5h ${pct(out?.fiveHour)}` : 'terminal shows the limit'}${moved ? `, default ${moved}` : ''}${input.note ? ` (${input.note})` : ''}`
+    const what = `${team ? `${team} 5h ${pct(out?.fiveHour)}` : 'terminal shows the limit'}${moved ? `, default ${moved}` : ''}${input.note ? ` (${input.note})` : ''}`
+    const sent = await needsYou(
+      limitEpisode(out ?? (now ? numbersOf(now) : null), Date.now()),
+      {
+        title: team ? tr(`Claude quota full: ${team}`, `Claude 额度满了：${team}`) : tr('Claude hit a usage limit', 'Claude 到了额度上限'),
+        body:
+          limitNotice({
+            title: input.title,
+            out,
+            moved,
+            freest: best?.team ?? null,
+            worker: input.worker,
+            continueOn: input.continueOn
+          }) + noticeTail()
+      },
+      `limit notice: ${what}`
     )
-    await notify(
-      team ? tr(`Claude quota full: ${team}`, `Claude 额度满了：${team}`) : tr('Claude hit a usage limit', 'Claude 到了额度上限'),
-      limitNotice({
-        title: input.title ?? tr('Claude session', 'Claude 会话'),
-        out,
-        moved,
-        freest: best?.team ?? null,
-        worker: input.worker,
-        continueOn: input.continueOn
-      })
-    )
-    return true
+    if (sent) orca.log(`limit notice: ${what}`)
+    return sent ? 'sent' : 'merged'
   }
 
   /** An agent stopped for a person: if the account is out of 5-hour quota, say what happens next. */
@@ -978,9 +1036,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     const full = (row?.fiveHour ?? 0) >= 99
     const shown = payload.terminalId ? await terminalLimited(payload.terminalId) : false
     if (!full && !shown) return
+    // A chat or worker waiting for the person uses the new default with its next message: only
+    // when the default has no room either (nothing to switch to) is there more to say. Claude in a
+    // terminal keeps its account until restarted.
+    const fresh = current()
+    const roomy = !!fresh && !fresh.error && (fresh.fiveHour ?? 0) < 99 && !exhaustedReason(fresh, activeRules(snapshot.rows, snapshot.currentId, rules))
+    const title = await nameOf(payload)
+    if (!shown && roomy) {
+      orca.log(`limit: ${title} waits for you on a used-up account; the default ${fresh!.team} has room, no notification`)
+      return
+    }
     await sendLimitNotice(rules, {
       key: payload.sessionId ?? payload.paneKey,
-      title: payload.title,
+      title,
       out: full && row ? numbersOf(row) : null,
       worker: who.worker,
       continueOn
@@ -1021,18 +1089,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         return
       }
     }
-    const notice = await onLimitStop(payload)
+    const notice = await onLimitStop(payload, part?.reason)
     if (part && notice) {
       part = {
         ...part,
         account: part.account ?? accountAt(notice.account),
         defaultAccount: part.defaultAccount ?? accountAt(notice.before),
         notice: notice.notice,
-        ...(notice.notice === 'not-limit' ? { noticeWhy: notice.why } : {})
+        ...(notice.notice !== 'sent' ? { noticeWhy: notice.why } : {})
       }
     } else if (notice) {
       part = {
-        result: notice.notice === 'sent' ? 'notice' : 'not-limit',
+        result: notice.notice === 'not-limit' ? 'not-limit' : 'notice',
+        ...(notice.notice !== 'not-limit' ? { notice: notice.notice } : {}),
+        ...(notice.notice === 'merged' || notice.notice === 'none' ? { noticeWhy: notice.why } : {}),
         detail: notice.why,
         account: accountAt(notice.account),
         defaultAccount: accountAt(notice.before)
@@ -1067,7 +1137,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         sessionId: payload.sessionId!,
         orcaSessionId: orcaSessionOf(payload.paneKey),
         workspaceId: payload.workspaceId,
-        title: payload.title?.trim() || tr('Claude session', 'Claude 会话'),
+        title: await nameOf(payload),
         lead,
         outcome,
         state: payload.state
@@ -1078,15 +1148,22 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** The out-of-quota notice for a turn that ended on an error, when that error was the usage
    *  limit (stuck.ts limitStop): a chat or worker by the account its process runs on, Claude in a
-   *  terminal by its terminal's text. A network or API error gets no notice. Says what it made of
-   *  the stop, or null when it did not look (notice off, already sent, another agent). */
-  async function onLimitStop(payload: {
-    workspaceId: string | null
-    terminalId?: string
-    sessionId?: string
-    paneKey: string
-    title?: string
-  }): Promise<NoticeOutcome | null> {
+   *  terminal by its terminal's text. A network or API error gets no notice. Only a stop the person
+   *  has to act on gets one, and only the first for that limit (needsYou): Claude in a terminal
+   *  (it keeps its account until restarted), any session while "Continue stuck sessions" is off,
+   *  and one the plugin will not move by itself (`skip`: what "Continue stuck sessions" made of it;
+   *  a wait for the default to move needs nobody while automatic failover is on). Says what it
+   *  made of the stop, or null when it did not look (notice off, already reported, another agent). */
+  async function onLimitStop(
+    payload: {
+      workspaceId: string | null
+      terminalId?: string
+      sessionId?: string
+      paneKey: string
+      title?: string
+    },
+    skip?: string
+  ): Promise<NoticeOutcome | null> {
     const rules = await settings()
     if (!rules.notifyOnLimit) return null
     const key = payload.sessionId ?? payload.paneKey
@@ -1108,18 +1185,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const wasRow = was ? numbersOf(was) : null
     const verdict = limitStop({ terminal: !!payload.terminalId, shown, account, before: wasRow })
-    const title = payload.title?.trim() || tr('Claude session', 'Claude 会话')
+    const title = await nameOf(payload)
     if (!verdict.limit) {
       orca.log(`limit notice: none for ${title}, its turn ended on an error but not at the limit (${verdict.why})`)
       return { notice: 'not-limit', why: verdict.why, account, before: snapshot.currentIsSystem ? null : wasRow }
     }
     const who = await listedAgent(payload)
     if (!who.claude) return null
-    // "Continue stuck sessions" already had its say: the 1.3.10 wording, without its promise.
-    const sent = await sendLimitNotice(rules, { key, title: payload.title, out: verdict.out, worker: who.worker, continueOn: false, note: 'turn ended on an error' })
-    if (!sent) return null
     const why = verdict.out ? `${verdict.out.team} is out of 5h quota (${pct(verdict.out.fiveHour)} used)` : 'its terminal shows a usage-limit message'
-    return { notice: 'sent', why, account: account ?? verdict.out, before: snapshot.currentIsSystem ? null : wasRow }
+    const stopBefore = snapshot.currentIsSystem ? null : wasRow
+    const selfHeals = !payload.terminalId && continueOn && !!skip && AUTO_WAITS.includes(skip) && rules.autoSwitch && rules.autoFailover
+    if (selfHeals) {
+      // Logged and kept as a decision, never twice for one stop.
+      noticeAt.set(key, Date.now())
+      orca.log(`limit: ${title} waits (${skip}); the plugin moves it once the default has room, no notification`)
+      return { notice: 'none', why: `${why}; the plugin moves it once the default has room (${skip})`, account: account ?? verdict.out, before: stopBefore }
+    }
+    // "Continue stuck sessions" already had its say: the 1.3.10 wording, without its promise.
+    const sent = await sendLimitNotice(rules, { key, title, out: verdict.out, worker: who.worker, continueOn: false, note: 'turn ended on an error' })
+    if (!sent) return null
+    if (sent === 'merged') return { notice: 'merged', why: `${why}; a notification about this limit already went out`, account: account ?? verdict.out, before: stopBefore }
+    return { notice: 'sent', why, account: account ?? verdict.out, before: stopBefore }
   }
 
   /** The default moved: look again at the sessions left stuck on another account. */
@@ -1263,10 +1349,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       .catch((error) => orca.log(`waiting sessions not saved: ${error instanceof Error ? error.message : String(error)}`))
   }
 
-  /** Arms the check in BACKGROUND_CHECK_MS while a session waits for its background work (and the
-   *  check has not given up on it); cancels it once none does. */
+  /** Arms the check in BACKGROUND_CHECK_MS while a session waits for its background work; cancels
+   *  it once none does. */
   function armRecheck(): void {
-    const waiting = mine === generation && continueOn && [...stuck.values()].some((s) => s.skip === 'background' && !s.bgCapped)
+    const waiting = mine === generation && continueOn && [...stuck.values()].some((s) => s.skip === 'background')
     if (!waiting) {
       recheck?.()
       recheck = null
@@ -1286,22 +1372,26 @@ export default function activate(orca: OrcaWorkerApi): void {
     recheck = null
   }
 
-  /** The check on sessions left for a background command or subagent. When that work ends under a
-   *  chat whose turn is over, Orca may report nothing (a shell finishing changes no status), so no
-   *  stop event comes and the session would sit on its used-up account. Here each one is looked at
-   *  again: Orca's status for it, and once that says done, its processes and the rest of
-   *  stuckVerdict. Still held by background work BACKGROUND_MAX_MS after it first was: no longer
-   *  checked (nothing is ended), kept as a decision, with one notice. */
+  /** The check on sessions left for background work it could not tell apart (stuckVerdict). When
+   *  that work ends under a chat whose turn is over, Orca may report nothing (a shell finishing
+   *  changes no status), so no stop event comes and the session would sit on its used-up account.
+   *  Here each one is looked at again, its processes and the rest of stuckVerdict, every 30 seconds
+   *  for as long as it waits: until it is moved, its account has room again, it is gone, or
+   *  STUCK_KEPT_MS have passed since it stopped. */
   async function recheckBackground(): Promise<void> {
     if (!continueOn || rechecking) return
     rechecking = true
     try {
       for (const sessionId of [...stuck.keys()]) {
         const session = stuck.get(sessionId)
-        if (!session || session.skip !== 'background' || session.bgCapped) continue
+        if (!session || session.skip !== 'background') continue
         const subject = { sessionId, paneKey: '', workspaceId: session.workspaceId, title: session.title }
-        // Its status now: 'done' once Orca sees nothing of its turn running; undefined when Orca
-        // could not be asked (asked again on the next check).
+        if (Date.now() - session.at > STUCK_KEPT_MS) {
+          forget(sessionId)
+          await recordDecision(subject, 'background-check', { result: 'dropped', reason: 'expired', detail: 'waited 6 hours for its background work; no longer looked at' })
+          continue
+        }
+        // Its status now; undefined when Orca could not be asked (asked again on the next check).
         let state: AgentState | null | undefined = session.state
         if (session.workspaceId) {
           try {
@@ -1318,59 +1408,17 @@ export default function activate(orca: OrcaWorkerApi): void {
           await recordDecision(subject, 'background-check', { result: 'dropped', reason: 'gone', detail: 'Orca no longer lists the session' })
           continue
         }
-        // While Orca still reports work, nothing is looked up.
-        if (state === 'done') {
-          const { part } = await consider({ ...stoppedOf(session), state }, 'background finished')
-          // A shell still runs under its process: it keeps waiting, as already kept.
-          if (part && !(part.result === 'skipped' && part.reason === 'background')) await recordDecision(subject, 'background-finished', part)
-        }
-        const now = stuck.get(sessionId)
-        if (now?.skip === 'background' && !now.bgCapped) {
-          const waited = Date.now() - (now.bgSince ?? now.at)
-          if (waited >= BACKGROUND_MAX_MS) await stopWaitingForBackground(now, waited)
+        if (state === undefined) continue
+        const trigger = state === 'done' ? 'background finished' : 'background check'
+        const { part } = await consider({ ...stoppedOf(session), state }, trigger)
+        // Still held: it keeps waiting, as already kept.
+        if (part && !(part.result === 'skipped' && part.reason === 'background')) {
+          await recordDecision(subject, state === 'done' ? 'background-finished' : 'background-check', part)
         }
       }
     } finally {
       rechecking = false
     }
-  }
-
-  /** Background work still holds the session BACKGROUND_MAX_MS after it first did: the check stops
-   *  looking at it (a default move or a new stop still does). Kept as a decision, with one notice. */
-  async function stopWaitingForBackground(session: Waiting, waited: number): Promise<void> {
-    const { sessionId, title } = session
-    wait(sessionId, { ...session, bgCapped: true })
-    const minutes = Math.round(waited / 60_000)
-    let from: AccountUsage | null = null
-    let model: string | null = null
-    await knowHomes()
-    try {
-      const procs = await stuckIo().find(sessionId)
-      model = procs[0]?.model ?? null
-      from = processAccount(procs, accountByHome, snapshot.rows.map(numbersOf))
-    } catch {
-      // Its account stays unnamed.
-    }
-    orca.log(`continue: ${title} no longer checked (background work still runs after ${minutes} min; nothing was ended)`)
-    const to = snapshot.currentIsSystem ? null : current()
-    await recordDecision({ sessionId, paneKey: '', workspaceId: session.workspaceId, title }, 'background-check', {
-      result: 'dropped',
-      reason: 'background',
-      detail: `a background command or subagent still ran ${minutes} min after it first held the session; no longer checked every ${BACKGROUND_CHECK_MS / 1000} s (still looked at when the default moves); nothing was ended`,
-      account: accountAt(from, model),
-      defaultAccount: accountAt(to, model),
-      ...(model ? { model } : {})
-    })
-    const key = `bgcap:${sessionId}`
-    if (noticeAt.has(key)) return
-    noticeAt.set(key, Date.now())
-    const notice = backgroundCapNotice({ title, from: from?.team ?? null, to: to && to.id !== from?.id ? to.team : null, minutes })
-    await notify(notice.title, notice.body)
-  }
-
-  /** Is the session an orchestration worker with its task open (Orca lists its task). */
-  async function isWorker(session: StoppedSession): Promise<boolean> {
-    return (await workerOf(session)) === true
   }
 
   /** Whether Orca lists the session as an orchestration worker with its task open: null when Orca
@@ -1448,7 +1496,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const fromTeam = (now.fromId ? snapshot.rows.find((r) => r.id === now.fromId)?.team : undefined) ?? null
     resent.add(sessionId)
     forget(sessionId)
-    // Its notice (below) stands for the out-of-quota notice of this session.
+    // This stop is taken care of.
     noticeAt.set(sessionId, Date.now())
     orca.log(`continue: ${title}: ${verdict.detail} (${trigger})`)
     const result = await resumeSession(stuckIo(), { sessionId, orcaSessionId: now.orcaSessionId!, toHome, text: resumeText() })
@@ -1458,8 +1506,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       { at: Date.now(), from: fromTeam ?? '—', to: to.team, reason: `${title}: ${result.ok ? 'resumed after its process was gone' : `failed at ${result.step}`}`, kind: 'continue' },
       result.ok ? `sent “Continue”; Orca started pid ${result.pid}` : result.detail
     )
-    const notice = resumeNotice(result, { title, from: fromTeam, to: to.team })
-    await notify(notice.title, notice.body)
+    if (!result.ok) {
+      // The plugin gives up on it: the person has to continue it.
+      const fromRow = now.fromId ? snapshot.rows.find((r) => r.id === now.fromId) : undefined
+      await needsYou(limitEpisode(fromRow ? numbersOf(fromRow) : null, Date.now()), resumeFailedNotice(result, { title, from: fromTeam, to: to.team }), `could not continue ${title} (${result.step})`)
+    }
     return {
       handled: true,
       part: { result: result.ok ? 'resumed' : 'failed', ...(result.ok ? {} : { reason: result.step }), detail: resumeDetail(result), ...numbers() }
@@ -1482,6 +1533,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  is a worker, as Orca lists it. A session Orca lists as another agent (Codex, …) is not kept. */
   async function recordDecision(subject: DecisionSubject, trigger: DecisionTrigger, part: DecisionPart): Promise<void> {
     let worker: boolean | null = null
+    let listed: { title: string | null; task?: { title: string } | null } | undefined
     if (subject.workspaceId) {
       try {
         const { agents } = await orca.host.call('agents.list', { workspaceId: subject.workspaceId })
@@ -1490,14 +1542,18 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
         if (agent && agent.agent && agent.agent !== 'claude') return
         if (agent) worker = !!agent.task
+        listed = agent
       } catch {
         // The workspace may be gone: whether it is a worker stays unknown.
       }
     }
+    // A session waiting since 1.3.24 or before may carry the plain "Claude session".
+    const own = subject.title?.trim()
+    const generic = own === 'Claude session' || own === 'Claude 会话'
     const entry: DecisionRecord = {
       at: Date.now(),
       sessionId: subject.sessionId ?? subject.terminalId ?? subject.paneKey,
-      title: subject.title?.trim() || tr('Claude session', 'Claude 会话'),
+      title: generic && listed ? sessionName(undefined, listed, subject.workspaceId) : sessionName(own, listed, subject.workspaceId),
       worker,
       trigger,
       account: part.account ?? null,
@@ -1548,7 +1604,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const account = processAccount(procs, accountByHome, rows)
     const model = procs[0]?.model ?? null
     if (!account || !stillOut(account, model, now) || creditsUsable(account)) return
-    orca.log(`working on a used-up account: ${payload.title?.trim() || payload.sessionId} on ${account.team} (5h ${pct(account.fiveHour)}, 7d ${pct(account.sevenDay)})`)
+    orca.log(`working on a used-up account: ${await nameOf(payload)} on ${account.team} (5h ${pct(account.fiveHour)}, 7d ${pct(account.sevenDay)})`)
     await recordDecision(payload, 'working', {
       result: 'working-full',
       detail: `reports working while ${account.team} is used up (5h ${pct(account.fiveHour)}, 7d ${pct(account.sevenDay)}${account.locked ? ', locked' : ''}); nothing is done to a running turn`,
@@ -1630,7 +1686,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           at: was?.at ?? now,
           skip: verdict.skip,
           ...(since !== undefined ? { bgSince: since } : {}),
-          ...(bg && was?.bgCapped ? { bgCapped: true } : {}),
           worker,
           ...(fromId ? { fromId } : {}),
           ...(model ? { model } : {}),
@@ -1655,19 +1710,13 @@ export default function activate(orca: OrcaWorkerApi): void {
             ...(model ? { model } : {})
           }
       if (verdict.skip === 'background' && verdict.proc && verdict.from) {
-        const key = `bg:${sessionId}:${verdict.proc.pid}`
-        const to = current()
-        if (to && !noticeAt.has(key)) {
-          noticeAt.set(key, Date.now())
-          const notice = backgroundNotice({ title, from: verdict.from.team, to: to.team, shells: verdict.proc.shells })
-          noticeAt.set(sessionId, Date.now())
-          await notify(notice.title, notice.body)
-        }
+        // Checked every 30 seconds and moved once it can be; nothing for the person to do.
+        noticeAt.set(sessionId, Date.now())
         return { handled: true, part }
       }
       return { handled: false, part }
     }
-    const { proc, from, to } = verdict
+    const { proc, from, to, stop, keep, subagents } = verdict
     const numbers = { account: accountAt(from, proc.model), defaultAccount: accountAt(to, proc.model) }
     const toHome = homeById.get(to.id)
     if (!toHome || !session.orcaSessionId) {
@@ -1678,25 +1727,32 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     tried.set(sessionId, (tried.get(sessionId) ?? new Set<number>()).add(proc.pid))
     forget(sessionId)
-    // Its notice (below) stands for the out-of-quota notice of this session: mark it now, as the
-    // steps take a while and the same stop may be reported again meanwhile.
+    // This stop is taken care of: mark it now, as the steps take a while and the same stop may be
+    // reported again meanwhile.
     noticeAt.set(sessionId, Date.now())
-    orca.log(`continue: ${title}: ending pid ${proc.pid} on ${from.team}${proc.model ? ` (${proc.model})` : ''} to resume it on ${to.team} (${trigger})`)
-    const result = await moveSession(stuckIo(), { proc, orcaSessionId: session.orcaSessionId, toHome, text: tr('Continue', '继续') })
+    const how = keep.length > 0 ? `SIGKILL, so ${keep.length} background command(s) keep running (pid ${keep.map((s) => s.pid).join(', ')})` : 'SIGTERM'
+    const stopping = stop.length > 0 ? `; stopping ${stop.map((s) => `${s.kind} pid ${s.pid}`).join(', ')} first` : ''
+    orca.log(
+      `continue: ${title}: ending pid ${proc.pid} on ${from.team}${proc.model ? ` (${proc.model})` : ''} with ${how}${stopping}${subagents ? '; its subagents end with it' : ''}, to resume it on ${to.team} (${trigger})`
+    )
+    const text = continueText({ keep, stopped: stop, subagents })
+    const result = await moveSession(stuckIo(), { proc, orcaSessionId: session.orcaSessionId, toHome, text, stop, keep })
     if (!result.ok) gaveUp.add(sessionId)
     else movedTo.set(sessionId, { id: to.id, at: Date.now() })
     recordSwitch(
       { at: Date.now(), from: from.team, to: to.team, reason: `${title}: ${result.ok ? 'resumed' : `failed at ${result.step}`}`, kind: 'continue' },
       result.ok ? `pid ${proc.pid} -> ${result.pid}` : result.detail
     )
-    const notice = moveNotice(result, { title, from: from.team, to: to.team, worker: await isWorker(session) })
-    await notify(notice.title, notice.body)
+    if (!result.ok) {
+      // The plugin gives up on it: the person has to continue it.
+      await needsYou(limitEpisode(from, Date.now()), moveFailedNotice(result, { title, from: from.team, to: to.team }), `could not move ${title} (${result.step})`)
+    }
     return {
       handled: true,
       part: {
         result: result.ok ? 'moved' : 'failed',
         ...(result.ok ? {} : { reason: result.step }),
-        detail: moveDetail(result, proc),
+        detail: moveDetail(result, proc, { keep, stop, subagents }),
         ...numbers,
         ...(proc.model ? { model: proc.model } : {})
       }
@@ -1705,8 +1761,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** What a try did, for the history: process ids, or where it failed, with the account Orca
    *  restarted it on named rather than its folder. */
-  function moveDetail(result: MoveResult, proc: ChatProcess): string {
-    if (result.ok) return `ended pid ${proc.pid}, sent “Continue”; Orca resumed it as pid ${result.pid}`
+  function moveDetail(result: MoveResult, proc: ChatProcess, plan: { keep: readonly { pid: number }[]; stop: readonly { pid: number; kind: string }[]; subagents: boolean }): string {
+    const stopped = result.stopped.length > 0 ? `stopped ${result.stopped.map((s) => `${s.kind} pid ${s.pid}`).join(', ')}; ` : ''
+    const kept = plan.keep.length > 0 ? `; left ${plan.keep.length} background command(s) running (pid ${plan.keep.map((s) => s.pid).join(', ')})` : ''
+    const subs = plan.subagents ? '; its subagents ended with it' : ''
+    if (result.ok) return `${stopped}ended pid ${proc.pid} (${plan.keep.length > 0 ? 'SIGKILL' : 'SIGTERM'})${kept}${subs}, sent “Continue”; Orca resumed it as pid ${result.pid}`
     if (result.step === 'wrong-account') {
       const home = /^Orca started it again on (.*)$/.exec(result.detail)?.[1] ?? ''
       const id = accountByHome.get(home)

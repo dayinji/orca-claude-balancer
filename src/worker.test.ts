@@ -4,7 +4,7 @@ import type { Backend } from './backend'
 import type { DecisionRecord } from './decisions'
 import type { SwitchRecord } from './quiet'
 import type { AccountUsage } from './scoring'
-import type { ChatProcess, StuckIo } from './stuck'
+import type { ChatProcess, Shell, StuckIo } from './stuck'
 import type { UpdateIo } from './update'
 import * as main from './worker'
 import { setLang } from './i18n'
@@ -289,7 +289,7 @@ test('a waiting Claude on a full account gets a notification, once', async () =>
   assert.deepEqual(worker.refusals, [])
 })
 
-test('when the check itself moves the default, the notice names the full account and the new default', async () => {
+test('when the check itself moves the default, nothing is notified: the switch is in the panel and the log', async () => {
   const selected = fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
   const row = (id: string, fiveHour: number) => ({
     id,
@@ -327,14 +327,10 @@ test('when the check itself moves the default, the notice names the full account
   await worker.request('usage.get')
   await worker.emit('agent.status.changed', { workspaceId: 'w1', paneKey: 'p1', title: 'Refactor', state: 'waiting', receivedAt: 1, sessionId: 's1' })
   assert.deepEqual(selected, ['b'])
-  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
-  const moved = notes.find((n) => /已切到 Team b/.test(n.title))
-  assert.equal(moved?.body, 'Team a 5h 已用 100%（切走阈值 95%），新会话和聊天的下一条消息一般会改用 Team b。')
-  const limit = notes.find((n) => n.title === 'Claude 额度满了：Team a')
-  assert.equal(
-    limit?.body,
-    '「Refactor」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，一般下一条消息就会用它；如果再发消息还是显示「已达上限」，就在聊天底部那一栏点 ⇆「切换账号」，选 Team b；终端会话要重新启动 Claude。'
-  )
+  // The switch is in the panel and the log; the waiting chat uses Team b with its next message.
+  assert.deepEqual(host.callsOf('notifications.show'), [])
+  assert.ok(worker.logs.includes('switch [must]: Team a -> Team b (5h 已用 100%（切走阈值 95%）)'))
+  assert.ok(worker.logs.includes('limit: Refactor waits for you on a used-up account; the default Team b has room, no notification'))
   assert.deepEqual(worker.refusals, [])
 })
 
@@ -356,7 +352,7 @@ test('a worker running a task is told to hand off, not to switch accounts', asyn
   assert.equal(notes.length, 1)
   assert.equal(
     notes[0].body,
-    '「Worker」停下了，Team a 的 5 小时额度已用 100%。现在最空闲的是 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。'
+    '「Worker」停下了，Team a 的 5 小时额度已用 100%。现在最空闲的是 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。同一个上限下再停下的会话会记在面板里（设置 → 停在上限的会话），不再另发通知。'
   )
 })
 
@@ -400,8 +396,29 @@ test('fails over at once when the current default runs out, even with auto-selec
   assert.equal(snapshot.lastFailover?.from, 'Team a')
   assert.equal(snapshot.lastFailover?.to, 'Team b')
   assert.equal(snapshot.lastFailover?.reason, '5h 已用 99%（切走阈值 95%）')
-  const notes = worker.host.callsOf('notifications.show') as { title: string }[]
-  assert.ok(notes.some((n) => /已切到 Team b/.test(n.title)))
+  // Nothing for the person to do: no notification, only the panel and the log.
+  assert.deepEqual(worker.host.callsOf('notifications.show'), [])
+  assert.ok(worker.logs.includes('switch [must]: Team a -> Team b (5h 已用 99%（切走阈值 95%）)'))
+})
+
+test('with every account used up, one notification for that limit, however often the check runs', async () => {
+  fakeBackend({ a: { fiveHour: 99, fiveHourResetsAt: Date.now() + H }, b: { fiveHour: 98 } }, 'a')
+  worker = await mountWorker(main, { host: seenHost() })
+  await worker.request('usage.refresh')
+  await worker.request('usage.refresh')
+  const notes = worker.host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].title, 'Claude 所有账号额度都满了')
+  assert.match(notes[0].body, /^Team a 5h 已用 99%（切走阈值 95%），其余账号也都没有余量。/)
+  assert.ok(worker.logs.includes('notification: every account is used up'))
+  assert.ok(worker.logs.includes('no notification, one already went out for this limit: every account is used up'))
+})
+
+test('notifyOnLimit off: no notification even with every account used up', async () => {
+  fakeBackend({ a: { fiveHour: 99 }, b: { fiveHour: 98 } }, 'a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { notifyOnLimit: false } }) })
+  await worker.request('usage.refresh')
+  assert.deepEqual(worker.host.callsOf('notifications.show'), [])
 })
 
 test('auto failover can be turned off', async () => {
@@ -673,8 +690,7 @@ test('mode 1 by default: moves off an account whose plan has no Fable at once, a
   assert.equal(bar.tone, 'accent')
   assert.match(bar.tooltip, /^剩余 5h\/7d\/Fable %/)
   assert.match(bar.tooltip, /\nFable 优先 · 现在按 Fable 换\n\d\d:\d\d 换到了 Team ext2\n/)
-  const notes = worker.host.callsOf('notifications.show') as { title: string; body: string }[]
-  assert.ok(notes.some((n) => /不能用 Fable/.test(n.body)))
+  assert.deepEqual(worker.host.callsOf('notifications.show'), [], 'a switch alone notifies nobody')
   assert.equal(snapshot.rules?.mode, 'fable-opus-paid')
   assert.ok(worker.logs.some((line) => line === 'stage: start -> fable (mode fable-opus-paid)'))
 })
@@ -919,16 +935,26 @@ function stopped(over: { state?: 'done' | 'working'; lead?: 'done' | 'working'; 
 
 /** Processes as a fake: one Orca chat process for the session on `home`; SIGTERM ends it, a
  *  message makes "Orca" start it again on `resumeHome`. */
-function fakeProcesses(home: string, options: { resumeHome?: string; shells?: number; sendFails?: boolean } = {}) {
+function fakeProcesses(home: string, options: { resumeHome?: string; shells?: number; background?: Shell[]; sendFails?: boolean } = {}) {
   let next = 4242
   /** Run once at the next `sleep` (what Orca does while the plugin waits). */
   let onSleep: (() => void) | null = null
   /** Callbacks armed with `later`, by id, and the delay each asked for. */
   const timers = new Map<number, { ms: number; fn: () => void }>()
   let timerId = 0
-  const first: ChatProcess = { pid: 601, ppid: 600, started: 'Fri Dec 4 10:00:00 2026', command: `claude --resume=${STUCK_SID}`, sessionId: STUCK_SID, configDir: home, model: 'claude-opus-5-5', shells: options.shells ?? 0 }
+  const first: ChatProcess = {
+    pid: 601,
+    ppid: 600,
+    started: 'Fri Dec 4 10:00:00 2026',
+    command: `claude --resume=${STUCK_SID}`,
+    sessionId: STUCK_SID,
+    configDir: home,
+    model: 'claude-opus-5-5',
+    shells: options.shells ?? options.background?.length ?? 0,
+    ...(options.background ? { background: options.background } : {})
+  }
   let running: ChatProcess[] = [first]
-  const calls = { find: 0, terminated: [] as number[], sent: [] as [string, string][] }
+  const calls = { find: 0, terminated: [] as number[], killed: [] as number[], stopped: [] as number[], sent: [] as [string, string][] }
   const io: StuckIo = {
     async find(sessionId) {
       calls.find++
@@ -939,13 +965,26 @@ function fakeProcesses(home: string, options: { resumeHome?: string; shells?: nu
       running = running.filter((p) => p.pid !== proc.pid)
       return true
     },
+    async kill(proc) {
+      calls.killed.push(proc.pid)
+      running = running.filter((p) => p.pid !== proc.pid)
+      return true
+    },
+    async stop(shell) {
+      calls.stopped.push(shell.pid)
+      running = running.map((p) => {
+        const background = (p.background ?? []).filter((s) => s.pid !== shell.pid)
+        return { ...p, background, shells: Math.max(0, p.shells - 1) }
+      })
+      return true
+    },
     async alive(proc) {
       return running.some((p) => p.pid === proc.pid)
     },
     async send(id, text) {
       if (options.sendFails) throw new Error('chat not found')
       calls.sent.push([id, text])
-      running = [{ ...(running[0] ?? first), pid: next++, configDir: options.resumeHome ?? '/h/b', shells: 0 }]
+      running = [{ ...(running[0] ?? first), pid: next++, configDir: options.resumeHome ?? '/h/b', shells: 0, background: [] }]
     },
     async sleep() {
       const fn = onSleep
@@ -975,7 +1014,7 @@ function fakeProcesses(home: string, options: { resumeHome?: string; shells?: nu
     },
     /** The background commands under its process ended. */
     shellsDone() {
-      running = running.map((p) => ({ ...p, shells: 0 }))
+      running = running.map((p) => ({ ...p, shells: 0, background: [] }))
     },
     /** The delays of the callbacks armed and not yet run or cancelled. */
     armed(): number[] {
@@ -1034,11 +1073,8 @@ test('a chat that hits the limit of an account the plugin already moved away fro
   await worker.emit('agent.status.changed', stopped())
   assert.deepEqual(procs.calls.terminated, [601])
   assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
-  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
-  assert.deepEqual(notes.at(-1), {
-    title: 'Port the parser 已换到 Team b 接着跑',
-    body: '它停在了 Team a 的额度上限；插件已把它换到 Team b，并替你发了「继续」。派它的 bot 会收到一条「worker 没汇报就退出了」，它其实已经接着跑了。'
-  })
+  // A move that worked needs nobody: no notification, only the panel and the log.
+  assert.deepEqual(host.callsOf('notifications.show'), [])
   const record = switchHistory(worker).at(-1)
   assert.equal(record?.kind, 'continue')
   assert.equal(record?.from, 'Team a')
@@ -1063,7 +1099,7 @@ test('a chat stuck on the default continues once the default moves to an account
   await settle()
   assert.deepEqual(procs.calls.terminated, [601])
   assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
-  assert.ok(worker.logs.some((l) => /^continue: Port the parser: ending pid 601 on Team a \(claude-opus-5-5\) to resume it on Team b \(the default moved\)$/.test(l)))
+  assert.ok(worker.logs.includes('continue: Port the parser: ending pid 601 on Team a (claude-opus-5-5) with SIGTERM, to resume it on Team b (the default moved)'))
 })
 
 test('a stuck chat that went on by itself on an account with room is no longer waited for, and that is kept', async () => {
@@ -1160,7 +1196,7 @@ test('a process that is not signed in to an Orca account is never ended', async 
   assert.ok(worker.logs.some((l) => l.startsWith('continue: Port the parser left alone (not-orca: pid 601 is not signed in to an Orca account')))
 })
 
-test('a chat with a background command still running is left alone, with one notice saying why', async () => {
+test('a chat with a background shell it cannot tell apart waits for it, with no notification', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
   const procs = fakeProcesses('/h/a', { shells: 1 })
   const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
@@ -1169,10 +1205,11 @@ test('a chat with a background command still running is left alone, with one not
   await worker.emit('agent.status.changed', stopped({ state: 'working' }))
   await worker.emit('agent.status.changed', stopped({ state: 'working' }))
   assert.deepEqual(procs.calls.terminated, [])
-  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
-  assert.equal(notes.length, 1)
-  assert.equal(notes[0].title, 'Port the parser 暂时没换号')
-  assert.match(notes[0].body, /还有后台命令或子 agent 在跑，结束进程会把它们一起结束，所以插件没动它/)
+  assert.deepEqual(procs.calls.killed, [])
+  assert.deepEqual(host.callsOf('notifications.show'), [], 'nothing for the person to do: the plugin keeps checking')
+  const last = decisionsOf(worker).at(-1)
+  assert.deepEqual([last?.result, last?.reason], ['skipped', 'background'])
+  assert.deepEqual(procs.armed(), [30_000])
 })
 
 // The check every 30 seconds on a chat left for its background work: when that work ends under a
@@ -1197,7 +1234,7 @@ test('left for a background command, then the command ends: moved by the 30-seco
   await procs.tick()
   assert.deepEqual(procs.calls.terminated, [601])
   assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
-  assert.ok(worker.logs.some((l) => /^continue: Port the parser: ending pid 601 on Team a \(claude-opus-5-5\) to resume it on Team b \(background finished\)$/.test(l)))
+  assert.ok(worker.logs.includes('continue: Port the parser: ending pid 601 on Team a (claude-opus-5-5) with SIGTERM, to resume it on Team b (background finished)'))
   const list = decisionsOf(worker)
   assert.deepEqual(
     list.map((d) => [d.trigger, d.result, d.reason ?? null]),
@@ -1207,29 +1244,29 @@ test('left for a background command, then the command ends: moved by the 30-seco
     ]
   )
   assert.equal(list[1].defaultAccount?.team, 'Team b')
-  const notes = host.callsOf('notifications.show') as { title: string }[]
-  assert.deepEqual(notes.map((n) => n.title), ['Port the parser 暂时没换号', 'Port the parser 已换到 Team b 接着跑'])
+  assert.deepEqual(host.callsOf('notifications.show'), [])
   assert.deepEqual(procs.armed(), [], 'nothing waits any more: no check')
 })
 
-test('while Orca still reports the session as working, the check asks Orca only; once done, it moves', async () => {
+test('subagents still running do not hold it: moved at once, and told to start them again', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
   const procs = fakeProcesses('/h/a')
   const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
   worker = await mountWorker(main, { host })
-  // A subagent of the ended turn still runs: Orca reports the session as working.
+  // A subagent of the ended turn still runs: Orca reports the session as working. On a used-up
+  // account it cannot reach the model anyway.
   await worker.emit('agent.status.changed', stopped({ state: 'working' }))
-  const lookups = procs.calls.find
-  await procs.tick()
-  assert.equal(procs.calls.find, lookups, 'no process lookup while Orca reports work')
-  assert.deepEqual(procs.calls.terminated, [])
-  host.respond('agents.list', listed('done')['agents.list'])
-  await procs.tick()
   assert.deepEqual(procs.calls.terminated, [601])
-  assert.equal(decisionsOf(worker).at(-1)?.trigger, 'background-finished')
+  assert.equal(procs.calls.sent.length, 1)
+  assert.match(procs.calls.sent[0][1], /^继续。\n.*\n下面这些后台任务已经停掉，还需要的话请重新启动：\n- 当时还在跑的子 agent（如果有）$/)
+  const last = decisionsOf(worker).at(-1)
+  assert.deepEqual([last?.trigger, last?.result], ['stopped', 'moved'])
+  assert.equal(last?.detail, 'ended pid 601 (SIGTERM); its subagents ended with it, sent “Continue”; Orca resumed it as pid 4242')
+  assert.deepEqual(procs.armed(), [])
+  assert.deepEqual(host.callsOf('notifications.show'), [])
 })
 
-test('still held by background work after 30 minutes: no longer checked, kept once, one notice, nothing ended', async () => {
+test('no 30-minute limit: a shell it cannot tell apart is checked every 30 seconds until it can move, nothing ended meanwhile', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
   const procs = fakeProcesses('/h/a', { shells: 1 })
   const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
@@ -1237,30 +1274,98 @@ test('still held by background work after 30 minutes: no longer checked, kept on
   await worker.emit('agent.status.changed', stopped())
   await procs.tick()
   await later(31 * MIN, () => procs.tick())
-  assert.deepEqual(procs.calls.terminated, [], 'a running shell is never ended')
-  assert.deepEqual(procs.armed(), [], 'the check stops')
-  const last = decisionsOf(worker).at(-1)
-  assert.equal(last?.trigger, 'background-check')
-  assert.equal(last?.result, 'dropped')
-  assert.equal(last?.reason, 'background')
-  assert.equal(last?.account?.team, 'Team a')
-  assert.equal(last?.defaultAccount?.team, 'Team b')
-  assert.match(last?.detail ?? '', /^a background command or subagent still ran 31 min after it first held the session; no longer checked every 30 s .*nothing was ended$/)
-  assert.ok(worker.logs.some((l) => l === 'continue: Port the parser no longer checked (background work still runs after 31 min; nothing was ended)'))
-  const capNotes = () => (host.callsOf('notifications.show') as { title: string; body: string }[]).filter((n) => n.title === 'Port the parser 还停在 Team a')
-  assert.equal(capNotes().length, 1)
-  assert.match(capNotes()[0].body, /已经又跑了 31 分钟。插件没有结束任何东西/)
-  assert.match(capNotes()[0].body, /点 ⇆「切换账号」，选 Team b。$/)
-  // The same stop reported again: it still waits, but the check is not armed again, and no second notice.
-  await later(32 * MIN, () => worker!.emit('agent.status.changed', stopped()))
-  assert.deepEqual(procs.armed(), [])
-  assert.equal(capNotes().length, 1)
-  // A default move still looks at it: once the command has ended, it is moved.
+  await later(54 * MIN, () => procs.tick())
+  assert.deepEqual(procs.calls.terminated, [], 'a shell it cannot tell apart is never ended')
+  assert.deepEqual(procs.armed(), [30_000], 'still checked')
+  assert.deepEqual(decisionsOf(worker).map((d) => [d.result, d.reason ?? null]), [['skipped', 'background']], 'kept once')
+  assert.deepEqual(host.callsOf('notifications.show'), [])
   procs.shellsDone()
-  await worker.request('account.select', { id: 'a' })
-  await worker.request('account.select', { id: 'b' })
-  await settle()
+  await later(55 * MIN, () => procs.tick())
   assert.deepEqual(procs.calls.terminated, [601])
+  assert.deepEqual(procs.armed(), [])
+})
+
+test('a session waiting on its background work is let go after 6 hours', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+  const procs = fakeProcesses('/h/a', { shells: 1 })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  await later(6 * H + MIN, () => procs.tick())
+  const last = decisionsOf(worker).at(-1)
+  assert.deepEqual([last?.trigger, last?.result, last?.reason], ['background-check', 'dropped', 'expired'])
+  assert.deepEqual(procs.armed(), [])
+  assert.deepEqual(procs.calls.terminated, [])
+})
+
+// Replays of 12-07/12-08 (the decision history and Claude's own task files): what each session
+// left waiting for background work had running, and what 1.3.25 does with it now.
+
+const SHELL_HOME = '/h/a/shell-snapshots/snapshot-zsh-1-abc.sh'
+function bgShell(pid: number, kind: Shell['kind'], script: string): Shell {
+  return {
+    pid,
+    ppid: 601,
+    started: 'Mon Dec 8 13:20:00 2026',
+    command: `/bin/zsh -c source '${SHELL_HOME}' && eval '${script}' < /dev/null && pwd -P >| /tmp/claude-1-cwd`,
+    kind,
+    script,
+    output: kind === 'command' ? `/private/tmp/claude-502/-x/${STUCK_SID}/tasks/b${pid}.output` : null
+  }
+}
+
+test('replay 12-08 13:26, a worker with Monitors only (gh polling): moved at once, the Monitors stopped first', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { background: [bgShell(610, 'monitor', 'gh pr checks 41 --watch'), bgShell(611, 'monitor', 'gh run watch 7')] })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped({ state: 'working' }))
+  assert.deepEqual(procs.calls.stopped, [610, 611])
+  assert.deepEqual(procs.calls.terminated, [601], 'no command to keep: SIGTERM, as before')
+  assert.deepEqual(procs.calls.killed, [])
+  assert.equal(
+    procs.calls.sent[0][1],
+    [
+      '继续。',
+      '你停在了额度上限，插件结束了旧进程，在另一个账号上把你接了起来。',
+      '下面这些后台任务已经停掉，还需要的话请重新启动：',
+      '- Monitor: gh pr checks 41 --watch',
+      '- Monitor: gh run watch 7',
+      '- 当时还在跑的子 agent（如果有）'
+    ].join('\n')
+  )
+  assert.deepEqual(host.callsOf('notifications.show'), [])
+  assert.ok(worker.logs.includes('continue: Port the parser: ending pid 601 on Team a (claude-opus-5-5) with SIGTERM; stopping monitor pid 610, monitor pid 611 first; its subagents end with it, to resume it on Team b (it stopped)'))
+})
+
+test('replay 12-08 13:52, a worker with a build and Monitors (waited 54 min in 1.3.24): the build runs on, the agent gets its pid and output', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const build = bgShell(612, 'command', 'node scripts/build.mjs --out ../out/r2 > ../out/r2.log 2>&1')
+  const procs = fakeProcesses('/h/a', { background: [build, bgShell(613, 'monitor', 'tail -F ../out/r2.log'), bgShell(614, 'wait', 'sleep 600')] })
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.stopped, [613, 614], 'the build is not signalled')
+  assert.deepEqual(procs.calls.killed, [601], 'SIGKILL, so Claude ends nothing on its way out')
+  assert.deepEqual(procs.calls.terminated, [])
+  const text = procs.calls.sent[0][1]
+  assert.ok(text.includes(`- pid 612: node scripts/build.mjs --out ../out/r2 > ../out/r2.log 2>&1 → /private/tmp/claude-502/-x/${STUCK_SID}/tasks/b612.output`))
+  assert.ok(text.includes('跑完不会再通知你（用 `kill -0 <pid>` 看是否还在跑，用 `tail` 看输出）'))
+  assert.ok(text.includes('- Monitor: tail -F ../out/r2.log\n- sleep 600'))
+  assert.ok(!text.includes('子 agent'), 'nothing reported at work: no subagents')
+  const d = decisionsOf(worker).at(-1)
+  assert.equal(d?.result, 'moved')
+  assert.equal(d?.detail, 'stopped monitor pid 613, wait pid 614; ended pid 601 (SIGKILL); left 1 background command(s) running (pid 612), sent “Continue”; Orca resumed it as pid 4242')
+  assert.deepEqual(host.callsOf('notifications.show'), [])
+})
+
+test('replay 12-08 11:40, a worker with a long test job only: SIGKILL, the job runs on', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a', { background: [bgShell(615, 'command', 'pnpm test:all')] })
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual([procs.calls.stopped, procs.calls.killed, procs.calls.terminated], [[], [601], []])
+  assert.match(procs.calls.sent[0][1], /\n- pid 615: pnpm test:all → \/private\/tmp\/claude-502\/-x\/.*\/tasks\/b615\.output$/)
 })
 
 test('background work that ends by the check at 30 minutes is moved, not given up on', async () => {
@@ -1345,7 +1450,9 @@ test('a person continuing the chat on an account with room while it waits for ba
 
 test('a subagent report that ends a turn at once on the used-up account keeps the chat waiting; the 30-second check moves it', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
-  const procs = fakeProcesses('/h/a')
+  // 1.3.25 moves a chat whose subagents alone still run at once; a shell it cannot tell apart
+  // still holds it, and the same report then arrives while it waits.
+  const procs = fakeProcesses('/h/a', { shells: 1 })
   const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
   worker = await mountWorker(main, { host })
   // Stopped at the limit while its subagents still run: Orca reports the session as working.
@@ -1362,6 +1469,7 @@ test('a subagent report that ends a turn at once on the used-up account keeps th
   const kept = decisionsOf(worker).at(-1)
   assert.deepEqual([kept?.trigger, kept?.result, kept?.reason], ['went-on', 'skipped', 'still-out'])
   assert.match(kept?.detail ?? '', /; still waits \(background\)$/)
+  procs.shellsDone()
   await procs.tick()
   assert.deepEqual(procs.calls.terminated, [601])
   assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
@@ -1379,7 +1487,7 @@ test('a subagent report that ends a turn at once on the used-up account keeps th
 
 test('the same report arriving while the stop is still being looked into keeps the chat waiting too', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
-  const procs = fakeProcesses('/h/a')
+  const procs = fakeProcesses('/h/a', { shells: 1 })
   const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
   worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', stopped({ state: 'working' }))
@@ -1394,6 +1502,7 @@ test('the same report arriving while the stop is still being looked into keeps t
   ])
   assert.deepEqual(procs.armed(), [30_000])
   host.respond('agents.list', listed('done')['agents.list'])
+  procs.shellsDone()
   await procs.tick()
   assert.deepEqual(procs.calls.terminated, [601])
   assert.ok(!decisionsOf(worker).some((d) => d.result === 'dropped'), 'never let go of')
@@ -1426,7 +1535,7 @@ test('the sessions left waiting survive a restart of the plugin: still checked e
   assert.deepEqual(worker.host.data().storage.waiting, [])
 })
 
-test('the 30-minute limit counts from the first wait, across a restart', async () => {
+test('the 6-hour limit counts from the first wait, across a restart; no 30-minute one', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
   const procs = fakeProcesses('/h/a', { shells: 1 })
   const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
@@ -1440,10 +1549,12 @@ test('the 30-minute limit counts from the first wait, across a restart', async (
   await worker.request('usage.get')
   await settle()
   await later(31 * MIN, () => procs.tick())
+  assert.deepEqual(procs.armed(), [30_000], 'still checked past 30 minutes')
+  await later(6 * H + MIN, () => procs.tick())
   assert.deepEqual(procs.calls.terminated, [])
   const last = decisionsOf(worker).at(-1)
-  assert.deepEqual([last?.trigger, last?.result, last?.reason], ['background-check', 'dropped', 'background'])
-  assert.equal((host2.callsOf('notifications.show') as { title: string }[]).filter((n) => n.title === 'Port the parser 还停在 Team a').length, 1)
+  assert.deepEqual([last?.trigger, last?.result, last?.reason], ['background-check', 'dropped', 'expired'])
+  assert.deepEqual(host2.callsOf('notifications.show'), [])
 })
 
 test('one try per stop: a failed try is reported once and never repeated for that chat', async () => {
@@ -1506,7 +1617,7 @@ test('the 12-07 worker: waiting for background work, then stopped by its coordin
   await settle()
   assert.deepEqual(host.data().storage.waiting, [])
   assert.deepEqual(procs.armed(), [], 'no check left')
-  assert.deepEqual((host.callsOf('notifications.show') as { title: string }[]).map((n) => n.title), ['Port the parser 暂时没换号'])
+  assert.deepEqual(host.callsOf('notifications.show'), [])
 })
 
 test('the same steps, but Orca cleared the process away and the worker is still open: one “Continue” on the default', async () => {
@@ -1527,11 +1638,7 @@ test('the same steps, but Orca cleared the process away and the worker is still 
   assert.equal(last?.detail, 'its process was gone; sent “Continue”; Orca started it again as pid 4242')
   assert.ok(worker.logs.some((l) => l === 'continue: Port the parser: its process is gone and Orca lists it as a worker with its task open, done; “Continue” goes to it on Team b (it stopped)'))
   assert.ok(worker.logs.some((l) => l.startsWith('switch [continue]: Team a -> Team b (Port the parser: resumed after its process was gone) · sent “Continue”; Orca started pid 4242')))
-  const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
-  assert.deepEqual(notes.at(-1), {
-    title: 'Port the parser 已换到 Team b 接着跑',
-    body: '它停在了 Team a 的额度上限，后来它的进程结束了。插件替你发了「继续」，Orca 已在 Team b 上把它接起来；它之前在后台跑的东西随旧进程停了。'
-  })
+  assert.deepEqual(host.callsOf('notifications.show'), [], 'it went on: nothing for the person to do')
   // The same stop reported again: it now runs on b, which has room. Nothing more.
   await worker.emit('agent.status.changed', stopped())
   assert.equal(procs.calls.sent.length, 1)
@@ -1542,13 +1649,13 @@ test('the same steps, but Orca cleared the process away and the worker is still 
 
 test('with no event at all, the 30-second check finds the process gone and sends “Continue”', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
-  const procs = fakeProcesses('/h/a')
+  const procs = fakeProcesses('/h/a', { shells: 1 })
   const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
   worker = await mountWorker(main, { host })
-  // Its subagents still run: Orca reports the session as working.
+  // A shell it cannot tell apart still runs: Orca reports the session as working.
   await worker.emit('agent.status.changed', stopped({ state: 'working' }))
   assert.deepEqual(procs.armed(), [30_000])
-  // They end, and Orca clears its process away, reporting nothing new.
+  // It ends, and Orca clears its process away, reporting nothing new.
   host.respond('agents.list', listed('done')['agents.list'])
   procs.gone()
   await procs.tick()
@@ -1708,6 +1815,12 @@ function noProcesses() {
     async terminate() {
       return false
     },
+    async kill() {
+      return false
+    },
+    async stop() {
+      return false
+    },
     async alive() {
       return false
     },
@@ -1720,6 +1833,9 @@ function noProcesses() {
   ;(globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo = io
   return calls
 }
+
+/** The line every notification about a limit ends with (stuck.ts noticeTail). */
+const TAIL = '同一个上限下再停下的会话会记在面板里（设置 → 停在上限的会话），不再另发通知。'
 
 const limitNotes = (w: TestWorker) =>
   (w.host.callsOf('notifications.show') as { title: string; body: string }[]).filter((n) => /^Claude (额度满了|到了额度上限)/.test(n.title))
@@ -1745,7 +1861,7 @@ test('a worker stopped at the limit of the account it still runs on gets the wor
   assert.equal(notes[0].title, 'Claude 额度满了：Team a')
   assert.equal(
     notes[0].body,
-    '「Port the parser」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。'
+    `「Port the parser」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。${TAIL}`
   )
   assert.equal(procs.calls.find, 1, 'the second report stops before a process lookup')
   assert.ok(worker.logs.includes('limit notice: Team a 5h 100%, default Team b (turn ended on an error)'))
@@ -1763,8 +1879,28 @@ test('an ordinary chat stopped at the limit gets the chat notice', async () => {
   assert.equal(notes.length, 1)
   assert.equal(
     notes[0].body,
-    '「Chat」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，一般下一条消息就会用它；如果再发消息还是显示「已达上限」，就在聊天底部那一栏点 ⇆「切换账号」，选 Team b；终端会话要重新启动 Claude。'
+    `「Chat」停下了，Team a 的 5 小时额度已用 100%。默认号已换到 Team b，一般下一条消息就会用它；如果再发消息还是显示「已达上限」，就在聊天底部那一栏点 ⇆「切换账号」，选 Team b；终端会话要重新启动 Claude。${TAIL}`
   )
+})
+
+test('with the switch off, every session stopping at one limit comes to one notification; the rest are kept as merged', async () => {
+  fakeBackend({ a: { fiveHour: 100, fiveHourResetsAt: Date.now() + H }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/a')
+  const host = seenHost({ results: chatListed })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', { ...stopped(), title: 'Chat' })
+  // A second session (another id) on the same used-up account stops a moment later.
+  const other = { ...stopped(), title: 'Other', sessionId: STUCK_SID.replace('0b7e', '1b7e') }
+  ;(globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo!.find = async () => [
+    { pid: 700, ppid: 600, started: 'x', command: 'claude', sessionId: other.sessionId, configDir: '/h/a', model: null, shells: 0 }
+  ]
+  await worker.emit('agent.status.changed', other)
+  assert.equal(limitNotes(worker).length, 1)
+  const merged = decisionsOf(worker).find((d) => d.title === 'Other')
+  assert.deepEqual([merged?.result, merged?.notice], ['notice', 'merged'])
+  assert.match(merged?.noticeWhy ?? '', /a notification about this limit already went out$/)
+  assert.ok(worker.logs.includes('no notification, one already went out for this limit: limit notice: Team a 5h 100%, default Team b (turn ended on an error)'))
 })
 
 test('two reports of one stop arriving together send one notice', async () => {
@@ -1910,7 +2046,7 @@ test('a stop at the limit and a later wait in the same session send one notice',
   assert.equal(limitNotes(worker).length, 1)
 })
 
-test('when continue stuck sessions takes the chat in hand, its notice is the only one', async () => {
+test('when continue stuck sessions takes the chat in hand and moves it, nothing is notified', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
   fakeProcesses('/h/a')
   const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
@@ -1918,8 +2054,7 @@ test('when continue stuck sessions takes the chat in hand, its notice is the onl
   await worker.emit('agent.status.changed', stopped())
   // The same stop reported again once it runs on b.
   await worker.emit('agent.status.changed', stopped())
-  const notes = host.callsOf('notifications.show') as { title: string }[]
-  assert.deepEqual(notes.map((n) => n.title), ['Port the parser 已换到 Team b 接着跑'])
+  assert.deepEqual(host.callsOf('notifications.show'), [])
 })
 
 test('when continue stuck sessions fails, its failure notice is the only one', async () => {
@@ -1933,18 +2068,34 @@ test('when continue stuck sessions fails, its failure notice is the only one', a
   assert.deepEqual(notes.map((n) => n.title), ['没能把 Port the parser 换到 Team b'])
 })
 
-test('when continue stuck sessions leaves the chat for a background command, its notice is the only one', async () => {
+test('when continue stuck sessions leaves the chat for background work, nothing is notified', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
   fakeProcesses('/h/a', { shells: 1 })
   const host = seenHost({ storage: { continueStuck: true }, results: listed('working') })
   worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', stopped({ state: 'working' }))
   await worker.emit('agent.status.changed', stopped({ state: 'working' }))
-  const notes = host.callsOf('notifications.show') as { title: string }[]
-  assert.deepEqual(notes.map((n) => n.title), ['Port the parser 暂时没换号'])
+  assert.deepEqual(host.callsOf('notifications.show'), [])
 })
 
-test('when continue stuck sessions cannot act yet (its account is still the default), the limit notice goes out', async () => {
+test('when continue stuck sessions waits for the default to make room and failover will move it, nothing is notified', async () => {
+  // The default b is past its candidate limit (80%) but not yet past its leave limit (95%): the
+  // chat waits, and failover moves the default once b reaches 95% (or says every account is used up).
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 85 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await worker.emit('agent.status.changed', stopped())
+  assert.deepEqual(procs.calls.terminated, [])
+  assert.deepEqual(host.callsOf('notifications.show'), [])
+  const d = decisionsOf(worker).at(-1)
+  assert.deepEqual([d?.result, d?.reason, d?.notice], ['skipped', 'default-full', 'none'])
+  assert.match(d?.noticeWhy ?? '', /; the plugin moves it once the default has room \(default-full\)$/)
+  assert.ok(worker.logs.includes('limit: Port the parser waits (default-full); the plugin moves it once the default has room, no notification'))
+})
+
+test('when continue stuck sessions cannot act yet and automatic failover is off, the limit notice goes out', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
   const procs = fakeProcesses('/h/a')
   const host = seenHost({ settings: { autoFailover: false, autoSelect: false }, storage: { continueStuck: true }, results: listed('done') })
@@ -1956,15 +2107,13 @@ test('when continue stuck sessions cannot act yet (its account is still the defa
   // The 1.3.10 worker wording: nothing has moved, so no promise that the plugin moves it.
   assert.equal(
     notes[0].body,
-    '「Port the parser」停下了，Team a 的 5 小时额度已用 100%。现在最空闲的是 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。'
+    `「Port the parser」停下了，Team a 的 5 小时额度已用 100%。现在最空闲的是 Team b，但正在执行任务的 worker 不会跟着换号：在聊天底部「已达上限」那一栏点「交接给智能体」，或等额度重置后再继续。${TAIL}`
   )
-  // Then the default moves: continue stuck sessions moves it, with its own notice.
+  // Then the default moves (by hand): continue stuck sessions moves it, with no notification.
   await worker.request('account.select', { id: 'b' })
   await settle()
   assert.deepEqual(procs.calls.terminated, [601])
-  const titles = (host.callsOf('notifications.show') as { title: string }[]).map((n) => n.title)
-  assert.equal(titles.at(-1), 'Port the parser 已换到 Team b 接着跑')
-  assert.equal(limitNotes(worker).length, 1)
+  assert.equal((host.callsOf('notifications.show') as unknown[]).length, 1)
 })
 
 // The decision history (decisions.ts): what the plugin made of each stop, kept in storage.
@@ -1991,7 +2140,7 @@ test('a move is kept as one decision: the session, both accounts with their numb
   assert.deepEqual(d.account, { team: 'Team a', fiveHour: 100, sevenDay: 40 })
   assert.deepEqual(d.defaultAccount, { team: 'Team b', fiveHour: 10, sevenDay: 30 })
   assert.equal(d.model, 'claude-opus-5-5')
-  assert.equal(d.detail, 'ended pid 601, sent “Continue”; Orca resumed it as pid 4242')
+  assert.equal(d.detail, 'ended pid 601 (SIGTERM), sent “Continue”; Orca resumed it as pid 4242')
   assert.equal(typeof d.at, 'number')
 })
 
@@ -2124,6 +2273,12 @@ test('when its processes cannot be listed, that is kept', async () => {
       throw new Error('ps: Operation not permitted')
     },
     async terminate() {
+      return false
+    },
+    async kill() {
+      return false
+    },
+    async stop() {
       return false
     },
     async alive() {

@@ -24,9 +24,9 @@ export type AccountAt = { team: string; fiveHour: number | null; sevenDay: numbe
 
 /** 'stopped': the session's turn ended on an error. 'default-moved': the default account moved
  *  while the session waited for that. 'working': the session reported it is at work while the
- *  account it runs on is used up. 'background-finished': the session waited for a background
- *  command or subagent, and the check every 30 seconds found that work over. 'background-check':
- *  that check stopped waiting for it (gone, or still running after 30 minutes). 'went-on': while it
+ *  account it runs on is used up. 'background-finished': the session waited for background work,
+ *  and the check every 30 seconds found Orca no longer reporting it at work. 'background-check':
+ *  that check otherwise (moved it, dropped it, or, before 1.3.25, gave up after 30 minutes). 'went-on': while it
  *  waited, Orca reported a new turn, a turn that ended without an error, or a question for a
  *  person. 'turned-off': the person turned "Continue stuck sessions" off while it waited. */
 export type DecisionTrigger = 'stopped' | 'default-moved' | 'working' | 'background-finished' | 'background-check' | 'went-on' | 'turned-off'
@@ -48,9 +48,10 @@ export const DECISION_TRIGGERS: readonly DecisionTrigger[] = [
  *  went on in name only and keeps waiting, its process still on the used-up account). 'unchecked':
  *  not looked into, as no account is used up, so no stop can be the limit. 'error': its processes
  *  could not be listed (`reason` 'exception': something else went wrong). 'notice': it stopped at
- *  the limit and the out-of-quota notification went out. 'not-limit': it ended on an error that is
- *  not the usage limit. 'dropped': no longer waited for (`reason`: 'gone', 'expired', 'background':
- *  no longer checked every 30 seconds, as its background work still ran after 30 minutes;
+ *  the limit and the plugin did not take it in hand (`notice` says whether the out-of-quota
+ *  notification went out). 'not-limit': it ended on an error that is not the usage limit.
+ *  'dropped': no longer waited for (`reason`: 'gone', 'expired', 'background': before 1.3.25, no
+ *  longer checked every 30 seconds, as its background work still ran after 30 minutes;
  *  'continued': its process runs on an account with room; 'no-process': no process of it any more
  *  (before 1.3.21); 'not-orca': its process is not signed in to an Orca account; 'off': the switch
  *  was turned off; and, when its process was gone, why no “Continue” went to it: 'closed': Orca no
@@ -96,8 +97,10 @@ export type DecisionRecord = {
   reason?: string
   /** The plugin's own words, as its log line has them. */
   detail: string
-  /** The out-of-quota notice for the same stop: sent, or none because it was not the limit. */
-  notice?: 'sent' | 'not-limit'
+  /** The out-of-quota notice for the same stop: sent; folded into the one notification already
+   *  sent for that limit ('merged'); none as the person need not act ('none'; 1.3.25 on); or none
+   *  because it was not the limit. */
+  notice?: 'sent' | 'merged' | 'none' | 'not-limit'
   noticeWhy?: string
 }
 
@@ -235,10 +238,12 @@ export function decisionText(d: DecisionRecord): string {
       return tr('Not looked into: no account is used up', '没细查：没有哪个号用满')
     case 'error':
       return d.reason === 'exception' ? tr('Something went wrong; see the note', '出错了，见记录') : tr('Could not list its processes', '读不到它的进程')
-    case 'notice':
-      return d.account
-        ? tr(`Stopped at ${acc}’s limit; you got a notification`, `停在了 ${acc} 的上限；已发通知提醒你`)
-        : tr('Stopped at a usage limit; you got a notification', '撞上了额度上限；已发通知提醒你')
+    case 'notice': {
+      const stop = d.account ? tr(`Stopped at ${acc}’s limit`, `停在了 ${acc} 的上限`) : tr('Stopped at a usage limit', '撞上了额度上限')
+      if (d.notice === 'merged') return `${stop}${tr('; covered by the one notification about this limit', '；算在这个上限的那一条通知里，没再单独提醒')}`
+      if (d.notice === 'none') return `${stop}${tr('; no notification, nothing for you to do', '；不用你处理，没发通知')}`
+      return `${stop}${tr('; you got a notification', '；已发通知提醒你')}`
+    }
     case 'not-limit':
       return tr('Ended on an error, not the usage limit', '报错结束，不是额度上限')
     case 'dropped':
@@ -285,7 +290,7 @@ export function decisionText(d: DecisionRecord): string {
     case 'no-default':
       return tr(`Waits: the default is Claude’s own sign-in${sent}`, `先等着：默认是 Claude 自己的登录${sent}`)
     case 'background':
-      return tr('Waits: a background command or subagent still runs', '先等着：还有后台命令或子 agent 在跑')
+      return tr('Waits: something of it still runs in the background; looked at every 30 s', '先等着：它还有后台的东西在跑，每 30 秒看一次')
     case 'still-out':
       return tr(`Still waits: its process is still on ${acc}, which is used up`, `继续等：它的进程还在用满了的 ${acc} 上`)
     case 'has-room':
@@ -345,6 +350,10 @@ export function decisionDetails(d: DecisionRecord, when: (at: number) => string)
   if (d.model) rows.push({ label: tr('Model', '模型'), value: d.model })
   if (d.times && d.times > 1) rows.push({ label: tr('Repeats', '重复'), value: tr(`${d.times} times, first at ${when(d.since ?? d.at)}`, `共 ${d.times} 次，第一次 ${when(d.since ?? d.at)}`) })
   if (d.notice === 'sent' && d.result !== 'notice') rows.push({ label: tr('Notice', '提醒'), value: tr('sent', '已发') })
+  if (d.notice === 'merged') {
+    rows.push({ label: tr('Notice', '提醒'), value: tr('none of its own: one already went out about this limit', '没单独发：这个上限已经提醒过一次') })
+  }
+  if (d.notice === 'none') rows.push({ label: tr('Notice', '提醒'), value: tr(`none, nothing for you to do (${d.noticeWhy ?? ''})`, `没发，不用你处理（${d.noticeWhy ?? ''}）`) })
   if (d.notice === 'not-limit' && d.result !== 'not-limit') {
     rows.push({ label: tr('Notice', '提醒'), value: tr(`none, not the limit (${d.noticeWhy ?? ''})`, `没发，判断不是撞上限（${d.noticeWhy ?? ''}）`) })
   }

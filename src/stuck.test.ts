@@ -3,20 +3,27 @@ import { assert, test } from 'orca/testing'
 import { setLang } from './i18n'
 import { DEFAULT_RULES, type AccountUsage } from './scoring'
 import {
-  backgroundCapNotice,
+  allUsedNotice,
   chatProcessesOf,
+  classifyShell,
   configDirOf,
+  continueText,
   goneVerdict,
+  isWait,
+  limitEpisode,
   limitStop,
-  moveNotice,
+  moveFailedNotice,
   moveSession,
   orcaSessionOf,
   outOfQuota,
+  parseLsof,
   parsePs,
   processAccount,
-  resumeNotice,
+  resumeFailedNotice,
   resumeSession,
   resumeText,
+  scriptOf,
+  sessionName,
   shellsUnder,
   stillOut,
   stoppedOutcome,
@@ -25,6 +32,7 @@ import {
   wentOnVerdict,
   WAITING_KEPT,
   type ChatProcess,
+  type Shell,
   type StuckInput,
   type StuckIo,
   type Waiting
@@ -172,9 +180,74 @@ test('one try per process, none after a failed try', () => {
   assert.equal(skipOf({ gaveUp: true }), 'gave-up')
 })
 
-test('leaves a session alone while a background command or subagent of its turn still runs', () => {
-  assert.equal(skipOf({ state: 'working' }), 'background', 'Orca: the turn is done but the session is still working')
-  assert.equal(skipOf({ procs: [proc({ shells: 1 })] }), 'background', 'a Bash-tool shell still runs under it')
+/** A shell under the chat process, as procs.ts describes it. */
+function shell(kind: Shell['kind'], over: Partial<Shell> = {}): Shell {
+  const pid = over.pid ?? 610
+  return {
+    pid,
+    ppid: 601,
+    started: 'Fri Dec 4 10:05:00 2026',
+    command: `/bin/zsh -c source '${HOME_A}/shell-snapshots/snapshot-zsh-1-abc.sh' && eval 'x' < /dev/null && pwd -P >| /tmp/claude-1-cwd`,
+    kind,
+    script: kind === 'wait' ? 'sleep 300' : kind === 'monitor' ? 'gh pr checks 12 --watch' : 'npm run build',
+    output: kind === 'command' ? `/private/tmp/claude-502/-x/${SID}/tasks/b${pid}.output` : null,
+    ...over
+  }
+}
+
+test('subagents of the ended turn do not hold it back: they end with the process, as they cannot reach the model', () => {
+  const verdict = stuckVerdict(input({ state: 'working' }))
+  assert.equal(verdict.act, true, 'Orca: the turn is done but the session is still working')
+  if (verdict.act) assert.deepEqual([verdict.subagents, verdict.stop, verdict.keep], [true, [], []])
+  assert.equal(stuckVerdict(input()).act && (stuckVerdict(input()) as { subagents: boolean }).subagents, false)
+})
+
+test('subagents that may still get somewhere hold it: only Fable is used up, or usage credits can pay', () => {
+  const fableOut = row('a', { modelQuotas: [{ model: 'fable', used: 100, resetsAt: null }] })
+  const fable = proc({ model: 'claude-fable-5-2' })
+  const roomy = row('b', { modelQuotas: [{ model: 'fable', used: 5, resetsAt: null }] })
+  assert.equal(skipOf({ state: 'working', procs: [fable], rows: [fableOut, roomy] }), 'background')
+  assert.equal(skipOf({ state: 'done', procs: [fable], rows: [fableOut, roomy] }), 'act', 'nothing runs: it moves')
+  assert.equal(skipOf({ state: 'blocked' }), 'background', 'something of it asks for a person: never moved')
+  assert.equal(skipOf({ state: 'waiting' }), 'background')
+  const credits = row('a', { fiveHour: 100, credits: { usable: true, limit: null, used: 0 } } as Partial<AccountUsage>)
+  assert.equal(skipOf({ state: 'working', rows: [credits, row('b')] }), 'background')
+})
+
+test('Monitors and waits are stopped, background commands kept running; a shell it cannot tell apart holds it', () => {
+  const shells = [shell('monitor', { pid: 610 }), shell('wait', { pid: 611 }), shell('command', { pid: 612 })]
+  const verdict = stuckVerdict(input({ procs: [proc({ shells: 3, background: shells })] }))
+  assert.equal(verdict.act, true)
+  if (verdict.act) {
+    assert.deepEqual(verdict.stop.map((s) => s.pid), [610, 611])
+    assert.deepEqual(verdict.keep.map((s) => s.pid), [612])
+    assert.equal(verdict.subagents, false)
+  }
+  assert.equal(skipOf({ procs: [proc({ shells: 1 })] }), 'background', 'a Bash-tool shell nothing is known of')
+  assert.equal(skipOf({ procs: [proc({ shells: 2, background: [shell('command'), shell('unknown', { pid: 613 })] })] }), 'background')
+  const held = stuckVerdict(input({ procs: [proc({ shells: 1 })] }))
+  assert.equal(held.act ? '' : held.detail, '1 background shell(s) whose output could not be looked up, so whether they can outlive the process is not known')
+})
+
+test('a shell is told apart by its command and where its output goes', () => {
+  const zsh = (script: string) =>
+    `/bin/zsh -c source '${HOME_A}/shell-snapshots/snapshot-zsh-1-abc.sh' 2>/dev/null || true && { \\builtin unalias -- 'which'; } >/dev/null 2>&1 || true && eval '${script}' < /dev/null && pwd -P >| /tmp/claude-2b97-cwd`
+  const p = (script: string) => ({ pid: 610, ppid: 601, started: 'x', command: zsh(script) })
+  assert.equal(scriptOf(zsh('npm run build && echo done')), 'npm run build && echo done')
+  assert.equal(scriptOf(zsh(`awk '"'"'{print $2}'"'"' f`)), "awk '{print $2}' f", 'quotes inside come back')
+  assert.equal(scriptOf('/bin/zsh -c  ls'), '/bin/zsh -c ls')
+  for (const wait of ['sleep 300', 'sleep 1.5', 'sleep 20m', 'sleep 60 && echo woke', 'sleep 60; echo "check CI"']) assert.ok(isWait(wait), wait)
+  for (const work of ['sleep 60 && gh pr checks 12', 'sleep $(cat f)', 'npm test', 'sleep 60 && echo $(date)', 'sleep 5 | cat']) assert.ok(!isWait(work), work)
+  const lsof = ['p610', 'f1', 'tREG', `n/private/tmp/claude-502/-x/${SID}/tasks/b1.output`, 'p611', 'f1', 'tunix', 'n->0xcb54e4ec4dc18d72', 'p612', 'f1', 'tPIPE', 'n->0x1'].join('\n')
+  const out = parseLsof(lsof)
+  assert.deepEqual(out.get(610), { type: 'REG', name: `/private/tmp/claude-502/-x/${SID}/tasks/b1.output` })
+  assert.equal(classifyShell(p('npm run build'), out.get(610)).kind, 'command')
+  assert.equal(classifyShell(p('npm run build'), out.get(610)).output, `/private/tmp/claude-502/-x/${SID}/tasks/b1.output`)
+  assert.equal(classifyShell(p('tail -F log'), out.get(611)).kind, 'monitor')
+  assert.equal(classifyShell(p('tail -F log'), out.get(612)).kind, 'monitor')
+  assert.equal(classifyShell(p('sleep 600'), out.get(610)).kind, 'wait', 'a plain sleep is a wait wherever it writes')
+  assert.equal(classifyShell(p('npm run build'), undefined).kind, 'unknown', 'lsof could not tell')
+  assert.equal(classifyShell(p('npm run build'), { type: 'CHR', name: '/dev/ttys001' }).kind, 'unknown')
 })
 
 function skipOf(over: Partial<StuckInput>): string {
@@ -183,17 +256,28 @@ function skipOf(over: Partial<StuckInput>): string {
 }
 
 /** Processes as a fake: SIGTERM ends one at once; a message makes Orca start it again on `resumeHome`. */
-function fakeIo(options: { resumeHome?: string | null; changed?: boolean; noExit?: boolean; sendFails?: boolean } = {}) {
+function fakeIo(options: { resumeHome?: string | null; changed?: boolean; noExit?: boolean; sendFails?: boolean; shellGone?: number } = {}) {
   let running: ChatProcess[] = [proc()]
   const log: string[] = []
+  const end = (p: ChatProcess, how: string) => {
+    if (options.changed) return false
+    log.push(`${how} ${p.pid}`)
+    if (!options.noExit) running = running.filter((r) => r.pid !== p.pid)
+    return true
+  }
   const io: StuckIo = {
     async find(sessionId) {
       return running.filter((p) => p.sessionId === sessionId)
     },
     async terminate(p) {
-      if (options.changed) return false
-      log.push(`term ${p.pid}`)
-      if (!options.noExit) running = running.filter((r) => r.pid !== p.pid)
+      return end(p, 'term')
+    },
+    async kill(p) {
+      return end(p, 'kill')
+    },
+    async stop(s) {
+      if (s.pid === options.shellGone) return false
+      log.push(`stop ${s.pid}`)
       return true
     },
     async alive(p) {
@@ -217,8 +301,47 @@ const quick = { exitMs: 0, resumeMs: 0, pollMs: 0 }
 
 test('the steps: SIGTERM, wait for the exit, send “Continue”, then see it run again on the default', async () => {
   const { io, log } = fakeIo()
-  assert.deepEqual(await moveSession(io, plan, quick), { ok: true, pid: 4242 })
+  assert.deepEqual(await moveSession(io, plan, quick), { ok: true, pid: 4242, stopped: [] })
   assert.deepEqual(log, ['term 601', `send ${ORCA_ID} 继续`])
+})
+
+test('with background commands to keep: stop the Monitors and waits first, then SIGKILL, so the commands live on', async () => {
+  const { io, log } = fakeIo({ shellGone: 611 })
+  const stop = [shell('monitor', { pid: 610 }), shell('wait', { pid: 611 })]
+  const keep = [shell('command', { pid: 612 })]
+  const result = await moveSession(io, { ...plan, stop, keep, text: 'x' }, quick)
+  assert.deepEqual(result.ok && result.stopped.map((s) => s.pid), [610], 'the wait was already gone')
+  assert.deepEqual(log, ['stop 610', 'kill 601', `send ${ORCA_ID} x`], 'nothing signalled to the command')
+  const plain = fakeIo()
+  await moveSession(plain.io, { ...plan, stop, keep: [], text: 'x' }, quick)
+  assert.deepEqual(plain.log, ['stop 610', 'stop 611', 'term 601', `send ${ORCA_ID} x`], 'nothing to keep: SIGTERM, as before')
+})
+
+test('the continue message says what still runs (pid, output file, how to check) and what to start again', () => {
+  assert.equal(continueText({ keep: [], stopped: [], subagents: false }), '继续')
+  const text = continueText({ keep: [shell('command', { pid: 612 })], stopped: [shell('monitor'), shell('wait')], subagents: true })
+  assert.equal(
+    text,
+    [
+      '继续。',
+      '你停在了额度上限，插件结束了旧进程，在另一个账号上把你接了起来。',
+      '下面这些后台命令没有停，还在跑，但跑完不会再通知你（用 `kill -0 <pid>` 看是否还在跑，用 `tail` 看输出）：',
+      `- pid 612: npm run build → /private/tmp/claude-502/-x/${SID}/tasks/b612.output`,
+      '下面这些后台任务已经停掉，还需要的话请重新启动：',
+      '- Monitor: gh pr checks 12 --watch',
+      '- sleep 300',
+      '- 当时还在跑的子 agent（如果有）'
+    ].join('\n')
+  )
+  const long = continueText({ keep: [], stopped: [shell('monitor', { script: 'x'.repeat(300) })], subagents: false })
+  assert.ok(long.includes(`- Monitor: ${'x'.repeat(119)}…`))
+  setLang('en')
+  try {
+    assert.equal(continueText({ keep: [], stopped: [], subagents: false }), 'Continue')
+    assert.match(continueText({ keep: [], stopped: [], subagents: true }), /^Continue\.\n.*\nThese background tasks were stopped; start them again if you still need them:\n- subagents still running then, if any$/)
+  } finally {
+    setLang('zh')
+  }
 })
 
 test('the steps stop, without a message, when the process changed or does not exit', async () => {
@@ -240,14 +363,35 @@ test('the steps report a message that could not be sent, no restart, or a restar
   assert.equal(wrong.ok ? null : wrong.step, 'wrong-account')
 })
 
-test('the notices say where the chat went, or what went wrong and what to do', () => {
-  assert.deepEqual(moveNotice({ ok: true, pid: 1 }, { title: 'Port the parser', from: 'Claude Team A', to: 'Claude Team B' }), {
-    title: 'Port the parser 已换到 Team B 接着跑',
-    body: '它停在了 Team A 的额度上限；插件已把它换到 Team B，并替你发了「继续」。'
-  })
-  const failed = moveNotice({ ok: false, step: 'resume', detail: '' }, { title: 'Port the parser', from: 'Team A', to: 'Team B' })
+test('only a move that did not work gets a notice, saying what to do; it ends with the one-per-limit line', () => {
+  const failed = moveFailedNotice({ ok: false, step: 'resume', detail: '', stopped: [] }, { title: 'Port the parser', from: 'Team A', to: 'Claude Team B' })
   assert.equal(failed.title, '没能把 Port the parser 换到 Team B')
   assert.match(failed.body, /Orca 没有把它接起来。插件不会再为它重试/)
+  assert.match(failed.body, /。同一个上限下再停下的会话会记在面板里（设置 → 停在上限的会话），不再另发通知。$/)
+  const all = allUsedNotice({ from: 'Claude Team A', reason: '5h 已用 96%' })
+  assert.equal(all.title, 'Claude 所有账号额度都满了')
+  assert.match(all.body, /^Team A 5h 已用 96%，其余账号也都没有余量。/)
+})
+
+test('the stops at one limit share one episode: the account and the reset of the window it used up', () => {
+  const at = new Date(2026, 11, 8, 18, 0).getTime()
+  const five = limitEpisode(row('a', { fiveHour: 100, fiveHourResetsAt: at }), NOW)
+  assert.equal(five, limitEpisode(row('a', { fiveHour: 100, fiveHourResetsAt: at + 1_500 }), NOW), 'a read a moment off is the same window')
+  assert.notEqual(five, limitEpisode(row('a', { fiveHour: 100, fiveHourResetsAt: at + 5 * H }), NOW), 'the next window is another')
+  assert.notEqual(limitEpisode(row('a', { fiveHour: 40, sevenDay: 100, sevenDayResetsAt: at + 3 * H }), NOW), five, 'the 7-day window')
+  assert.notEqual(limitEpisode(row('a', { modelQuotas: [{ model: 'fable', used: 100, resetsAt: at + 2 * H }] }), NOW), five, 'the Fable window')
+  assert.equal(limitEpisode(row('a', { fiveHour: 100 }), NOW), limitEpisode(row('a', { fiveHour: 100 }), NOW + 60_000), 'no reset known: a 5-hour bucket')
+  assert.notEqual(limitEpisode(row('a', { fiveHour: 100, fiveHourResetsAt: at }), NOW), limitEpisode(row('b', { fiveHour: 100, fiveHourResetsAt: at }), NOW))
+  assert.match(limitEpisode(null, NOW), /^none:/)
+})
+
+test('a session is named by its title, else Orca’s (chat or task), else its workspace folder', () => {
+  assert.equal(sessionName(' Port the parser ', undefined, null), 'Port the parser')
+  assert.equal(sessionName(undefined, { title: 'Round 2: new parser', task: { title: 'x' } }, null), 'Round 2: new parser')
+  assert.equal(sessionName('', { title: null, task: { title: 'Port the parser' } }, null), 'Port the parser')
+  assert.equal(sessionName(undefined, undefined, 'e0f1a::/Users/x/orca/workspaces/proj/web'), 'Claude 会话 · web')
+  assert.equal(sessionName(undefined, { title: '  ' }, 'folder:6473d9cd'), 'Claude 会话')
+  assert.equal(sessionName('y'.repeat(80), undefined, null), `${'y'.repeat(59)}…`)
 })
 
 test('the account of a session is that of its Orca chat processes, when they agree on an Orca account', () => {
@@ -292,24 +436,6 @@ test('Claude in a terminal stopped at the limit only when its terminal shows the
   })
 })
 
-test('giving up on background work: the notice names both accounts when known, and says nothing was ended', () => {
-  assert.deepEqual(backgroundCapNotice({ title: 'Port the parser', from: 'Claude Team a', to: 'Claude Team b', minutes: 30 }), {
-    title: 'Port the parser 还停在 Team a',
-    body: '它停在了 Team a 的额度上限，后台命令或子 agent 已经又跑了 30 分钟。插件没有结束任何东西，也不再每 30 秒看一次它；默认号换了时还会再看。等后台跑完，请在聊天底部「已达上限」那一栏点 ⇆「切换账号」，选 Team b。'
-  })
-  const unknown = backgroundCapNotice({ title: 'Port the parser', from: null, to: null, minutes: 31 })
-  assert.equal(unknown.title, 'Port the parser 还在等后台跑完')
-  assert.match(unknown.body, /^它停在了所在账号的额度上限，.*点 ⇆「切换账号」。$/)
-  setLang('en')
-  try {
-    const en = backgroundCapNotice({ title: 'Port the parser', from: 'Team a', to: 'Team b', minutes: 30 })
-    assert.equal(en.title, 'Port the parser still waits on Team a')
-    assert.match(en.body, /has run for 30 minutes since\. The plugin ended nothing .* and pick Team b\.$/)
-  } finally {
-    setLang('zh')
-  }
-})
-
 // A session left waiting that Orca reports going on: its process decides whether it still waits.
 
 const HOMES = new Map([
@@ -317,6 +443,7 @@ const HOMES = new Map([
   [HOME_B, 'b']
 ])
 const NOW = new Date(2026, 11, 6, 11, 37, 20).getTime()
+const H = 3_600_000
 
 test('a status that it went on keeps it waiting while its process is still on the used-up account', () => {
   // 1.3.19: a subagent's report ended a turn at once (no request), and Orca reported it ended well.
@@ -368,10 +495,11 @@ test('the stored waiting sessions are kept only where each still looks like one'
     state: 'working',
     at: NOW,
     skip: 'background',
-    bgSince: NOW,
-    bgCapped: true
+    bgSince: NOW
   }
   assert.deepEqual(storedWaiting([ok]), [ok])
+  // 1.3.24 kept whether the 30-second check gave up on it; that is dropped, and it is checked again.
+  assert.deepEqual(storedWaiting([{ ...ok, bgCapped: true }]), [ok])
   assert.deepEqual(storedWaiting([{ ...ok, bgSince: 'x', bgCapped: 'yes', extra: 1 }]), [
     { sessionId: SID, orcaSessionId: ORCA_ID, workspaceId: 'w1', title: 'Port the parser', lead: 'done', outcome: 'failure', state: 'working', at: NOW, skip: 'background' }
   ])
@@ -479,6 +607,14 @@ test('“Continue” to a gone session: sent, then seen on the default, or what 
         log.push(`term ${p.pid}`)
         return true
       },
+      async kill(p) {
+        log.push(`kill ${p.pid}`)
+        return true
+      },
+      async stop(s) {
+        log.push(`stop ${s.pid}`)
+        return true
+      },
       async alive() {
         return false
       },
@@ -506,19 +642,18 @@ test('“Continue” to a gone session: sent, then seen on the default, or what 
   assert.deepEqual(wrong, { ok: false, step: 'wrong-account', detail: `Orca started it again on ${HOME_A}` })
 })
 
-test('the notices after “Continue” to a gone session', () => {
+test('the message and the failure notice after “Continue” to a gone session', () => {
   assert.equal(resumeText(), '继续。你之前的进程已经结束，在后台跑的命令或子 agent 也随之停了；还需要的话请重新启动。')
-  assert.deepEqual(resumeNotice({ ok: true, pid: 1 }, { title: 'Port the parser', from: 'Claude Team A', to: 'Claude Team B' }), {
-    title: 'Port the parser 已换到 Team B 接着跑',
-    body: '它停在了 Team A 的额度上限，后来它的进程结束了。插件替你发了「继续」，Orca 已在 Team B 上把它接起来；它之前在后台跑的东西随旧进程停了。'
-  })
-  const failed = resumeNotice({ ok: false, step: 'resume', detail: '' }, { title: 'Port the parser', from: null, to: 'Team B' })
+  const failed = resumeFailedNotice({ ok: false, step: 'resume', detail: '' }, { title: 'Port the parser', from: null, to: 'Team B' })
   assert.equal(failed.title, '没能让 Port the parser 在 Team B 接着跑')
-  assert.equal(failed.body, '它停在了所在账号的额度上限，后来它的进程结束了；发了「继续」，但 Orca 没有把它接起来。插件不会再为它重试：请打开这个会话发一条消息。')
+  assert.equal(
+    failed.body,
+    '它停在了所在账号的额度上限，后来它的进程结束了；发了「继续」，但 Orca 没有把它接起来。插件不会再为它重试：请打开这个会话发一条消息。同一个上限下再停下的会话会记在面板里（设置 → 停在上限的会话），不再另发通知。'
+  )
   setLang('en')
   try {
     assert.equal(resumeText(), 'Continue. Your previous process has ended, and the background commands or subagents it ran ended with it; start them again if you still need them.')
-    assert.equal(resumeNotice({ ok: false, step: 'wrong-account', detail: '' }, { title: 'Port the parser', from: 'Team A', to: 'Team B' }).title, 'Could not continue Port the parser on Team B')
+    assert.equal(resumeFailedNotice({ ok: false, step: 'wrong-account', detail: '' }, { title: 'Port the parser', from: 'Team A', to: 'Team B' }).title, 'Could not continue Port the parser on Team B')
   } finally {
     setLang('zh')
   }

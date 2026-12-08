@@ -521,12 +521,15 @@ test('settings page: the switch mode is one radio group, one line per mode with 
   assert.equal((three.match(/class="rad on"/g) ?? []).length, 1)
 })
 
-test('settings page: the switches write their settings; the stuck-session switch keeps its 1.3.13 wording', () => {
+test('settings page: the switches write their settings; the stuck-session switch says what happens to background work', () => {
   const html = renderSettings({ autoSelect: false })
   assert.match(html, /<b>自动换号<\/b><span class="d">总开关；关掉后只给建议，不会自己换<\/span><\/span><button class="tgb" data-action="setting" data-key="autoSwitch" data-value="false" role="switch" aria-checked="true"/)
   assert.match(html, /data-key="autoFailover" data-value="false" role="switch" aria-checked="true"/)
   assert.match(html, /data-key="autoSelect" data-value="true" role="switch" aria-checked="false"/)
-  assert.match(html, /<b>停在上限的会话换到新默认号接着跑<\/b><span class="d">会结束停在上限的会话进程，并替你发「继续」。靠的是 Orca 的内部行为，Orca 升级后可能失效；会话里没跑完的后台命令会丢，派 worker 的 bot 会收到一条「worker 退出」提醒。<\/span>/)
+  assert.match(
+    html,
+    /<b>停在上限的会话换到新默认号接着跑<\/b><span class="d">会结束停在上限的会话进程，并替你发「继续」。后台命令不停，会告诉它输出在哪；Monitor、等待和子 agent 会停掉，并提醒它需要的话重新启动。靠的是 Orca 的内部行为，Orca 升级后可能失效；派 worker 的 bot 会收到一条「worker 退出」提醒。<\/span>/
+  )
   assert.match(html, /data-action="continue-stuck" data-on="true" role="switch" aria-checked="false"/)
   assert.match(renderSettings({}, 'fable-opus-paid', true), /data-action="continue-stuck" data-on="false" role="switch" aria-checked="true"/)
   setLang('en')
