@@ -522,8 +522,9 @@ export function wentOnVerdict(input: {
 /** How long a session's name may be in logs, the history and notices. */
 const NAME_MAX = 60
 
-/** A name for a session: its own title, else Orca's (the chat's, or its task's), else its
- *  workspace's folder after "Claude session". */
+/** A name for a session: its own title, else Orca's (its terminal's, or its task's), else its
+ *  workspace's folder after "Claude session". Orca's listing gives a chat no title of its own: a
+ *  bot chat's comes from `orca bot chats` (botChatName), passed in as `own`. */
 export function sessionName(own: string | undefined, listed: { title: string | null; task?: { title: string } | null } | undefined, workspaceId: string | null): string {
   const clip = (text: string) => {
     const line = text.replace(/\s+/g, ' ').trim()
@@ -534,6 +535,47 @@ export function sessionName(own: string | undefined, listed: { title: string | n
   const path = workspaceId?.split('::').pop() ?? ''
   const folder = path.startsWith('/') ? path.replace(/\/+$/, '').split('/').pop() : ''
   return folder ? `${tr('Claude session', 'Claude 会话')} · ${clip(folder)}` : tr('Claude session', 'Claude 会话')
+}
+
+/** Whether `name` is the fallback sessionName gives a session it found no title for ("Claude
+ *  session", alone or after its folder), in either language. */
+export function isFallbackName(name: string): boolean {
+  return ['Claude session', 'Claude 会话'].some((plain) => name === plain || name.startsWith(`${plain} · `))
+}
+
+/** A bot's chat as `orca bot chats` lists it: its id (the chat's Orca session id), its title (null
+ *  while it has none), its bot, and whether it is the bot's Home chat. */
+export type BotChat = { id: string; title: string | null; bot: string; home: boolean }
+
+/** The bots in `orca bot list --json`'s result, by name. */
+export function botNamesOf(result: unknown): string[] {
+  const bots = (result as { bots?: unknown } | null)?.bots
+  if (!Array.isArray(bots)) return []
+  return bots.map((b) => (b as { name?: unknown } | null)?.name).filter((name): name is string => typeof name === 'string' && name.trim() !== '')
+}
+
+/** The chats in `orca bot chats --bot <bot> --json`'s result; only the id, title and Home mark are
+ *  kept (what it was last asked and said is not). Anything that does not look like a chat is left out. */
+export function botChatsOf(bot: string, result: unknown): BotChat[] {
+  const chats = (result as { chats?: unknown } | null)?.chats
+  if (!Array.isArray(chats)) return []
+  const out: BotChat[] = []
+  for (const c of chats) {
+    const chat = c as { id?: unknown; title?: unknown; home?: unknown } | null
+    if (!chat || typeof chat.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(chat.id)) continue
+    const title = typeof chat.title === 'string' && chat.title.trim() ? chat.title : null
+    out.push({ id: chat.id.toLowerCase(), title, bot, home: chat.home === true })
+  }
+  return out
+}
+
+/** What a bot chat is called: its title in Orca. Orca names a Home chat with no title of its own
+ *  "Home", the same for every bot, so that one goes by its bot ("Helper · Home"). Null for any other
+ *  chat with no title yet (sessionName's fallback then names it). */
+export function botChatName(chat: BotChat): string | null {
+  const title = chat.title?.trim() || null
+  if (chat.home && (!title || title === 'Home')) return `${chat.bot} · Home`
+  return title
 }
 
 /** Mainagent outcomes that mean its turn was stopped, by a person or by Orca, not that it ended. */

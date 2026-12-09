@@ -4,11 +4,15 @@ import { setLang } from './i18n'
 import { DEFAULT_RULES, type AccountUsage } from './scoring'
 import {
   allUsedNotice,
+  botChatName,
+  botChatsOf,
+  botNamesOf,
   chatProcessesOf,
   classifyShell,
   configDirOf,
   continueText,
   goneVerdict,
+  isFallbackName,
   isWait,
   limitEpisode,
   limitStop,
@@ -392,6 +396,57 @@ test('a session is named by its title, else Orca’s (chat or task), else its wo
   assert.equal(sessionName(undefined, undefined, 'e0f1a::/Users/x/orca/workspaces/proj/web'), 'Claude 会话 · web')
   assert.equal(sessionName(undefined, { title: '  ' }, 'folder:6473d9cd'), 'Claude 会话')
   assert.equal(sessionName('y'.repeat(80), undefined, null), `${'y'.repeat(59)}…`)
+})
+
+test('the fallback name is told apart from a title, in either language, with or without its folder', () => {
+  assert.equal(isFallbackName('Claude 会话'), true)
+  assert.equal(isFallbackName('Claude session'), true)
+  assert.equal(isFallbackName('Claude 会话 · web'), true)
+  assert.equal(isFallbackName('Claude session · web'), true)
+  assert.equal(isFallbackName('Claude sessions to review'), false)
+  assert.equal(isFallbackName('Port the parser'), false)
+})
+
+// `orca bot list --json` and `orca bot chats --bot <name> --all --json`, as Orca 1.4.287 answers (result only).
+const BOT_LIST = {
+  bots: [
+    { id: 'b1', name: 'Helper', agent: 'claude', paused: false, linked: [], specialty: 'x', chats: { count: 3, home: true } },
+    { id: 'b2', name: '助手', agent: 'claude', paused: false, linked: [], specialty: 'y', chats: { count: 1, home: true } }
+  ],
+  unreachable: []
+}
+const HELPER_CHATS = {
+  bot: 'Helper',
+  chats: [
+    { id: 'A1B2C3D4-0E20-4E61-80E7-1234567890AB', title: 'Home', lastActivityAt: 3, lastAsked: 'asked', lastSaid: 'said', home: true, self: false, closed: false },
+    { id: 'c0ffee00-1111-4222-8333-444455556666', title: 'New model page: write-up', lastActivityAt: 2, lastAsked: 'a', lastSaid: 's', home: false, closed: false },
+    { id: 'deadbeef-7777-4888-9999-aaaabbbbcccc', title: null, lastActivityAt: 1, home: false, closed: true },
+    { id: 'not-a-chat-id', title: 'x' },
+    null
+  ]
+}
+
+test('bots and their chats are read from the CLI as given: id, title, Home; what was asked and said is dropped', () => {
+  assert.deepEqual(botNamesOf(BOT_LIST), ['Helper', '助手'])
+  assert.deepEqual(botNamesOf({ bots: [{ name: '' }, { id: 'x' }, null] }), [])
+  assert.deepEqual(botNamesOf(null), [])
+  assert.deepEqual(botChatsOf('Helper', HELPER_CHATS), [
+    { id: 'a1b2c3d4-0e20-4e61-80e7-1234567890ab', title: 'Home', bot: 'Helper', home: true },
+    { id: 'c0ffee00-1111-4222-8333-444455556666', title: 'New model page: write-up', bot: 'Helper', home: false },
+    { id: 'deadbeef-7777-4888-9999-aaaabbbbcccc', title: null, bot: 'Helper', home: false }
+  ])
+  assert.deepEqual(botChatsOf('Helper', { chats: 'x' }), [])
+  assert.deepEqual(botChatsOf('Helper', undefined), [])
+})
+
+test('a bot chat goes by its title; the Home chat Orca calls “Home” by its bot; an untitled chat has no name of its own', () => {
+  const [home, titled, untitled] = botChatsOf('Helper', HELPER_CHATS)
+  assert.equal(botChatName(titled), 'New model page: write-up')
+  assert.equal(botChatName(home), 'Helper · Home')
+  assert.equal(botChatName({ ...home, title: null }), 'Helper · Home')
+  assert.equal(botChatName({ ...home, title: 'Weekly review' }), 'Weekly review', 'a Home chat with a title of its own')
+  assert.equal(botChatName(untitled), null)
+  assert.equal(botChatName({ ...titled, title: '   ' }), null)
 })
 
 test('the account of a session is that of its Orca chat processes, when they agree on an Orca account', () => {

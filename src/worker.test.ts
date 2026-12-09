@@ -4,7 +4,7 @@ import type { Backend } from './backend'
 import type { DecisionRecord } from './decisions'
 import type { SwitchRecord } from './quiet'
 import type { AccountUsage } from './scoring'
-import type { ChatProcess, Shell, StuckIo } from './stuck'
+import type { BotChat, ChatProcess, Shell, StuckIo } from './stuck'
 import type { UpdateIo } from './update'
 import * as main from './worker'
 import { setLang } from './i18n'
@@ -2391,4 +2391,134 @@ test('an upgrade keeps the stuck-session switch on, the switch and renewal histo
     ['old', 'not-limit'],
     [STUCK_SID, 'moved']
   ])
+})
+
+// Bot chats. Orca's `agents.list` gives a chat no title (only a terminal's, or a worker's task), and
+// its status none either; a bot's chats have theirs in `orca bot chats`, which the backend reads.
+
+const BOT_CHAT = 'New model page: write-up'
+const OTHER_ORCA = '7c4e2a90-1d3b-4c5e-8f6a-0b1c2d3e4f50'
+
+/** A bot's chat as `agents.list` lists it: no terminal, no title, no task. */
+const botListed = (state: 'done' | 'working') => ({
+  'agents.list': { agents: [{ terminalId: null, title: null, agent: 'claude', state, stateStartedAt: 1, sessionId: STUCK_SID, task: null }] }
+})
+
+/** A bot chat's stop as Orca reports it: a chat's status carries no title. */
+function botStopped() {
+  const { title: _title, ...rest } = stopped()
+  return rest
+}
+
+/** The bots' chats the fake CLI lists (or why it fails), and how often they were read. */
+function fakeBotChats(chats: BotChat[] | Error) {
+  const backend = (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend!
+  const calls = { reads: 0 }
+  backend.botChats = async () => {
+    calls.reads++
+    if (chats instanceof Error) throw chats
+    return chats
+  }
+  return calls
+}
+
+const helperChat = (over: Partial<BotChat> = {}): BotChat => ({ id: STUCK_ORCA, title: BOT_CHAT, bot: 'Helper', home: false, ...over })
+
+test('a bot chat stuck at the limit is moved under its title in Orca: the log, the switch history and the decision', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  const chats = fakeBotChats([helperChat(), helperChat({ id: OTHER_ORCA, title: 'Another chat' })])
+  const host = seenHost({ storage: { continueStuck: true }, results: botListed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', botStopped())
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
+  assert.deepEqual(decisionsOf(worker).map((d) => [d.title, d.worker, d.result]), [[BOT_CHAT, false, 'moved']])
+  assert.equal(switchHistory(worker).at(-1)?.reason, `${BOT_CHAT}: resumed`)
+  assert.ok(worker.logs.includes(`continue: ${BOT_CHAT}: ending pid 601 on Team a (claude-opus-5-5) with SIGTERM, to resume it on Team b (it stopped)`))
+  assert.ok(!worker.logs.some((l) => l.includes('Claude 会话')))
+  assert.equal(chats.reads, 1, 'one read names the stop, its move and its decision')
+  assert.deepEqual(host.callsOf('notifications.show'), [], 'moving it still notifies nobody')
+})
+
+test('a bot’s Home chat that Orca calls “Home” goes by its bot', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/a')
+  fakeBotChats([helperChat({ title: 'Home', home: true })])
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: botListed('done') }) })
+  await worker.emit('agent.status.changed', botStopped())
+  assert.deepEqual(decisionsOf(worker).map((d) => d.title), ['Helper · Home'])
+  assert.equal(switchHistory(worker).at(-1)?.reason, 'Helper · Home: resumed')
+})
+
+test('a chat with no title in Orca, or one no bot has, keeps the fallback name', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/a')
+  fakeBotChats([helperChat({ title: null })])
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: botListed('done') }) })
+  await worker.emit('agent.status.changed', botStopped())
+  assert.deepEqual(decisionsOf(worker).map((d) => d.title), ['Claude 会话'])
+  await worker.deactivate()
+
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/a')
+  fakeBotChats([helperChat({ id: OTHER_ORCA })])
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: botListed('done') }) })
+  await worker.emit('agent.status.changed', { ...botStopped(), workspaceId: 'e0f1a::/Users/x/orca/workspaces/proj/web' })
+  assert.deepEqual(decisionsOf(worker).map((d) => d.title), ['Claude 会话 · web'])
+})
+
+test('when the bot chats cannot be read, the fallback name is used, that is logged, and they are read again a minute later', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  const chats = fakeBotChats(new Error('orca bot list failed'))
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: botListed('done') }) })
+  const w = worker
+  await w.emit('agent.status.changed', botStopped())
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']], 'the move does not depend on the name')
+  assert.equal(switchHistory(w).at(-1)?.reason, 'Claude 会话: resumed')
+  assert.ok(w.logs.includes('bot chat titles: cannot read them (orca bot list failed)'))
+  assert.equal(chats.reads, 1, 'not asked again for the same stop')
+  await later(61_000, () => w.emit('agent.status.changed', botStopped()))
+  assert.equal(chats.reads, 2)
+})
+
+test('a worker and Claude in a terminal are named without reading any bot chats', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  fakeProcesses('/h/a')
+  const chats = fakeBotChats([helperChat()])
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  await worker.emit('agent.status.changed', botStopped())
+  assert.deepEqual(decisionsOf(worker).map((d) => [d.title, d.worker]), [['Port the parser', true]])
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'w1',
+    paneKey: 'tab-1:0',
+    terminalId: 't1',
+    title: 'Build',
+    state: 'done',
+    receivedAt: 1,
+    mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: 1 }
+  })
+  assert.equal(chats.reads, 0)
+})
+
+test('a bot chat kept waiting by 1.3.25 as “Claude 会话” is renamed at start, and moved under its title when the default moves', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'a')
+  const procs = fakeProcesses('/h/a')
+  fakeBotChats([helperChat()])
+  const old = { sessionId: STUCK_SID, orcaSessionId: STUCK_ORCA, workspaceId: 'w1', title: 'Claude 会话', lead: 'done', outcome: 'failure', state: 'done', at: Date.now(), skip: 'same-account', worker: false, fromId: 'a' }
+  const host = seenHost({ settings: { autoFailover: false, autoSelect: false }, storage: { continueStuck: true, waiting: [old] }, results: botListed('done') })
+  worker = await mountWorker(main, { host })
+  await worker.request('usage.get')
+  await settle()
+  assert.deepEqual((host.data().storage.waiting as { title: string }[]).map((s) => s.title), [BOT_CHAT])
+  await worker.request('account.select', { id: 'b' })
+  await settle()
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
+  assert.equal(switchHistory(worker).at(-1)?.reason, `${BOT_CHAT}: resumed`)
+  // The startup refresh looked at it once more (still on the default then): named too.
+  assert.deepEqual(decisionsOf(worker).map((d) => [d.title, d.result]), [
+    [BOT_CHAT, 'skipped'],
+    [BOT_CHAT, 'moved']
+  ])
+  assert.ok(!worker.logs.some((l) => l.includes('Claude 会话')))
 })

@@ -66,9 +66,11 @@ import {
 } from './scoring'
 import {
   allUsedNotice,
+  botChatName,
   continueText,
   goneEarly,
   goneVerdict,
+  isFallbackName,
   limitEpisode,
   limitStop,
   moveFailedNotice,
@@ -89,6 +91,7 @@ import {
   wentOnVerdict,
   WAITING_KEPT,
   type AgentState,
+  type BotChat,
   type ChatProcess,
   type GoneListing,
   type GoneVerdict,
@@ -168,6 +171,9 @@ const BACKGROUND_CHECK_MS = 30_000
 const GONE_SETTLE_MS = 15_000
 /** How the decision history marks “Continue” sent to a session whose process was gone. */
 const GONE_PREFIX = 'its process was gone; '
+/** Bot chats' titles (`orca bot chats`) are read again after this long: several sessions stopping
+ *  at one limit are named with one read, and a chat renamed since is named anew after it. */
+const BOT_CHATS_MS = 60_000
 type WelcomeState = 'pending' | 'again' | 'done'
 /** Re-check the current account at most this often when an agent stops for a person. */
 const LIMIT_CHECK_MS = 2 * 60_000
@@ -225,7 +231,13 @@ type DecisionPart = Pick<DecisionRecord, 'result' | 'detail'> &
   Partial<Pick<DecisionRecord, 'reason' | 'account' | 'defaultAccount' | 'model' | 'notice' | 'noticeWhy'>>
 
 /** The session a decision is about, as its status named it. */
-type DecisionSubject = { sessionId?: string; terminalId?: string; paneKey: string; workspaceId: string | null; title?: string }
+type DecisionSubject = { sessionId?: string; terminalId?: string; paneKey: string; orcaSessionId?: string | null; workspaceId: string | null; title?: string }
+
+/** A session to name: as its status reported it, or as it was kept while it waited. */
+type NameSubject = { workspaceId: string | null; terminalId?: string; sessionId?: string; paneKey?: string; orcaSessionId?: string | null; title?: string }
+
+/** A session as Orca's `agents.list` gives it, for its name. */
+type ListedName = { title: string | null; task?: { title: string } | null }
 
 /** What considering a session came to: whether "Continue stuck sessions" took it in hand (its own
  *  notice then stands for the out-of-quota one), and what it decided, for the history. */
@@ -328,6 +340,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   let decisions: DecisionRecord[] = []
   /** When each session at work was last checked for running on a used-up account. */
   const workingCheckedAt = new Map<string, number>()
+  /** Every bot's chats by Orca session id, as last read with `orca bot chats`, and when. */
+  let botChats: { at: number; byId: Map<string, BotChat> } | null = null
+  /** The read under way, so that several names asked for at once read once. */
+  let botChatsReading: Promise<void> | null = null
   /** The account each session was last moved to, and when (to tell a report of the same stop). */
   const movedTo = new Map<string, { id: string; at: number }>()
   /** New releases and Update (update.ts): what was found and done, kept in storage, and this copy
@@ -941,10 +957,44 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  /** The session's name (sessionName): its own title, Orca's, or its workspace's folder. */
-  async function nameOf(payload: { workspaceId: string | null; terminalId?: string; sessionId?: string; title?: string }): Promise<string> {
-    if (payload.title?.trim()) return sessionName(payload.title, undefined, payload.workspaceId)
-    return sessionName(undefined, await listedEntry(payload), payload.workspaceId)
+  /** The session's name (sessionName): its own title (a terminal's, as its status gave it), Orca's
+   *  listing of it (a terminal's title, a worker's task), a bot chat's title (`orca bot chats`), or
+   *  its workspace's folder. A name kept as the fallback (a session waiting since 1.3.25 or before)
+   *  is looked up again. `listed`: its listing when already asked for (null: not listed). */
+  async function nameOf(subject: NameSubject, listed?: ListedName | null): Promise<string> {
+    const own = subject.title?.trim()
+    if (own && !isFallbackName(own)) return sessionName(own, undefined, subject.workspaceId)
+    const entry = listed === undefined ? await listedEntry(subject) : (listed ?? undefined)
+    if (entry?.title?.trim() || entry?.task?.title?.trim()) return sessionName(undefined, entry, subject.workspaceId)
+    // Orca lists a chat with no title of its own; only a bot's chats have one the CLI gives.
+    const orcaId = subject.terminalId ? null : (subject.orcaSessionId ?? orcaSessionOf(subject.paneKey ?? ''))
+    const chat = orcaId ? await botChatOf(orcaId) : null
+    const name = chat ? botChatName(chat) : null
+    return sessionName(name ?? own, entry, subject.workspaceId)
+  }
+
+  /** The bot chat with Orca session id `orcaSessionId`; null when no bot has it (any chat that is
+   *  not a bot's) or the chats could not be read. Read with `orca bot chats`, at most once every
+   *  BOT_CHATS_MS: names are asked for in bursts (several sessions stop at one limit). */
+  async function botChatOf(orcaSessionId: string): Promise<BotChat | null> {
+    const source = backend()
+    if (!source.botChats) return null
+    if (!botChats || Date.now() - botChats.at >= BOT_CHATS_MS) {
+      botChatsReading ??= (async () => {
+        try {
+          const list = await source.botChats!()
+          botChats = { at: Date.now(), byId: new Map(list.map((chat) => [chat.id, chat])) }
+        } catch (error) {
+          // Not asked again until BOT_CHATS_MS have passed; those sessions keep the fallback name.
+          botChats = { at: Date.now(), byId: new Map() }
+          orca.log(`bot chat titles: cannot read them (${error instanceof Error ? error.message : String(error)})`)
+        } finally {
+          botChatsReading = null
+        }
+      })()
+      await botChatsReading
+    }
+    return botChats?.byId.get(orcaSessionId.toLowerCase()) ?? null
   }
 
   async function terminalLimited(terminalId: string): Promise<boolean> {
@@ -1213,7 +1263,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!continueOn || stuck.size === 0) return
     const now = Date.now()
     for (const [sessionId, session] of [...stuck]) {
-      const subject = { sessionId, paneKey: '', workspaceId: session.workspaceId, title: session.title }
+      const subject = { sessionId, paneKey: '', orcaSessionId: session.orcaSessionId, workspaceId: session.workspaceId, title: session.title }
       if (now - session.at > STUCK_KEPT_MS) {
         forget(sessionId)
         await recordDecision(subject, 'default-moved', { result: 'dropped', reason: 'expired', detail: 'waited 6 hours for the default to move; no longer looked at' })
@@ -1274,7 +1324,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function wentOnNow(sessionId: string): Promise<void> {
     const session = stuck.get(sessionId)
     if (!continueOn || !session) return
-    const subject = { sessionId, paneKey: '', workspaceId: session.workspaceId, title: session.title }
+    const subject = { sessionId, paneKey: '', orcaSessionId: session.orcaSessionId, workspaceId: session.workspaceId, title: session.title }
     await knowHomes()
     // An account list that could not be read leaves every process unmatched: it keeps waiting.
     if (!homesListed) return
@@ -1329,6 +1379,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Leaves the session waiting as `entry`, kept in storage. */
   function wait(sessionId: string, entry: Waiting): void {
+    // A name found since (renameWaiting) outlives a copy of the session made before it.
+    const was = stuck.get(sessionId)
+    if (was && isFallbackName(entry.title) && !isFallbackName(was.title)) entry = { ...entry, title: was.title }
     stuck.set(sessionId, entry)
     saveWaiting()
     armRecheck()
@@ -1338,6 +1391,24 @@ export default function activate(orca: OrcaWorkerApi): void {
   function forget(sessionId: string): void {
     if (stuck.delete(sessionId)) saveWaiting()
     armRecheck()
+  }
+
+  /** Sessions kept waiting by 1.3.25 or before may carry the fallback name ("Claude session"), as
+   *  a bot chat always did: each gets its name looked up once at start, so the log, the switch
+   *  history and the decisions name it from then on. Renamed in place: a check under way on it
+   *  still finds the same entry. */
+  async function renameWaiting(): Promise<void> {
+    let renamed = false
+    for (const session of [...stuck.values()]) {
+      if (!isFallbackName(session.title)) continue
+      const title = await nameOf(session)
+      // The entry as it is now: a check may have kept it anew meanwhile.
+      const now = stuck.get(session.sessionId)
+      if (!now || !isFallbackName(now.title) || isFallbackName(title)) continue
+      now.title = title
+      renamed = true
+    }
+    if (renamed) saveWaiting()
   }
 
   /** Keeps the waiting sessions in storage, one write after another, so the last one wins. */
@@ -1385,7 +1456,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       for (const sessionId of [...stuck.keys()]) {
         const session = stuck.get(sessionId)
         if (!session || session.skip !== 'background') continue
-        const subject = { sessionId, paneKey: '', workspaceId: session.workspaceId, title: session.title }
+        const subject = { sessionId, paneKey: '', orcaSessionId: session.orcaSessionId, workspaceId: session.workspaceId, title: session.title }
         if (Date.now() - session.at > STUCK_KEPT_MS) {
           forget(sessionId)
           await recordDecision(subject, 'background-check', { result: 'dropped', reason: 'expired', detail: 'waited 6 hours for its background work; no longer looked at' })
@@ -1533,7 +1604,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  is a worker, as Orca lists it. A session Orca lists as another agent (Codex, …) is not kept. */
   async function recordDecision(subject: DecisionSubject, trigger: DecisionTrigger, part: DecisionPart): Promise<void> {
     let worker: boolean | null = null
-    let listed: { title: string | null; task?: { title: string } | null } | undefined
+    let listed: ListedName | null = null
     if (subject.workspaceId) {
       try {
         const { agents } = await orca.host.call('agents.list', { workspaceId: subject.workspaceId })
@@ -1542,18 +1613,15 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
         if (agent && agent.agent && agent.agent !== 'claude') return
         if (agent) worker = !!agent.task
-        listed = agent
+        listed = agent ?? null
       } catch {
         // The workspace may be gone: whether it is a worker stays unknown.
       }
     }
-    // A session waiting since 1.3.24 or before may carry the plain "Claude session".
-    const own = subject.title?.trim()
-    const generic = own === 'Claude session' || own === 'Claude 会话'
     const entry: DecisionRecord = {
       at: Date.now(),
       sessionId: subject.sessionId ?? subject.terminalId ?? subject.paneKey,
-      title: generic && listed ? sessionName(undefined, listed, subject.workspaceId) : sessionName(own, listed, subject.workspaceId),
+      title: await nameOf(subject, listed),
       worker,
       trigger,
       account: part.account ?? null,
@@ -1980,7 +2048,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       stuck.clear()
       saveWaiting()
       for (const session of left) {
-        await recordDecision({ sessionId: session.sessionId, paneKey: '', workspaceId: session.workspaceId, title: session.title }, 'turned-off', {
+        await recordDecision({ sessionId: session.sessionId, paneKey: '', orcaSessionId: session.orcaSessionId, workspaceId: session.workspaceId, title: session.title }, 'turned-off', {
           result: 'dropped',
           reason: 'off',
           detail: `Continue stuck sessions was turned off while it waited (${session.skip})`
@@ -2105,6 +2173,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     void startUpdates().catch((error) => orca.log(`update check not started: ${errorText(error)}`))
     // Sessions restored from storage that wait for background work are checked again.
     armRecheck()
+    void renameWaiting().catch((error) => orca.log(`waiting sessions not renamed: ${errorText(error)}`))
     await paintStatusBar()
     // A restart (reload, settings save) right after a refresh would only earn a 429.
     if (!snapshot.refreshedAt || Date.now() - snapshot.refreshedAt > STARTUP_FRESH_MS) await refresh()

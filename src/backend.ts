@@ -1,11 +1,13 @@
 // Everything that reaches outside Orca's plugin API: the `orca account` CLI (the API has no
-// account methods), the macOS keychain and Anthropic's usage endpoint (renew.ts runs Claude Code). Tokens stay in local
+// account methods), `orca bot` for a bot chat's title (the API gives a chat none), the macOS keychain
+// and Anthropic's usage endpoint (renew.ts runs Claude Code). Tokens stay in local
 // variables here and never leave this file: not in logs, storage, posts or notifications.
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { tr } from './i18n'
 import { needsRenewal, realRenewer, type Expiry, type RenewRecord } from './renew'
 import type { AccountUsage, Credits, ModelQuota } from './scoring'
+import { botChatsOf, botNamesOf, type BotChat } from './stuck'
 
 export type Account = { id: string; team: string; home: string; organizationUuid: string | null }
 
@@ -23,6 +25,9 @@ export type Backend = {
   usage(account: Account): Promise<AccountUsage>
   /** Where each renewal's outcome goes as it happens (the worker keeps the history). */
   onRenewal?(sink: (entry: RenewRecord) => void): void
+  /** Every bot's chats on this computer, closed ones included (`orca bot list`, then `orca bot
+   *  chats` for each bot), for their titles. */
+  botChats?(): Promise<BotChat[]>
 }
 
 const ORCA_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -221,6 +226,23 @@ export const realBackend: Backend = {
 
   async selectAccount(id) {
     await orcaJson(['account', 'select', '--agent', 'claude', '--account', id])
+  },
+
+  async botChats() {
+    const chats: BotChat[] = []
+    let failed: unknown = null
+    let answered = false
+    for (const bot of botNamesOf(await orcaJson(['bot', 'list']))) {
+      try {
+        chats.push(...botChatsOf(bot, await orcaJson(['bot', 'chats', '--bot', bot, '--all'])))
+        answered = true
+      } catch (error) {
+        // One bot that does not answer leaves the others' chats named.
+        failed ??= error
+      }
+    }
+    if (failed && !answered) throw failed
+    return chats
   },
 
   async usage(account) {
