@@ -21,6 +21,9 @@ setLang('zh')
   later: () => () => {}
 }
 
+// Every case runs as on macOS, whatever system runs the tests; the Windows one says so itself.
+;(globalThis as { __claudeBalancerPlatform?: string }).__claudeBalancerPlatform = 'darwin'
+
 const H = 3_600_000
 const MIN = 60_000
 
@@ -1062,6 +1065,46 @@ test('turned on in the panel, it is stored and shown; turned off again, it stops
   assert.ok(worker.logs.includes('continue stuck sessions on'))
   assert.equal((await worker.request('continueStuck.set', { on: false })).continueStuck, false)
   assert.equal(worker.host.data().storage.continueStuck, false)
+})
+
+test('on Windows, usage is read and switching works, but continue stuck sessions stays off and no process is looked up', async () => {
+  const g = globalThis as { __claudeBalancerPlatform?: string }
+  g.__claudeBalancerPlatform = 'win32'
+  try {
+    fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+    const procs = fakeProcesses('/h/a')
+    // Turned on before (say, in a copy synced from a Mac): not on here.
+    worker = await mountWorker(main, { host: seenHost({ results: listed('done'), storage: { continueStuck: true } }) })
+    const snapshot = await worker.request('usage.refresh')
+    assert.equal(snapshot.platform, 'win32')
+    assert.equal(snapshot.currentId, 'b', 'fails over as on macOS')
+    assert.equal(snapshot.continueStuck, false)
+    assert.equal((await worker.request('continueStuck.set', { on: true })).continueStuck, false)
+    assert.equal(worker.host.data().storage.continueStuck, false)
+    assert.ok(!lastBar(worker).text.includes('macOS'))
+    await worker.emit('agent.status.changed', stopped())
+    assert.equal(procs.calls.find, 0, 'no ps on Windows')
+    assert.deepEqual(procs.calls.terminated, [])
+    assert.deepEqual(procs.calls.sent, [])
+  } finally {
+    g.__claudeBalancerPlatform = 'darwin'
+  }
+})
+
+test('on a system whose sign-in it cannot read, nothing is read and the status bar says where it works', async () => {
+  const g = globalThis as { __claudeBalancerPlatform?: string }
+  g.__claudeBalancerPlatform = 'linux'
+  try {
+    const selected = fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+    worker = await mountWorker(main, { host: seenHost() })
+    const snapshot = await worker.request('usage.refresh')
+    assert.equal(snapshot.platform, 'linux')
+    assert.deepEqual(snapshot.rows, [])
+    assert.deepEqual(selected, [])
+    assert.equal(lastBar(worker).text, 'Claude 额度：仅支持 macOS 和 Windows')
+  } finally {
+    g.__claudeBalancerPlatform = 'darwin'
+  }
 })
 
 test('a chat that hits the limit of an account the plugin already moved away from continues on the default', async () => {

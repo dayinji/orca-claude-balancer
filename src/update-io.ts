@@ -3,9 +3,9 @@
 // `orca account`. Nothing here sends anything about the person: the GitHub request names only the
 // repository, and its User-Agent only the plugin.
 import { execFile } from 'node:child_process'
+import { orcaCli } from './platform'
 import { githubRetryMs, installOf, releaseOf, type CheckResult, type CliRun, type UpdateIo } from './update'
 
-const ORCA_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
 /** The plugin's id in its manifest; Orca's key for it is `<publisher>.<id>`. */
 const PLUGIN_ID = 'claude-balancer'
 /** `orca plugin update` may download and check a repository: give it what Orca gives an install. */
@@ -13,10 +13,6 @@ const UPDATE_TIMEOUT_MS = 10 * 60_000
 const LIST_TIMEOUT_MS = 30_000
 const GITHUB_TIMEOUT_MS = 15_000
 const USER_AGENT = 'claude-balancer-update-check'
-
-function orcaCli(): string {
-  return process.env.ORCA_CLI_COMMAND || ORCA_FALLBACK
-}
 
 function runCli(args: string[], timeoutMs: number): Promise<CliRun> {
   return new Promise((resolve) => {

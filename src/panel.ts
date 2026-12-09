@@ -195,7 +195,7 @@ function draw(): void {
   // Keep the page where it was scrolled to while it redraws.
   const y = window.scrollY
   const html = settingsOpen
-    ? renderSettings(values, modeOf(data?.rules ?? DEFAULT_RULES), data?.continueStuck === true, { thresholdsOpen, decisions, decisionsView, now: Date.now() })
+    ? renderSettings(values, modeOf(data?.rules ?? DEFAULT_RULES), data?.continueStuck === true, { thresholdsOpen, decisions, decisionsView, now: Date.now(), platform: data?.platform })
     : renderPanel(data, state, Date.now())
   if (html === lastHtml && drawn === page) return
   const before = drawn === page && !settingsOpen && !reduced() ? measure() : null

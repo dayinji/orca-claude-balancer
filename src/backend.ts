@@ -1,10 +1,13 @@
 // Everything that reaches outside Orca's plugin API: the `orca account` CLI (the API has no
-// account methods), `orca bot` for a bot chat's title (the API gives a chat none), the macOS keychain
-// and Anthropic's usage endpoint (renew.ts runs Claude Code). Tokens stay in local
+// account methods), `orca bot` for a bot chat's title (the API gives a chat none), each account's
+// Claude sign-in (the macOS keychain, or `.credentials.json` on Windows), read only, and Anthropic's
+// usage endpoint (renew.ts runs Claude Code). Tokens stay in local
 // variables here and never leave this file: not in logs, storage, posts or notifications.
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { tr } from './i18n'
+import { orcaCli } from './platform'
 import { needsRenewal, realRenewer, type Expiry, type RenewRecord } from './renew'
 import type { AccountUsage, Credits, ModelQuota } from './scoring'
 import { botChatsOf, botNamesOf, type BotChat } from './stuck'
@@ -30,8 +33,6 @@ export type Backend = {
   botChats?(): Promise<BotChat[]>
 }
 
-const ORCA_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
-
 function run(file: string, args: string[], timeoutMs = 20_000, env?: Record<string, string | undefined>): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(file, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) }, (error, stdout) => {
@@ -39,10 +40,6 @@ function run(file: string, args: string[], timeoutMs = 20_000, env?: Record<stri
       else resolve(String(stdout))
     })
   })
-}
-
-function orcaCli(): string {
-  return process.env.ORCA_CLI_COMMAND || ORCA_FALLBACK
 }
 
 async function orcaJson(args: string[]): Promise<any> {
@@ -54,26 +51,54 @@ async function orcaJson(args: string[]): Promise<any> {
 
 type Credential = Expiry & { token: string }
 
+/** Claude Code's stored sign-in, `{ claudeAiOauth: { accessToken, expiresAt, … } }`, the same in
+ *  the macOS keychain and in `.credentials.json`; null when it holds no access token. */
+function credentialOf(raw: string): Credential | null {
+  const oauth = JSON.parse(raw)?.claudeAiOauth
+  const token = oauth?.accessToken
+  if (typeof token !== 'string' || !token) return null
+  return {
+    token,
+    expiresAt: typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null,
+    signInExpiresAt: typeof oauth.refreshTokenExpiresAt === 'number' ? oauth.refreshTokenExpiresAt : null
+  }
+}
+
+/** Where the sign-in is read from: the macOS keychain there, Claude Code's `.credentials.json`
+ *  elsewhere (Windows). Tests pick one through `useCredentialSource`. */
+let source: 'keychain' | 'file' = process.platform === 'darwin' ? 'keychain' : 'file'
+
+/** Test hook: read sign-ins from the keychain or from `.credentials.json`. */
+export function useCredentialSource(next: 'keychain' | 'file'): void {
+  source = next
+}
+
+/** The account's sign-in, read only. Claude Code looks under the config dir itself and, for an
+ *  older layout, its `.claude` folder; so does this. */
 async function readCredential(home: string): Promise<Credential | null> {
-  // Same lookup as Claude Code: the service is suffixed with sha256(config dir)[:8].
   for (const dir of [home, `${home}/.claude`]) {
-    const service = `Claude Code-credentials-${createHash('sha256').update(dir).digest('hex').slice(0, 8)}`
     try {
-      const raw = await run('security', ['find-generic-password', '-s', service, '-w'])
-      const oauth = JSON.parse(raw)?.claudeAiOauth
-      const token = oauth?.accessToken
-      if (typeof token === 'string' && token) {
-        return {
-          token,
-          expiresAt: typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null,
-          signInExpiresAt: typeof oauth.refreshTokenExpiresAt === 'number' ? oauth.refreshTokenExpiresAt : null
-        }
+      let raw: string
+      if (source === 'file') {
+        raw = await readFile(`${dir}/.credentials.json`, 'utf8')
+      } else {
+        // Same lookup as Claude Code: the service is suffixed with sha256(config dir)[:8].
+        const service = `Claude Code-credentials-${createHash('sha256').update(dir).digest('hex').slice(0, 8)}`
+        raw = await run('security', ['find-generic-password', '-s', service, '-w'])
       }
+      const credential = credentialOf(raw)
+      if (credential) return credential
     } catch {
       // Not under this directory's name; try the next.
     }
   }
   return null
+}
+
+/** The account's expiry times without its token, as the renewer and tests see them. */
+export async function signInExpiry(home: string): Promise<Expiry | null> {
+  const credential = await readCredential(home)
+  return credential && { expiresAt: credential.expiresAt, signInExpiresAt: credential.signInExpiresAt }
 }
 
 /** Claude Code's own client id for the usage endpoint. A request without it (Node's default
@@ -115,10 +140,7 @@ let renewalSink: (entry: RenewRecord) => void = () => {}
 
 /** Renews idle accounts through Claude Code (see renew.ts). It is handed expiry times only. */
 const renewer = realRenewer(
-  async (home) => {
-    const credential = await readCredential(home)
-    return credential && { expiresAt: credential.expiresAt, signInExpiresAt: credential.signInExpiresAt }
-  },
+  signInExpiry,
   (line) => log(line),
   (entry) => renewalSink(entry)
 )
@@ -258,7 +280,13 @@ export const realBackend: Backend = {
     const blockedUntil = rateLimitedUntil.get(account.home) ?? 0
     if (blockedUntil > now) return { ...base, errorKind: 'rate', error: rateLimitedError(blockedUntil) }
     let credential = await readCredential(account.home)
-    if (!credential) return { ...base, errorKind: 'auth', error: tr('no sign-in found in the keychain', '钥匙串里没有找到登录凭据') }
+    if (!credential) {
+      const error =
+        source === 'file'
+          ? tr('no sign-in found in .credentials.json: log in to this account once', '.credentials.json 里没有找到登录凭据：先用这个账号登录一次')
+          : tr('no sign-in found in the keychain', '钥匙串里没有找到登录凭据')
+      return { ...base, errorKind: 'auth', error }
+    }
     if (needsRenewal(credential, now)) {
       // An idle account's access token lapses after a few hours; have Claude Code renew it.
       await renewer.renewIfDue(account.home, account.team, credential)

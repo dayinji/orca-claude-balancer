@@ -4,6 +4,7 @@
 // and so do the recent decisions about stuck sessions (decisions.ts) folded under that switch.
 import { DECISIONS_KEPT, decisionDetails, decisionText, decisionTone, type DecisionRecord } from './decisions'
 import { tr } from './i18n'
+import { movesStuckSessions } from './platform'
 import { LANGUAGE_KEYS, normalizePrefs } from './prefs'
 import { DEFAULT_MODE, DEFAULT_RULES, MODE_KEYS, MODES, modeName, stageName, type Mode } from './scoring'
 import { BASE_CSS, ICON } from './theme'
@@ -32,9 +33,17 @@ function settingToggle(key: string, label: string, hint: string, on: boolean): s
 }
 
 /** "Continue stuck sessions on the new default": kept in the plugin's storage, not a setting, so
- *  it has its own action. Wording as shipped in 1.3.13. */
-function continueRow(on: boolean): string {
+ *  it has its own action. Wording as shipped in 1.3.13. Where it cannot run (Windows), the switch
+ *  stays off and cannot be pressed, and says why. */
+function continueRow(on: boolean, supported = true): string {
   const label = tr('Continue stuck sessions on the new default', '停在上限的会话换到新默认号接着跑')
+  if (!supported) {
+    const why = tr(
+      'Not supported on Windows yet: it finds and ends Claude processes with macOS tools (ps, lsof, signals). Stays off here; the out-of-quota notice still works.',
+      '暂不支持 Windows：它要用 macOS 的工具（ps、lsof、信号）查找并结束 Claude 进程。这里保持关闭；额度用完的提醒照常工作。'
+    )
+    return toggleRow('disabled', label, why, false)
+  }
   const hint = tr(
     'Ends the process of a session stuck at the limit and sends it “Continue” for you. Background commands keep running and the session is told where their output goes; Monitors, waits and subagents are stopped, and it is told to start them again if needed. Relies on how Orca works inside, so an Orca update may break it; a worker’s coordinator gets a “worker exited” alert.',
     '会结束停在上限的会话进程，并替你发「继续」。后台命令不停，会告诉它输出在哪；Monitor、等待和子 agent 会停掉，并提醒它需要的话重新启动。靠的是 Orca 的内部行为，Orca 升级后可能失效；派 worker 的 bot 会收到一条「worker 退出」提醒。'
@@ -124,7 +133,7 @@ export function renderSettings(
   values: Record<string, unknown>,
   mode: Mode = DEFAULT_MODE,
   continueStuck = false,
-  opts: { thresholdsOpen?: boolean; decisions?: readonly DecisionRecord[]; decisionsView?: DecisionsView; now?: number } = {}
+  opts: { thresholdsOpen?: boolean; decisions?: readonly DecisionRecord[]; decisionsView?: DecisionsView; now?: number; platform?: string } = {}
 ): string {
   const prefs = normalizePrefs(values)
   const minutes = n(values.refreshMinutes, 10)
@@ -139,7 +148,7 @@ export function renderSettings(
     ${settingToggle('autoFailover', tr('Leave at once when it runs out', '额度用完时马上换'), tr('At the leave threshold or when locked; does not wait for idle chats', '到切走线或被锁定时，不等聊天空闲'), values.autoFailover !== false)}
     ${settingToggle('autoSelect', tr('Switch when clearly better', '有明显更好的号时换'), tr('Waits until every chat on this computer has been idle for an hour, so open chats need not reread', '等本机聊天都空闲满 1 小时再换，免得正在聊的会话重读'), values.autoSelect !== false)}
   </section>
-  <section><h2>${tr('Stuck sessions', '停在上限的会话')}</h2>${continueRow(continueStuck)}
+  <section><h2>${tr('Stuck sessions', '停在上限的会话')}</h2>${continueRow(continueStuck, !opts.platform || movesStuckSessions(opts.platform))}
     ${decisionsBlock(opts.decisions ?? [], opts.decisionsView ?? {}, opts.now ?? Date.now())}</section>
   <section><h2>${tr('When to switch', '什么时候换')}</h2>
     <button class="exp${open ? ' on' : ''}" data-action="thresholds" aria-expanded="${open}" aria-controls="thBox">${ICON.chev} ${tr('Leave thresholds and limits', '切走线和门槛')}</button>

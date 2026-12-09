@@ -109,6 +109,20 @@ test('looks for Claude Code in the usual places and on PATH, as full paths', () 
   assert.deepEqual(found, ['/home/u/.local/bin/claude', '/opt/homebrew/bin/claude', '/usr/local/bin/claude', '/usr/bin/claude'])
 })
 
+test('on Windows, looks for claude.exe: the native install, the copies Orca runs, then PATH', () => {
+  const found = claudeCandidates(
+    { USERPROFILE: 'C:\\Users\\u', PATH: 'C:\\Windows\\system32;relative;D:\\tools\\;;C:\\Users\\u\\.local\\bin' },
+    'win32',
+    ['C:\\o\\agent-runtimes\\claude\\2.1.340\\claude.exe']
+  )
+  assert.deepEqual(found, [
+    'C:\\Users\\u\\.local\\bin\\claude.exe',
+    'C:\\o\\agent-runtimes\\claude\\2.1.340\\claude.exe',
+    'C:\\Windows\\system32\\claude.exe',
+    'D:\\tools\\claude.exe'
+  ])
+})
+
 test('the /usage run calls no model and leaves the user setup out', () => {
   const args = renewArgs('usage')
   assert.deepEqual(args.slice(0, 2), ['-p', '/usage'])

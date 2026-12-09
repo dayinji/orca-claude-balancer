@@ -20,7 +20,7 @@ git config --local user.email 8064068+dayinji@users.noreply.github.com
 | --- | --- |
 | `orca-plugin.json` | Manifest: panel, status bar item, commands, settings, capabilities |
 | `src/worker.ts` | The worker: timer and fast polling, failover and auto-select, status bar, and notifications only when the person has to act (at most one per used-up account and window) |
-| `src/backend.ts` | Everything outside the plugin API: the `orca account` CLI, `orca bot list` / `orca bot chats` for a bot chat's title (the API gives a chat none), the macOS keychain, Anthropic's usage endpoint. Tokens never leave this file |
+| `src/backend.ts` | Everything outside the plugin API: the `orca account` CLI, `orca bot list` / `orca bot chats` for a bot chat's title (the API gives a chat none), each account's sign-in (the macOS keychain, or `.credentials.json` on Windows; read only), Anthropic's usage endpoint. Tokens never leave this file |
 | `src/renew.ts` | Keeping idle sign-ins renewed by running Claude Code (`claude -p /usage`, then one minimal model call). Sees expiry times only, never a token |
 | `src/renew-watch.ts` | When to notify that an account's sign-in is not getting renewed, and the stored history of renewals. Pure rules |
 | `src/scoring.ts` | Pure rules: candidate limit, leave threshold, switch gap, score, wording |
@@ -35,6 +35,7 @@ git config --local user.email 8064068+dayinji@users.noreply.github.com
 | `src/settings-view.ts` | The settings page (the gear): switch mode, switching toggles, stuck sessions with their recent decisions (folded), thresholds, refresh, language |
 | `src/theme.ts` | What both pages share: Orca's theme variables, the plugin's few colour tokens (bar blue, amber, money) in light and dark, icons, small controls, reduced motion |
 | `src/panel.ts` | The HTML panel: draws `view.ts` or the settings page, wires buttons to worker requests, animates redraws (the current-default frame, bars, numbers) unless reduced motion is on |
+| `src/platform.ts` | What works on which system: reading sign-ins (macOS and Windows) and "Continue stuck sessions" (macOS only) |
 | `src/i18n.ts` | `tr(english, chinese)`; the panel passes Orca's locale to the worker |
 | `src/protocol.ts` | The panel ↔ worker contract |
 | `scripts/render-samples.ts` | Renders the panel and settings page with neutral sample data into `assets/src/` (not committed) for the images |
@@ -56,7 +57,7 @@ orca plugin dev request . usage.refresh --json       # call a worker handler dir
 orca plugin dev request . usage.poll --json          # what the fast-poll timer runs
 ```
 
-Tests use a fake backend (`globalThis.__claudeBalancerBackend`), fake processes (`globalThis.__claudeBalancerStuckIo`) and a fake GitHub / `orca plugin` CLI (`globalThis.__claudeBalancerUpdateIo`), so they never touch real accounts, sessions, GitHub or installed plugins. To try the stuck-session steps for real, start a test Chat of your own and run `moveSession(realStuckIo, …)` from a small script against that Chat only; never against a session someone else runs. Most cases pin the Chinese UI with `setLang('zh')`; `view.test.ts` also covers English.
+Tests use a fake backend (`globalThis.__claudeBalancerBackend`), fake processes (`globalThis.__claudeBalancerStuckIo`), the system the worker runs on (`globalThis.__claudeBalancerPlatform`; `worker.test.ts` runs as macOS) and a fake GitHub / `orca plugin` CLI (`globalThis.__claudeBalancerUpdateIo`), so they never touch real accounts, sessions, GitHub or installed plugins. To try the stuck-session steps for real, start a test Chat of your own and run `moveSession(realStuckIo, …)` from a small script against that Chat only; never against a session someone else runs. Most cases pin the Chinese UI with `setLang('zh')`; `view.test.ts` also covers English.
 
 ## Store images
 

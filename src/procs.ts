@@ -17,8 +17,8 @@ import {
   type Shell,
   type StuckIo
 } from './stuck'
+import { orcaCli } from './platform'
 
-const ORCA_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
 const SIGTERM = 15
 const SIGKILL = 9
 
@@ -131,7 +131,7 @@ export const realStuckIo: StuckIo = {
   },
 
   async send(orcaSessionId, text) {
-    const cli = process.env.ORCA_CLI_COMMAND || ORCA_FALLBACK
+    const cli = orcaCli()
     const out = await run(cli, ['agent', 'send', `orca_session_id:${orcaSessionId}`, text, '--json'], 30_000)
     const parsed = JSON.parse(out)
     if (!parsed.ok) throw new Error(parsed.error?.message ?? 'orca agent send failed')

@@ -365,7 +365,8 @@ test('empty, error and failed-action message states', () => {
 
 test('first run: explains each missing piece with the exact next step', () => {
   const empty = snap([], null)
-  assert.match(renderPanel({ ...empty, platform: 'linux' }, idle, NOW), /暂时只支持 macOS/)
+  assert.match(renderPanel({ ...empty, platform: 'linux' }, idle, NOW), /暂时只支持 macOS 和 Windows/)
+  assert.ok(!/暂时只支持/.test(renderPanel({ ...empty, platform: 'win32' }, idle, NOW)))
   const none = renderPanel(empty, idle, NOW)
   assert.match(none, /先把 Claude 账号加进 Orca/)
   assert.match(none, /<code>orca account add --agent claude<\/code>/)
@@ -501,6 +502,13 @@ test('settings page: mode, switching, stuck sessions, thresholds, refresh, langu
   assert.match(html, /<button class="back" data-action="back" aria-label="返回">/)
   assert.match(html, /data-action="welcome-show">重新显示欢迎页/)
   assert.match(SETTINGS_CSS, /--orca-background/)
+})
+
+test('settings page on Windows: the stuck-session switch is off, cannot be pressed, and says why', () => {
+  const html = renderSettings({}, undefined, true, { platform: 'win32' })
+  assert.match(html, /<b>停在上限的会话换到新默认号接着跑<\/b><span class="d">暂不支持 Windows：[^<]*<\/span><\/span><button class="tgb" disabled role="switch" aria-checked="false"/)
+  assert.ok(!html.includes('data-action="continue-stuck"'))
+  assert.match(renderSettings({}, undefined, false, { platform: 'darwin' }), /data-action="continue-stuck" data-on="true"/)
 })
 
 test('settings page: the switch mode is one radio group, one line per mode with its order and meaning', () => {

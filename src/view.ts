@@ -3,6 +3,7 @@
 // the motion. One look since 1.3.14: three lines of status on top, then one tile per account with
 // three upright bars (5h, 7d and Fable left), then the last switches.
 import { tr } from './i18n'
+import { readsSignIn } from './platform'
 import { DEFAULT_PREFS, type MenuPrefs } from './prefs'
 import type { Snapshot, UsageRow } from './protocol'
 import { BASE_CSS, gearButton, ICON } from './theme'
@@ -46,12 +47,12 @@ function refreshButton(): string {
 
 /** First-run guides: what is missing and the exact next step. Empty when all is well. */
 export function guides(data: Snapshot | null, working: boolean): { blocking: string; notes: string } {
-  if (data?.platform && data.platform !== 'darwin') {
+  if (data?.platform && !readsSignIn(data.platform)) {
     return {
-      blocking: `<section class="guide"><h2>${tr('macOS only for now', '暂时只支持 macOS')}</h2>
+      blocking: `<section class="guide"><h2>${tr('macOS and Windows only for now', '暂时只支持 macOS 和 Windows')}</h2>
 <p>${tr(
-        "Claude Balancer reads each account's Claude sign-in from the macOS keychain to ask Anthropic how much quota is left. On this system Claude Code stores its sign-in elsewhere, so the plugin cannot read usage here.",
-        'Claude Balancer 需要从 macOS 钥匙串读取每个账号的 Claude 登录信息，才能向 Anthropic 查询剩余额度。在这个系统上 Claude Code 把登录信息存在别处，所以插件读不到用量。'
+        "Claude Balancer reads each account's Claude sign-in (from the macOS keychain, or from .credentials.json on Windows) to ask Anthropic how much quota is left. It does not read it on this system yet, so it cannot show usage here.",
+        'Claude Balancer 需要读取每个账号的 Claude 登录信息（macOS 上在钥匙串里，Windows 上在 .credentials.json 里），才能向 Anthropic 查询剩余额度。在这个系统上还不会读，所以显示不了用量。'
       )}</p></section>`,
       notes: ''
     }

@@ -26,7 +26,7 @@ export type Snapshot = {
   fastPolling?: boolean
   /** The master switch: false means the plugin never switches accounts on its own. */
   autoSwitch?: boolean
-  /** The platform the worker runs on; only macOS (`darwin`) can read Claude's keychain sign-in. */
+  /** The platform the worker runs on (platform.ts: macOS and Windows read sign-ins; stuck sessions are macOS only). */
   platform?: string
   /** The person's language setting and refresh interval (0 = manual only). Snapshots before 1.3.14
    *  also carry the panel style, which is no longer used. */

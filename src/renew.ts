@@ -77,8 +77,21 @@ export function compareVersions(a: Version, b: Version): number {
 export type Claude = { file: string; version: string }
 
 /** Where Claude Code may be installed, as full paths: the usual places first (the worker's PATH
- *  often lacks ~/.local/bin), then every PATH directory. */
-export function claudeCandidates(env: Record<string, string | undefined>): string[] {
+ *  often lacks ~/.local/bin), then every PATH directory. On Windows: the native installer's
+ *  `%USERPROFILE%\.local\bin\claude.exe`, the copies Orca runs its own sessions with (`bundled`),
+ *  then `claude.exe` in every PATH directory (an npm `claude.cmd` cannot be run without a shell). */
+export function claudeCandidates(env: Record<string, string | undefined>, platform = 'darwin', bundled: readonly string[] = []): string[] {
+  if (platform === 'win32') {
+    const home = env.USERPROFILE
+    const all = [
+      home ? `${home.replace(/[\\/]+$/, '')}\\.local\\bin\\claude.exe` : undefined,
+      ...bundled,
+      ...(env.PATH ?? env.Path ?? '')
+        .split(';')
+        .map((dir) => (/^([A-Za-z]:)?[\\/]/.test(dir) ? `${dir.replace(/[\\/]+$/, '')}\\claude.exe` : undefined))
+    ].filter((c): c is string => !!c)
+    return [...new Set(all)]
+  }
   const home = env.HOME
   const all = [
     home ? `${home}/.local/bin/claude` : undefined,
@@ -177,13 +190,18 @@ export function failureReason(error: unknown): string {
 export type RenewDeps = {
   /** Runs a command; resolves with stdout, rejects with an ExecFailure. */
   exec(file: string, args: string[], options: { env?: Record<string, string | undefined>; cwd?: string; timeoutMs: number }): Promise<string>
-  /** The account's expiry times, read fresh from the keychain; null without a sign-in. */
+  /** The account's expiry times, read fresh from where Claude Code keeps the sign-in (the macOS
+   *  keychain, or `.credentials.json` on Windows); null without a sign-in. */
   expiry(home: string): Promise<Expiry | null>
   /** Whether a Claude Code session of this account is running right now. */
   hasLiveSession(home: string): Promise<boolean>
   /** An empty directory to run Claude Code in, away from any project. */
   workDir(): Promise<string>
   env(): Record<string, string | undefined>
+  /** The system, for where Claude Code is installed (`process.platform`); macOS when missing. */
+  platform?: string
+  /** The Claude Codes Orca runs its own sessions with, as full paths; none when missing. */
+  bundled?(): Promise<string[]>
   log(line: string): void
   /** Asks Anthropic's API something that needs no sign-in, to tell a network that is not up
    *  from a renewal that does not work. Without it the network is taken to be up. */
@@ -255,7 +273,8 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       if (version) best = { file: forced, version }
     }
     if (!best) {
-      for (const file of claudeCandidates(env)) {
+      const bundled = (await deps.bundled?.().catch(() => [])) ?? []
+      for (const file of claudeCandidates(env, deps.platform, bundled)) {
         const version = await versionOf(file)
         if (version && (!best || compareVersions(version, best.version) > 0)) best = { file, version }
       }
@@ -472,6 +491,20 @@ async function workDir(): Promise<string> {
   return dir
 }
 
+/** The Claude Codes Orca installs for its own sessions on Windows, one folder per version:
+ *  `<Orca's data dir>\agent-runtimes\claude\<version>\claude.exe`. Elsewhere none. */
+async function bundled(): Promise<string[]> {
+  if (process.platform !== 'win32') return []
+  const data = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA ? `${process.env.APPDATA}\\orca` : '')
+  if (!data) return []
+  const dir = `${data.replace(/[\\/]+$/, '')}\\agent-runtimes\\claude`
+  try {
+    return (await readdir(dir)).filter((name) => /^\d+\.\d+\.\d+/.test(name)).map((name) => `${dir}\\${name}\\claude.exe`)
+  } catch {
+    return []
+  }
+}
+
 /** One request without a sign-in to the endpoint the plugin already reads usage from: Anthropic
  *  answers it 401 with a request id; a network that is not up answers nothing, or 403 without. */
 async function probe(): Promise<Probe> {
@@ -489,5 +522,17 @@ async function probe(): Promise<Probe> {
 
 /** The renewer over the real machine; `expiry` and `log` come from the backend. */
 export function realRenewer(expiry: RenewDeps['expiry'], log: RenewDeps['log'], record?: RenewDeps['record']): Renewer {
-  return makeRenewer({ exec, expiry, hasLiveSession, workDir, probe, env: () => process.env, log, record, now: () => Date.now() })
+  return makeRenewer({
+    exec,
+    expiry,
+    hasLiveSession,
+    workDir,
+    probe,
+    env: () => process.env,
+    platform: process.platform,
+    bundled,
+    log,
+    record,
+    now: () => Date.now()
+  })
 }

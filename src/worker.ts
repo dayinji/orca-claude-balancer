@@ -7,6 +7,7 @@ import { realBackend, setBackendLog, type Backend } from './backend'
 import { accountAt, scrub, storedDecisions, withDecision, DECISIONS_KEPT, type DecisionRecord, type DecisionTrigger } from './decisions'
 import { realStuckIo } from './procs'
 import { getLang, langOf, setLang, tr, type Lang } from './i18n'
+import { movesStuckSessions, readsSignIn } from './platform'
 import { effectiveLang, normalizePrefs, REFRESH_CHOICES, type Prefs } from './prefs'
 import type { Snapshot } from './protocol'
 import {
@@ -219,6 +220,11 @@ function backend(): Backend {
   return (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend ?? realBackend
 }
 
+/** The system the worker runs on; tests pick one through this global. */
+function platform(): string {
+  return (globalThis as { __claudeBalancerPlatform?: string }).__claudeBalancerPlatform ?? process.platform
+}
+
 /** Tests swap processes and `orca agent send` for a fake through this global. */
 function stuckIo(): StuckIo {
   return (globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo ?? realStuckIo
@@ -414,6 +420,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       prefs: { ...rules.prefs, refreshMinutes: rules.refreshMinutes },
       welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null,
       continueStuck: continueOn,
+      platform: platform(),
       switches: switches.slice(-SWITCHES_SHOWN),
       update: updateView(update, install, Date.now())
     }
@@ -442,8 +449,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const tooltip = compactTooltip(snapshot.rows, snapshot.currentId, rules, now, footer)
     let text = tr('Claude quota…', 'Claude 额度…')
     let tone: 'neutral' | 'accent' | 'warning' | 'danger' = 'neutral'
-    if (snapshot.platform && snapshot.platform !== 'darwin') {
-      text = tr('Claude quota: macOS only', 'Claude 额度：仅支持 macOS')
+    if (snapshot.platform && !readsSignIn(snapshot.platform)) {
+      text = tr('Claude quota: macOS and Windows only', 'Claude 额度：仅支持 macOS 和 Windows')
     } else if (snapshot.error && !row) {
       text = tr('Claude quota: error', 'Claude 额度：出错')
       tone = 'danger'
@@ -506,9 +513,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function doRefresh(options: RefreshOptions): Promise<Snapshot> {
-    if (process.platform !== 'darwin') {
-      // Claude Code keeps its sign-in in the macOS keychain only there; nothing to read elsewhere.
-      return await publish({ ...snapshot, platform: process.platform, refreshing: false, refreshedAt: Date.now() })
+    if (!readsSignIn(platform())) {
+      // Only the macOS keychain and Windows' .credentials.json are read; nothing to read elsewhere.
+      return await publish({ ...snapshot, refreshing: false, refreshedAt: Date.now() })
     }
     snapshot = { ...snapshot, refreshing: true }
     orca.panels.post('usage.changed', snapshot)
@@ -638,7 +645,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         lastFailover,
         fastPolling: snapshot.fastPolling ?? false,
         autoSwitch: rules.autoSwitch,
-        platform: process.platform,
         error: null,
         rules: snapshotRules(rules),
         waiting
@@ -1241,8 +1247,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     let account: AccountUsage | null = null
     let shown = false
     if (payload.terminalId) shown = await terminalLimited(payload.terminalId)
-    else if (payload.sessionId && snapshot.rows.some((row) => (row.fiveHour ?? 0) >= 99)) {
+    else if (payload.sessionId && movesStuckSessions(platform()) && snapshot.rows.some((row) => (row.fiveHour ?? 0) >= 99)) {
       // Only when some account is out of 5-hour quota: otherwise no stop is the limit, so no `ps`.
+      // Where there is no `ps` (Windows), the default it started on decides.
       try {
         account = processAccount(await stuckIo().find(payload.sessionId), accountByHome, snapshot.rows.map(numbersOf))
       } catch (error) {
@@ -1670,7 +1677,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     state: AgentState
     mainAgent?: { state: AgentState }
   }): Promise<void> {
-    if (!payload.sessionId || payload.terminalId) return
+    if (!payload.sessionId || payload.terminalId || !movesStuckSessions(platform())) return
     if ((payload.mainAgent?.state ?? payload.state) !== 'working') return
     const now = Date.now()
     if (now - (workingCheckedAt.get(payload.sessionId) ?? Number.NEGATIVE_INFINITY) < WORKING_CHECK_MS) return
@@ -2056,7 +2063,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('autoSwitch.set', ({ on }) => setAutoSwitch(on))
   orca.panels.handle('continueStuck.set', async ({ on }) => {
     await loaded
-    continueOn = on === true
+    // Not on Windows yet (processes are read with `ps` and `lsof`): it stays off there.
+    continueOn = on === true && movesStuckSessions(platform())
     await orca.storage.set(CONTINUE_KEY, continueOn)
     orca.log(`continue stuck sessions ${continueOn ? 'on' : 'off'}`)
     if (!continueOn && stuck.size > 0) {
@@ -2156,7 +2164,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     async ([stored, locale, seen, history, storedModeKey, legacyFable, switchHistory, continueStored, decisionHistory, waitingStored, updateStored]) => {
       mode = storedMode(storedModeKey, legacyFable)
       update = storedUpdate(updateStored)
-      continueOn = continueStored === true
+      continueOn = continueStored === true && movesStuckSessions(platform())
       // The sessions the plugin waited for before it restarted (none can be left before this read:
       // each stop waits for it). Their times carry over, so the 30-minute and 6-hour limits hold.
       if (continueOn) for (const session of storedWaiting(waitingStored)) stuck.set(session.sessionId, session)

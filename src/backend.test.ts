@@ -1,5 +1,9 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { assert, test } from 'orca/testing'
-import { credits, modelQuotas, readUsage, retryAfterMs, USAGE_USER_AGENT } from './backend'
+import { credits, modelQuotas, readUsage, realBackend, resetRateLimits, retryAfterMs, signInExpiry, useCredentialSource, USAGE_USER_AGENT } from './backend'
+import { setLang } from './i18n'
+import { orcaCliFallback } from './platform'
 
 const now = Date.parse('2026-12-02T00:00:00Z')
 
@@ -92,4 +96,55 @@ test('usage credits that are off, at their limit or unable to pay cannot pay', (
   const spend = { enabled: true, used: { amount_minor: 3520, currency: 'USD', exponent: 2 }, limit: { amount_minor: 20000, currency: 'USD', exponent: 2 }, disabled_reason: null }
   assert.deepEqual(credits({ spend }), { enabled: true, usable: true, used: 35.2, limit: 200, currency: 'USD' })
   assert.equal(credits({}), undefined)
+})
+
+/** A config dir in a temporary folder with a made-up `.credentials.json` (never a real one). */
+async function fakeHome(credentials: unknown, sub = ''): Promise<string> {
+  const home = await mkdtemp(`${tmpdir()}/claude-balancer-test-`)
+  if (sub) await mkdir(`${home}/${sub}`, { recursive: true })
+  await writeFile(`${home}/${sub ? `${sub}/` : ''}.credentials.json`, JSON.stringify(credentials))
+  return home
+}
+
+test('on Windows the sign-in is read from .credentials.json, and only its token is sent, to the usage endpoint', async () => {
+  setLang('en')
+  useCredentialSource('file')
+  resetRateLimits()
+  const expiresAt = Date.now() + 5 * 3600_000
+  const home = await fakeHome({ claudeAiOauth: { accessToken: 'fake-access', refreshToken: 'fake-refresh', expiresAt, scopes: [] } })
+  const older = await fakeHome({ claudeAiOauth: { accessToken: 'fake-older', expiresAt } }, '.claude')
+  const empty = await mkdtemp(`${tmpdir()}/claude-balancer-test-`)
+  const realFetch = globalThis.fetch
+  const asked: { url: string; auth: string | null }[] = []
+  globalThis.fetch = (async (url: string, init: { headers: Record<string, string> }) => {
+    asked.push({ url: String(url), auth: init.headers.Authorization ?? null })
+    return new Response(JSON.stringify(answer()), { status: 200 })
+  }) as unknown as typeof fetch
+  try {
+    assert.deepEqual(await signInExpiry(home), { expiresAt, signInExpiresAt: null })
+    const usage = await realBackend.usage({ id: 'a', team: 'Team a', home, organizationUuid: null })
+    assert.equal(usage.fiveHour, 97)
+    assert.equal(usage.error, undefined)
+    assert.deepEqual(asked, [{ url: 'https://api.anthropic.com/api/oauth/usage', auth: 'Bearer fake-access' }])
+    assert.ok(!JSON.stringify(usage).includes('fake-'))
+    // A config dir whose sign-in sits in its .claude folder, as Claude Code also looks.
+    assert.equal((await realBackend.usage({ id: 'b', team: 'Team b', home: older, organizationUuid: null })).fiveHour, 97)
+    assert.equal(asked[1].auth, 'Bearer fake-older')
+    const none = await realBackend.usage({ id: 'c', team: 'Team c', home: empty, organizationUuid: null })
+    assert.equal(none.errorKind, 'auth')
+    assert.match(none.error ?? '', /no sign-in found in \.credentials\.json/)
+    assert.equal(asked.length, 2, 'nothing is asked without a sign-in')
+  } finally {
+    globalThis.fetch = realFetch
+    useCredentialSource(process.platform === 'darwin' ? 'keychain' : 'file')
+    setLang('zh')
+    for (const dir of [home, older, empty]) await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("without ORCA_CLI_COMMAND, Orca's command line is found next to Orca.exe on Windows", () => {
+  const env = { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }
+  assert.equal(orcaCliFallback(env, 'win32', 'D:\\Apps\\orca\\Orca.exe'), 'D:\\Apps\\orca\\resources\\bin\\orca.exe')
+  assert.equal(orcaCliFallback(env, 'win32', 'C:\\node\\node.exe'), 'C:\\Users\\u\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe')
+  assert.equal(orcaCliFallback(env, 'darwin', '/Applications/Orca.app/Contents/MacOS/Orca'), '/Applications/Orca.app/Contents/Resources/bin/orca')
 })
