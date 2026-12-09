@@ -2482,6 +2482,25 @@ test('when the bot chats cannot be read, the fallback name is used, that is logg
   assert.equal(chats.reads, 2)
 })
 
+test('a bot chat read that hangs holds up nothing: the session is moved under the fallback name, 5 seconds later at most', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  const backend = (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend!
+  let reads = 0
+  backend.botChats = () => {
+    reads++
+    return new Promise<BotChat[]>(() => {})
+  }
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: botListed('done') }) })
+  const started = Date.now()
+  await worker.emit('agent.status.changed', botStopped())
+  const took = Date.now() - started
+  assert.ok(took < 7_000, `the stop, its move and its decision took ${took} ms`)
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
+  assert.equal(switchHistory(worker).at(-1)?.reason, 'Claude 会话: resumed')
+  assert.equal(reads, 1, 'the read under way is not started again')
+})
+
 test('a worker and Claude in a terminal are named without reading any bot chats', async () => {
   fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
   fakeProcesses('/h/a')

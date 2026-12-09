@@ -174,6 +174,9 @@ const GONE_PREFIX = 'its process was gone; '
 /** Bot chats' titles (`orca bot chats`) are read again after this long: several sessions stopping
  *  at one limit are named with one read, and a chat renamed since is named anew after it. */
 const BOT_CHATS_MS = 60_000
+/** Names wait at most this long in all for one read (about a second with a few bots), counted from
+ *  its start: a slow `orca` never holds up a move. The read still lands, for the names after it. */
+const BOT_CHATS_WAIT_MS = 5_000
 type WelcomeState = 'pending' | 'again' | 'done'
 /** Re-check the current account at most this often when an agent stops for a person. */
 const LIMIT_CHECK_MS = 2 * 60_000
@@ -342,8 +345,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   const workingCheckedAt = new Map<string, number>()
   /** Every bot's chats by Orca session id, as last read with `orca bot chats`, and when. */
   let botChats: { at: number; byId: Map<string, BotChat> } | null = null
-  /** The read under way, so that several names asked for at once read once. */
-  let botChatsReading: Promise<void> | null = null
+  /** The read under way and when it started, so that several names asked for at once read once
+   *  and wait for it BOT_CHATS_WAIT_MS at most in all. */
+  let botChatsReading: { done: Promise<void>; since: number } | null = null
   /** The account each session was last moved to, and when (to tell a report of the same stop). */
   const movedTo = new Map<string, { id: string; at: number }>()
   /** New releases and Update (update.ts): what was found and done, kept in storage, and this copy
@@ -974,25 +978,37 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** The bot chat with Orca session id `orcaSessionId`; null when no bot has it (any chat that is
-   *  not a bot's) or the chats could not be read. Read with `orca bot chats`, at most once every
-   *  BOT_CHATS_MS: names are asked for in bursts (several sessions stop at one limit). */
+   *  not a bot's), the chats could not be read, or not within BOT_CHATS_WAIT_MS. Read with `orca bot
+   *  chats`, at most once every BOT_CHATS_MS: names are asked for in bursts (several sessions stop
+   *  at one limit). */
   async function botChatOf(orcaSessionId: string): Promise<BotChat | null> {
     const source = backend()
     if (!source.botChats) return null
     if (!botChats || Date.now() - botChats.at >= BOT_CHATS_MS) {
-      botChatsReading ??= (async () => {
-        try {
-          const list = await source.botChats!()
-          botChats = { at: Date.now(), byId: new Map(list.map((chat) => [chat.id, chat])) }
-        } catch (error) {
-          // Not asked again until BOT_CHATS_MS have passed; those sessions keep the fallback name.
-          botChats = { at: Date.now(), byId: new Map() }
-          orca.log(`bot chat titles: cannot read them (${error instanceof Error ? error.message : String(error)})`)
-        } finally {
-          botChatsReading = null
-        }
-      })()
-      await botChatsReading
+      botChatsReading ??= {
+        since: Date.now(),
+        done: (async () => {
+          try {
+            const list = await source.botChats!()
+            botChats = { at: Date.now(), byId: new Map(list.map((chat) => [chat.id, chat])) }
+          } catch (error) {
+            // Not asked again until BOT_CHATS_MS have passed; those sessions keep the fallback name.
+            botChats = { at: Date.now(), byId: new Map() }
+            orca.log(`bot chat titles: cannot read them (${error instanceof Error ? error.message : String(error)})`)
+          } finally {
+            botChatsReading = null
+          }
+        })()
+      }
+      const left = BOT_CHATS_WAIT_MS - (Date.now() - botChatsReading.since)
+      if (left > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const late = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, left)
+        })
+        await Promise.race([botChatsReading.done, late])
+        clearTimeout(timer)
+      }
     }
     return botChats?.byId.get(orcaSessionId.toLowerCase()) ?? null
   }
