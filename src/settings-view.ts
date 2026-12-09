@@ -39,8 +39,8 @@ function continueRow(on: boolean, supported = true): string {
   const label = tr('Continue stuck sessions on the new default', '停在上限的会话换到新默认号接着跑')
   if (!supported) {
     const why = tr(
-      'Not supported on Windows yet: it finds and ends Claude processes with macOS tools (ps, lsof, signals). Stays off here; the out-of-quota notice still works.',
-      '暂不支持 Windows：它要用 macOS 的工具（ps、lsof、信号）查找并结束 Claude 进程。这里保持关闭；额度用完的提醒照常工作。'
+      'Not supported on Windows yet: it finds and ends Claude processes with macOS tools (ps, lsof, signals). Stays off here. The out-of-quota notice still comes: it finds the session’s account in Claude Code’s list of running sessions.',
+      '暂不支持 Windows：它要用 macOS 的工具（ps、lsof、信号）查找并结束 Claude 进程。这里保持关闭。额度用完的提醒照常发：从 Claude Code 的运行中会话列表里找出会话用的是哪个号。'
     )
     return toggleRow('disabled', label, why, false)
   }

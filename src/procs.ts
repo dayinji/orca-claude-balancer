@@ -4,6 +4,7 @@
 // setTimeout. Only stuck.ts's rules decide which process; this file checks once more, right before
 // each signal, that the pid is still that same process.
 import { execFile } from 'node:child_process'
+import { readdir, readFile } from 'node:fs/promises'
 import {
   chatProcessesOf,
   classifyShell,
@@ -94,7 +95,49 @@ function same(a: Proc, b: Proc): boolean {
   return a.pid === b.pid && a.started === b.started && a.command === b.command
 }
 
+/** Whether `pid` runs (EPERM: it does, but is not ours to signal). */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: unknown })?.code === 'EPERM'
+  }
+}
+
+/** Which of `homes` a live Claude Code process runs `sessionId` from. Claude Code lists each
+ *  running session as `<home>/sessions/<pid>.json` holding its `sessionId`; a file whose pid no
+ *  longer runs is left over and does not count. Reads only that field. */
+export async function sessionHomes(sessionId: string, homes: readonly string[], alive: (pid: number) => boolean = pidAlive): Promise<string[]> {
+  const found: string[] = []
+  for (const home of homes) {
+    let names: string[]
+    try {
+      names = await readdir(`${home}/sessions`)
+    } catch {
+      continue
+    }
+    for (const name of names) {
+      const m = /^(\d+)\.json$/.exec(name)
+      if (!m) continue
+      let listed: unknown
+      try {
+        listed = JSON.parse(await readFile(`${home}/sessions/${name}`, 'utf8'))?.sessionId
+      } catch {
+        continue
+      }
+      if (listed === sessionId && alive(Number(m[1]))) {
+        found.push(home)
+        break
+      }
+    }
+  }
+  return found
+}
+
 export const realStuckIo: StuckIo = {
+  sessionHomes: (sessionId, homes) => sessionHomes(sessionId, homes),
+
   async find(sessionId) {
     const all = await processes()
     return await Promise.all(chatProcessesOf(all, sessionId).map((p) => describe(p, all)))

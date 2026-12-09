@@ -66,6 +66,7 @@ import {
   type Stage
 } from './scoring'
 import {
+  accountOfHomes,
   allUsedNotice,
   botChatName,
   continueText,
@@ -1247,11 +1248,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     let account: AccountUsage | null = null
     let shown = false
     if (payload.terminalId) shown = await terminalLimited(payload.terminalId)
-    else if (payload.sessionId && movesStuckSessions(platform()) && snapshot.rows.some((row) => (row.fiveHour ?? 0) >= 99)) {
+    else if (payload.sessionId && snapshot.rows.some((row) => (row.fiveHour ?? 0) >= 99)) {
       // Only when some account is out of 5-hour quota: otherwise no stop is the limit, so no `ps`.
-      // Where there is no `ps` (Windows), the default it started on decides.
+      // Where there is no `ps` (Windows), Claude Code's own list of running sessions says.
       try {
-        account = processAccount(await stuckIo().find(payload.sessionId), accountByHome, snapshot.rows.map(numbersOf))
+        if (movesStuckSessions(platform())) {
+          account = processAccount(await stuckIo().find(payload.sessionId), accountByHome, snapshot.rows.map(numbersOf))
+        } else {
+          await knowHomes()
+          const homes = (await stuckIo().sessionHomes?.(payload.sessionId, [...accountByHome.keys()])) ?? []
+          account = accountOfHomes(homes, accountByHome, snapshot.rows.map(numbersOf))
+        }
       } catch (error) {
         orca.log(`limit notice: cannot list processes (${error instanceof Error ? error.message : String(error)})`)
       }

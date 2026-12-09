@@ -146,5 +146,7 @@ test("without ORCA_CLI_COMMAND, Orca's command line is found next to Orca.exe on
   const env = { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }
   assert.equal(orcaCliFallback(env, 'win32', 'D:\\Apps\\orca\\Orca.exe'), 'D:\\Apps\\orca\\resources\\bin\\orca.exe')
   assert.equal(orcaCliFallback(env, 'win32', 'C:\\node\\node.exe'), 'C:\\Users\\u\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe')
+  assert.equal(orcaCliFallback({}, 'win32', 'C:\\node\\node.exe'), null, 'no LOCALAPPDATA: no fallback, never \\Programs\\orca at the drive root')
+  assert.equal(orcaCliFallback({}, 'win32', 'D:\\Apps\\orca\\Orca.exe'), 'D:\\Apps\\orca\\resources\\bin\\orca.exe')
   assert.equal(orcaCliFallback(env, 'darwin', '/Applications/Orca.app/Contents/MacOS/Orca'), '/Applications/Orca.app/Contents/Resources/bin/orca')
 })

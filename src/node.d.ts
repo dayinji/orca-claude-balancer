@@ -35,5 +35,6 @@ declare const process: {
   env: Record<string, string | undefined>
   platform: string
   execPath: string
+  pid: number
   kill(pid: number, signal: number): boolean
 }

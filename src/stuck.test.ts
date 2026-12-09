@@ -3,6 +3,7 @@ import { assert, test } from 'orca/testing'
 import { setLang } from './i18n'
 import { DEFAULT_RULES, type AccountUsage } from './scoring'
 import {
+  accountOfHomes,
   allUsedNotice,
   botChatName,
   botChatsOf,
@@ -458,6 +459,10 @@ test('the account of a session is that of its Orca chat processes, when they agr
   assert.equal(processAccount([proc(), proc({ pid: 602, configDir: HOME_B })], homes, rows), null, 'two accounts')
   assert.equal(processAccount([proc({ configDir: '/Users/x/.claude' })], homes, rows), null, 'Claude’s own sign-in')
   assert.equal(processAccount([proc({ configDir: null })], homes, rows), null, 'no CLAUDE_CONFIG_DIR')
+  // The same from the config dirs alone (Windows: Claude Code's sessions folders).
+  assert.equal(accountOfHomes([HOME_A], homes, rows)?.id, 'a')
+  assert.equal(accountOfHomes([], homes, rows), null, 'listed nowhere')
+  assert.equal(accountOfHomes([HOME_A, HOME_B], homes, rows), null, 'listed under two accounts')
 })
 
 test('a chat stopped at the limit when its own account is out of 5-hour quota; with none to go by, the default decides', () => {

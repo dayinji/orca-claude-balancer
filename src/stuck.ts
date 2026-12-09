@@ -75,6 +75,9 @@ export type StuckIo = {
   sleep(ms: number): Promise<void>
   /** Runs `fn` once after `ms`; the function it returns cancels that. */
   later(ms: number, fn: () => void): () => void
+  /** Where there is no `ps` (Windows): which of `homes` (account config dirs) a live Claude Code
+   *  process runs `sessionId` from, by Claude Code's own `<home>/sessions/<pid>.json`. */
+  sessionHomes?(sessionId: string, homes: readonly string[]): Promise<string[]>
 }
 
 /** How long the steps wait: for the process to exit after SIGTERM, and for Orca to start it again. */
@@ -249,7 +252,17 @@ export function processAccount(
   accountByHome: ReadonlyMap<string, string>,
   rows: readonly AccountUsage[]
 ): AccountUsage | null {
-  const ids = new Set(procs.map((p) => (p.configDir ? accountByHome.get(p.configDir) : undefined)))
+  return accountOfHomes(procs.map((p) => p.configDir), accountByHome, rows)
+}
+
+/** The one account the given config dirs (of a session's processes) belong to; null when there
+ *  are none, one is not an Orca account, or they belong to more than one. */
+export function accountOfHomes(
+  homes: readonly (string | null)[],
+  accountByHome: ReadonlyMap<string, string>,
+  rows: readonly AccountUsage[]
+): AccountUsage | null {
+  const ids = new Set(homes.map((home) => (home ? accountByHome.get(home) : undefined)))
   if (ids.size !== 1) return null
   const [id] = ids
   return (id && rows.find((r) => r.id === id)) || null

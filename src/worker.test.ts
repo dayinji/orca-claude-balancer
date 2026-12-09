@@ -957,8 +957,13 @@ function fakeProcesses(home: string, options: { resumeHome?: string; shells?: nu
     ...(options.background ? { background: options.background } : {})
   }
   let running: ChatProcess[] = [first]
-  const calls = { find: 0, terminated: [] as number[], killed: [] as number[], stopped: [] as number[], sent: [] as [string, string][] }
+  const calls = { find: 0, sessionHomes: 0, terminated: [] as number[], killed: [] as number[], stopped: [] as number[], sent: [] as [string, string][] }
   const io: StuckIo = {
+    /** Claude Code's `sessions/<pid>.json` as Windows has it: the homes of the live processes. */
+    async sessionHomes(sessionId, homes) {
+      calls.sessionHomes++
+      return [...new Set(running.filter((p) => p.sessionId === sessionId && p.configDir && homes.includes(p.configDir)).map((p) => p.configDir!))]
+    },
     async find(sessionId) {
       calls.find++
       return running.filter((p) => p.sessionId === sessionId)
@@ -1056,6 +1061,51 @@ test('continue stuck sessions is off by default: a stuck chat is never touched, 
   assert.deepEqual(notes.map((n) => n.title), ['Claude 额度满了：Team a'])
 })
 
+/** Runs `fn` as on Windows: no `ps`, sessions found through Claude Code's `sessions/` folders. */
+async function onWindows(fn: () => Promise<void>): Promise<void> {
+  const g = globalThis as { __claudeBalancerPlatform?: string }
+  g.__claudeBalancerPlatform = 'win32'
+  try {
+    await fn()
+  } finally {
+    g.__claudeBalancerPlatform = 'darwin'
+  }
+}
+
+test('on Windows too, a stuck chat is never touched, only told about: its account comes from Claude Code’s sessions folder', () =>
+  onWindows(async () => {
+    fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+    const procs = fakeProcesses('/h/a')
+    const host = seenHost({ results: listed('done') })
+    worker = await mountWorker(main, { host })
+    assert.equal((await worker.request('usage.refresh')).continueStuck, false)
+    await worker.emit('agent.status.changed', stopped())
+    assert.equal(procs.calls.find, 0, 'no ps on Windows')
+    assert.equal(procs.calls.sessionHomes, 1, 'one lookup, in the accounts’ sessions folders')
+    assert.deepEqual(procs.calls.terminated, [])
+    assert.deepEqual(procs.calls.sent, [])
+    const notes = host.callsOf('notifications.show') as { title: string }[]
+    assert.deepEqual(notes.map((n) => n.title), ['Claude 额度满了：Team a'])
+  }))
+
+test('on Windows, with no live session file, or one under two accounts, the default when it stopped decides, as with no process on macOS', () =>
+  onWindows(async () => {
+    for (const listedUnder of [[], ['/h/a', '/h/b']]) {
+      fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'b')
+      const procs = fakeProcesses('/h/a')
+      ;(globalThis as { __claudeBalancerStuckIo?: StuckIo }).__claudeBalancerStuckIo!.sessionHomes = async () => listedUnder
+      const host = seenHost({ results: listed('done') })
+      worker = await mountWorker(main, { host })
+      await worker.request('usage.refresh')
+      await worker.emit('agent.status.changed', stopped())
+      assert.equal(procs.calls.find, 0)
+      // The default b has room, so the stop does not count as the limit: no notice.
+      assert.deepEqual(host.callsOf('notifications.show'), [], `listed under ${listedUnder.length} accounts`)
+      await worker.deactivate()
+      worker = undefined
+    }
+  }))
+
 test('turned on in the panel, it is stored and shown; turned off again, it stops', async () => {
   fakeBackend({ a: {}, b: {} }, 'a')
   fakeProcesses('/h/a')
@@ -1067,7 +1117,7 @@ test('turned on in the panel, it is stored and shown; turned off again, it stops
   assert.equal(worker.host.data().storage.continueStuck, false)
 })
 
-test('on Windows, usage is read and switching works, but continue stuck sessions stays off and no process is looked up', async () => {
+test('on Windows, usage is read and switching works, but continue stuck sessions stays off and no ps runs', async () => {
   const g = globalThis as { __claudeBalancerPlatform?: string }
   g.__claudeBalancerPlatform = 'win32'
   try {
@@ -1086,6 +1136,8 @@ test('on Windows, usage is read and switching works, but continue stuck sessions
     assert.equal(procs.calls.find, 0, 'no ps on Windows')
     assert.deepEqual(procs.calls.terminated, [])
     assert.deepEqual(procs.calls.sent, [])
+    const notes = worker.host.callsOf('notifications.show') as { title: string }[]
+    assert.ok(notes.some((n) => n.title === 'Claude 额度满了：Team a'), 'the out-of-quota notice, by the account it runs on')
   } finally {
     g.__claudeBalancerPlatform = 'darwin'
   }

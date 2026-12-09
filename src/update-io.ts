@@ -15,8 +15,14 @@ const GITHUB_TIMEOUT_MS = 15_000
 const USER_AGENT = 'claude-balancer-update-check'
 
 function runCli(args: string[], timeoutMs: number): Promise<CliRun> {
+  let cli: string
+  try {
+    cli = orcaCli()
+  } catch (error) {
+    return Promise.resolve({ exitCode: null, signal: null, timedOut: false, stdout: '', stderr: error instanceof Error ? error.message : String(error) })
+  }
   return new Promise((resolve) => {
-    execFile(orcaCli(), args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(cli, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       resolve({
         exitCode: error ? (typeof error.code === 'number' ? error.code : null) : 0,
         signal: error?.signal ?? null,
