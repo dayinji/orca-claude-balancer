@@ -28,8 +28,10 @@ export type AccountAt = { team: string; fiveHour: number | null; sevenDay: numbe
  *  and the check every 30 seconds found Orca no longer reporting it at work. 'background-check':
  *  that check otherwise (moved it, dropped it, or, before 1.3.25, gave up after 30 minutes). 'went-on': while it
  *  waited, Orca reported a new turn, a turn that ended without an error, or a question for a
- *  person. 'turned-off': the person turned "Continue stuck sessions" off while it waited. */
-export type DecisionTrigger = 'stopped' | 'default-moved' | 'working' | 'background-finished' | 'background-check' | 'went-on' | 'turned-off'
+ *  person. 'turned-off': the person turned "Continue stuck sessions" off while it waited.
+ *  'quota-check': it stopped on an error while its account read near full but not used up, and the
+ *  plugin read that account again a while later (the usage numbers lag behind the limit). */
+export type DecisionTrigger = 'stopped' | 'default-moved' | 'working' | 'background-finished' | 'background-check' | 'went-on' | 'turned-off' | 'quota-check'
 
 export const DECISION_TRIGGERS: readonly DecisionTrigger[] = [
   'stopped',
@@ -38,15 +40,17 @@ export const DECISION_TRIGGERS: readonly DecisionTrigger[] = [
   'background-finished',
   'background-check',
   'went-on',
-  'turned-off'
+  'turned-off',
+  'quota-check'
 ]
 
 /** 'moved': its process was ended and Orca resumed it on the default. 'resumed': it waited, its
  *  process was gone (Orca cleared it away), and “Continue” made Orca start it on the default.
  *  'failed': a step of either failed (`reason`: the step; the detail of a session whose process was
  *  gone starts “its process was gone;”). 'skipped': left alone (`reason`: a StuckSkip, or 'still-out': it
- *  went on in name only and keeps waiting, its process still on the used-up account). 'unchecked':
- *  not looked into, as no account is used up, so no stop can be the limit. 'error': its processes
+ *  went on in name only and keeps waiting, its process still on the used-up account; 'near-full':
+ *  its account read near full, not used up, and is read again in a while). 'unchecked':
+ *  not looked into, as no account is used up or near it, so no stop can be the limit. 'error': its processes
  *  could not be listed (`reason` 'exception': something else went wrong). 'notice': it stopped at
  *  the limit and the plugin did not take it in hand (`notice` says whether the out-of-quota
  *  notification went out). 'not-limit': it ended on an error that is not the usage limit.
@@ -204,7 +208,12 @@ export function decisionTone(d: DecisionRecord): DecisionTone {
   if (d.result === 'dropped' && (d.reason === 'background' || d.reason === 'unsure')) return 'warn'
   if (
     d.result === 'skipped' &&
-    (d.reason === 'same-account' || d.reason === 'default-full' || d.reason === 'no-default' || d.reason === 'background' || d.reason === 'still-out')
+    (d.reason === 'same-account' ||
+      d.reason === 'default-full' ||
+      d.reason === 'no-default' ||
+      d.reason === 'background' ||
+      d.reason === 'still-out' ||
+      d.reason === 'near-full')
   ) {
     return 'wait'
   }
@@ -235,7 +244,7 @@ export function decisionText(d: DecisionRecord): string {
               ? tr(`Orca started it again, but not on ${def}`, `Orca 把它接起来了，但用的不是 ${def}`)
               : tr('Its process ended, but Orca did not start it again', '进程已结束，但 Orca 没把它接起来')
     case 'unchecked':
-      return tr('Not looked into: no account is used up', '没细查：没有哪个号用满')
+      return tr('Not looked into: no account is used up or near it', '没细查：没有哪个号用满或快满')
     case 'error':
       return d.reason === 'exception' ? tr('Something went wrong; see the note', '出错了，见记录') : tr('Could not list its processes', '读不到它的进程')
     case 'notice': {
@@ -295,6 +304,11 @@ export function decisionText(d: DecisionRecord): string {
       return tr(`Still waits: its process is still on ${acc}, which is used up`, `继续等：它的进程还在用满了的 ${acc} 上`)
     case 'has-room':
       return tr(`Left alone: ${acc} still has quota, so not the limit`, `没动：${acc} 还有额度，不是撞上限`)
+    case 'near-full':
+      return tr(
+        `Waits: ${acc} reads nearly used up and its numbers may lag; read again in a minute or two`,
+        `先等着：${acc} 读数快满了，用量数字可能慢一拍，过一两分钟重读再看`
+      )
     case 'not-orca':
       return tr(`Left alone: not signed in to an Orca account${sent}`, `没动：登录的不是 Orca 里的账号${sent}`)
     case 'no-process':
@@ -342,7 +356,9 @@ export function decisionDetails(d: DecisionRecord, when: (at: number) => string)
               ? tr('Orca reported it going on while it waited (a new turn, or one that ended well)', '等的时候 Orca 报它又有动静（新的一轮，或一轮正常结束）')
               : d.trigger === 'turned-off'
                 ? tr('the switch was turned off', '开关被关掉了')
-                : tr('its turn ended on an error', '这一轮报错结束')
+                : d.trigger === 'quota-check'
+                  ? tr('it stopped while its account read nearly used up; the account was read again later', '停下时它的号读数快满了，过一会儿重读了用量')
+                  : tr('its turn ended on an error', '这一轮报错结束')
   rows.push({ label: tr('Why now', '起因'), value: trigger })
   if (d.worker !== null) rows.push({ label: tr('Session', '会话'), value: d.worker ? tr('worker with its task open', '有派发任务的 worker') : tr('chat', '聊天') })
   if (d.account) rows.push({ label: tr('Its account', '它的号'), value: displayTeam(d.account.team), numbers: leftText(d.account) })

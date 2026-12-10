@@ -88,6 +88,13 @@ const POLL_MS = 1_000
 /** At or past this percent the account is out (the usage endpoint rounds, so 99 counts). */
 const FULL = 99
 
+/** At or past these percents an account that is not out yet may already be at its limit: the
+ *  usage endpoint lags behind the limit itself. On 12-10 sessions stopped at a 5-hour limit while
+ *  the endpoint still read 90% (it read 100% 9 seconds later) and 98% (for about 3 minutes). A
+ *  weekly window (7d, Fable) moves about a fifth as fast, so it is near only much closer to full. */
+export const NEAR_FIVE_HOUR = 85
+export const NEAR_WEEKLY = 95
+
 const PANE_PREFIX = 'structured-agent-session-'
 
 /** The Orca session id in a chat's pane key (`structured-agent-session-<id>:<tab>`), or null for
@@ -234,6 +241,20 @@ export function outOfQuota(row: AccountUsage, model: string | null): boolean {
   return !!model && isFable(model) && (fableQuota(row)?.used ?? 0) >= FULL
 }
 
+/** Not out of quota for a session on `model`, but close enough that a stop on an error may be the
+ *  limit with the numbers lagging behind: 5h at NEAR_FIVE_HOUR or more, 7d (or Fable, for a Fable
+ *  session) at NEAR_WEEKLY or more. Unknown numbers are not near. */
+export function nearFull(row: AccountUsage, model: string | null): boolean {
+  if (outOfQuota(row, model)) return false
+  if ((row.fiveHour ?? 0) >= NEAR_FIVE_HOUR || (row.sevenDay ?? 0) >= NEAR_WEEKLY) return true
+  return !!model && isFable(model) && (fableQuota(row)?.used ?? 0) >= NEAR_WEEKLY
+}
+
+/** What an account had used, for the log and the history: "5h 98%, 7d 77%". */
+function usedText(row: AccountUsage): string {
+  return `5h ${row.fiveHour ?? '?'}%, 7d ${row.sevenDay ?? '?'}%`
+}
+
 /** Out of quota for a session on `model` (outOfQuota), counting a window as used up only until its
  *  reset time, as the numbers may be a few minutes old. */
 export function stillOut(row: AccountUsage, model: string | null, now: number): boolean {
@@ -269,14 +290,18 @@ export function accountOfHomes(
 }
 
 /** Whether a turn that ended on an error ended at the usage limit, for the out-of-quota notice.
- *  `out` is the full account to name, null when only the terminal's text says so. */
-export type LimitStop = { limit: true; out: AccountUsage | null } | { limit: false; why: string }
+ *  `out` is the full account to name, null when only the terminal's text says so. `near`: not
+ *  the limit by the numbers, but the account reads near its 5-hour limit (nearFull), so the
+ *  numbers may lag; the stop is looked at again with new ones. */
+export type LimitStop = { limit: true; out: AccountUsage | null } | { limit: false; why: string; near?: AccountUsage }
 
-/** Orca reports every error the same way (main agent done, outcome failure) without saying which,
- *  so: Claude in a terminal stopped at the limit when its terminal shows Claude's limit message; a
- *  chat or worker did when the account its process runs on is out of 5-hour quota, or, with no
- *  process to go by, when the default it started on is. Anything else (a network or API error) is
- *  not the limit. */
+/** Orca records why a turn stopped (its journal has `usageLimitReached`, with the reset time), but
+ *  its plugin API does not pass that on: a stop arrives as main agent done, outcome failure, the
+ *  same for every error, and neither `agents.list` nor `orca agent read` says more. So: Claude in a
+ *  terminal stopped at the limit when its terminal shows Claude's limit message; a chat or worker
+ *  did when the account its process runs on is out of 5-hour quota, or, with no process to go by,
+ *  when the default it started on is. Anything else (a network or API error) is not the limit,
+ *  though one on an account near its 5-hour limit is marked `near`. */
 export function limitStop(input: {
   terminal: boolean
   /** The terminal shows a usage-limit message (terminals only). */
@@ -294,7 +319,8 @@ export function limitStop(input: {
   const row = input.account ?? input.before
   if (!row) return { limit: false, why: 'no account to go by' }
   if (!full(row)) {
-    return { limit: false, why: `${input.account ? 'its account' : 'the default'} ${row.team} has 5h left (${row.fiveHour ?? '?'}% used)` }
+    const why = `${input.account ? 'its account' : 'the default'} ${row.team} has 5h left (${row.fiveHour ?? '?'}% used)`
+    return (row.fiveHour ?? 0) >= NEAR_FIVE_HOUR && !row.locked ? { limit: false, why, near: row } : { limit: false, why }
   }
   return { limit: true, out: row }
 }
@@ -342,6 +368,7 @@ export type StuckSkip =
   | 'many-processes'
   | 'not-orca'
   | 'has-room'
+  | 'near-full'
   | 'tried'
   | 'gave-up'
   | 'no-default'
@@ -361,7 +388,9 @@ export type StuckVerdict =
 /** Whether to end the session's process now so Orca resumes it on the default. Acts only when the
  *  person turned it on; the turn ended on an error (not running, not asking a person); exactly one
  *  Orca chat process runs the session, signed in to an Orca account that is out of quota and is
- *  not the default; that process has not had its try; and the default has room. What still runs
+ *  not the default; that process has not had its try; and the default has room. An account that is
+ *  not out but reads near full is 'near-full', not 'has-room': the numbers may lag behind the limit,
+ *  and the worker looks at the stop again once they catch up. What still runs
  *  of the ended turn does not hold it back: Monitors and waits are stopped (the agent is told to
  *  start them again if it needs them), background commands are left running, and subagents end
  *  with the process, as they cannot reach the model on a used-up account anyway. It waits only
@@ -385,7 +414,12 @@ export function stuckVerdict(input: StuckInput): StuckVerdict {
   const fromId = proc.configDir ? input.accountByHome.get(proc.configDir) : undefined
   const from = fromId ? input.rows.find((r) => r.id === fromId) : undefined
   if (!fromId || !from) return skip('not-orca', `pid ${proc.pid} is not signed in to an Orca account`, { proc })
-  if (!outOfQuota(from, proc.model)) return skip('has-room', `${from.team} still has quota`, { proc, from })
+  if (!outOfQuota(from, proc.model)) {
+    if (nearFull(from, proc.model)) {
+      return skip('near-full', `${from.team} reads near full (${usedText(from)}), not used up; its numbers may lag behind the limit`, { proc, from })
+    }
+    return skip('has-room', `${from.team} still has quota`, { proc, from })
+  }
   if (input.gaveUp) return skip('gave-up', 'an earlier try failed', { proc, from })
   if (input.tried.has(proc.pid)) return skip('tried', `pid ${proc.pid} already had its try`, { proc, from })
   if (!input.defaultId) return skip('no-default', 'the default is Claude’s own sign-in', { proc, from })

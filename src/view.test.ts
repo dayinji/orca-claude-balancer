@@ -607,7 +607,7 @@ test('settings page: opened, decisions read newest first, by day, one plain line
   const lines = [...html.matchAll(/<li class="(dday|dc)[^"]*">([^]*?)(?=<li class="d|<\/ol>)/g)].map((m) => textOf(m[2].split('<div class="more">')[0]))
   assert.deepEqual(lines, [
     '今天',
-    '15:10 Port the parser 没细查：没有哪个号用满 &#8288; ×3',
+    '15:10 Port the parser 没细查：没有哪个号用满或快满 &#8288; ×3',
     '14:50 Port the parser 先等着：Team a 还是默认号；已发通知提醒你',
     '昨天',
     '13:20 Old chat 报错结束，不是额度上限'

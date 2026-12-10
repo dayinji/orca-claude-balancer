@@ -2020,8 +2020,8 @@ test('a chat whose turn ended on another error gets no notice', async () => {
   )
 })
 
-test('with no account out of 5-hour quota, an error is never the limit, and no process is looked up', async () => {
-  fakeBackend({ a: { fiveHour: 98 }, b: { fiveHour: 10 } }, 'a')
+test('with no account out of 5-hour quota or near it, an error is never the limit, and no process is looked up', async () => {
+  fakeBackend({ a: { fiveHour: 84 }, b: { fiveHour: 10 } }, 'a')
   const procs = fakeProcesses('/h/a')
   worker = await mountWorker(main, { host: seenHost({ settings: { autoFailover: false }, results: chatListed }) })
   await worker.request('usage.get')
@@ -2635,4 +2635,249 @@ test('a bot chat kept waiting by 1.3.25 as “Claude 会话” is renamed at sta
     [BOT_CHAT, 'moved']
   ])
   assert.ok(!worker.logs.some((l) => l.includes('Claude 会话')))
+})
+
+// 1.3.29: a stop on an error while its account reads near full. The usage endpoint lags behind the
+// limit itself: on 12-10 sessions stopped at a 5-hour limit while it still read 90% (14:33:46; the
+// same poll read 100% 9 seconds later) and 98% (20:51; a worker then sat on the used-up account for
+// 2 h 14 min, another for 18 min).
+
+/** Counts each account's usage reads from here on. */
+function countReads(): Record<string, number> {
+  const b = (globalThis as { __claudeBalancerBackend?: Backend }).__claudeBalancerBackend!
+  const reads: Record<string, number> = {}
+  const usage = b.usage.bind(b)
+  b.usage = async (account) => {
+    reads[account.id] = (reads[account.id] ?? 0) + 1
+    return await usage(account)
+  }
+  return reads
+}
+
+/** The look at sessions whose account is read again, when armed (a minute and a half away). */
+const roomArmed = (procs: ReturnType<typeof fakeProcesses>) => procs.armed().filter((ms) => ms > 85_000 && ms <= 90_000).length
+
+const SEC = 1_000
+
+test('replay 12-10 20:51: a worker stops while its account still reads 98%: no “not the limit”, read again, moved once it reads used up', async () => {
+  // The default had moved on to b; the worker's process stayed on a, which read 98%.
+  const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 98, sevenDay: 77 }, b: { fiveHour: 0, sevenDay: 17 } }
+  fakeBackend(usage, 'b')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  const w = worker
+  await w.request('usage.refresh')
+  const reads = countReads()
+  // A minute later it stops: a is read again at once, and still reads 98%.
+  await later(MIN, () => w.emit('agent.status.changed', stopped()))
+  assert.equal(reads.a, 1, 'its account read again before deciding')
+  assert.deepEqual(procs.calls.terminated, [])
+  assert.deepEqual(host.callsOf('notifications.show'), [])
+  let list = decisionsOf(w)
+  assert.deepEqual(list.map((d) => [d.trigger, d.result, d.reason ?? null, d.notice ?? null]), [['stopped', 'skipped', 'near-full', null]])
+  assert.match(list[0].detail, /^Team a reads 98% 5h, 77% 7d, near full but not used up, and its numbers may lag behind the limit; read again in 90 s/)
+  assert.equal(roomArmed(procs), 1, 'looked at again in 90 seconds')
+  // 90 seconds later: still 98%. Nothing is moved, nothing new is kept, it is looked at again.
+  await later(MIN + 90 * SEC, () => procs.tick())
+  assert.equal(reads.a, 2)
+  assert.deepEqual(procs.calls.terminated, [])
+  assert.equal(decisionsOf(w).length, 1)
+  assert.equal(roomArmed(procs), 1)
+  // The endpoint catches up: a reads 100% at the next look, and the worker moves to b.
+  usage.a = { fiveHour: 100, sevenDay: 77 }
+  await later(MIN + 180 * SEC, () => procs.tick())
+  assert.equal(reads.a, 3)
+  assert.deepEqual(procs.calls.terminated, [601])
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
+  list = decisionsOf(w)
+  assert.deepEqual(
+    list.map((d) => [d.trigger, d.result, d.reason ?? null]),
+    [
+      ['stopped', 'skipped', 'near-full'],
+      ['quota-check', 'moved', null]
+    ]
+  )
+  assert.deepEqual(list[1].account, { team: 'Team a', fiveHour: 100, sevenDay: 77 })
+  assert.ok(w.logs.includes('continue: Port the parser: ending pid 601 on Team a (claude-opus-5-5) with SIGTERM, to resume it on Team b (its account was read again)'))
+  assert.deepEqual(host.callsOf('notifications.show'), [], 'a move that worked needs nobody')
+  assert.equal(roomArmed(procs), 0, 'nothing left to look at')
+  assert.ok(list.every((d) => d.notice !== 'not-limit'))
+})
+
+test('replay 12-10 14:33: the default reads 90% from a few seconds before; read again at the stop, it is used up: failover and move at once', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 90, sevenDay: 58 }, b: { fiveHour: 21, sevenDay: 38 } }
+  const selected = fakeBackend(usage, 'a')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  const w = worker
+  await w.request('usage.refresh')
+  // The limit is reached; the plugin's numbers are 30 seconds old.
+  usage.a = { fiveHour: 100, sevenDay: 61 }
+  await later(30 * SEC, () => w.emit('agent.status.changed', stopped()))
+  assert.deepEqual(selected, ['b'], 'the read found a used up: failover')
+  assert.deepEqual(procs.calls.terminated, [601])
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, '继续']])
+  assert.deepEqual(decisionsOf(w).map((d) => [d.trigger, d.result]), [['stopped', 'moved']])
+  assert.equal(roomArmed(procs), 0)
+})
+
+test('replay 12-10 14:33 with the numbers lagging longer: the chat’s process is gone by its next report; once its account reads used up, one “Continue”', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 90, sevenDay: 58 }, b: { fiveHour: 21, sevenDay: 38 } }
+  const selected = fakeBackend(usage, 'a')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ storage: { continueStuck: true }, results: listed('done') })
+  worker = await mountWorker(main, { host })
+  const w = worker
+  await w.request('usage.refresh')
+  await later(30 * SEC, () => w.emit('agent.status.changed', stopped()))
+  assert.deepEqual(procs.calls.terminated, [])
+  assert.equal(roomArmed(procs), 1)
+  // 9 seconds later the poll reads a used up and fails over; Orca then ends the idle chat's process
+  // and reports the stop again, with no process left.
+  usage.a = { fiveHour: 100, sevenDay: 61 }
+  procs.gone()
+  await later(45 * SEC, () => w.emit('agent.status.changed', stopped()))
+  assert.deepEqual(selected, ['b'])
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, RESUME_ZH]], 'one “Continue”: it stopped at a’s limit, its process is gone')
+  assert.deepEqual(
+    decisionsOf(w).map((d) => [d.trigger, d.result, d.reason ?? null]),
+    [
+      ['stopped', 'skipped', 'near-full'],
+      ['stopped', 'resumed', null]
+    ]
+  )
+  assert.equal(roomArmed(procs), 0)
+  assert.deepEqual(limitNotes(w), [])
+})
+
+test('with continue stuck sessions off, the out-of-quota notice waits for the account to be read again, then goes out', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 98 }, b: { fiveHour: 0 } }
+  fakeBackend(usage, 'b')
+  const procs = fakeProcesses('/h/a')
+  const host = seenHost({ results: listed('done') })
+  worker = await mountWorker(main, { host })
+  const w = worker
+  await w.request('usage.refresh')
+  await later(MIN, () => w.emit('agent.status.changed', stopped()))
+  assert.deepEqual(limitNotes(w), [])
+  assert.deepEqual(decisionsOf(w).map((d) => [d.trigger, d.result, d.reason ?? null, d.notice ?? null]), [['stopped', 'skipped', 'near-full', null]])
+  usage.a = { fiveHour: 100 }
+  await later(MIN + 90 * SEC, () => procs.tick())
+  assert.deepEqual(limitNotes(w).map((n) => n.title), ['Claude 额度满了：Team a'])
+  const list = decisionsOf(w)
+  assert.deepEqual(list.at(-1) && [list.at(-1)!.trigger, list.at(-1)!.result, list.at(-1)!.notice], ['quota-check', 'notice', 'sent'])
+  assert.deepEqual(procs.calls.terminated, [], 'nothing is ended with the switch off')
+  assert.equal(roomArmed(procs), 0)
+})
+
+test('an account that keeps reading 98% for four looks (6 minutes): then it was not the limit, kept once, and nothing more is read', async () => {
+  fakeBackend({ a: { fiveHour: 98 }, b: { fiveHour: 0 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  const w = worker
+  await w.request('usage.refresh')
+  const reads = countReads()
+  await later(MIN, () => w.emit('agent.status.changed', stopped()))
+  for (let i = 1; i <= 4; i++) await later(MIN + i * 90 * SEC, () => procs.tick())
+  assert.equal(reads.a, 5, 'read at the stop and at each of the four looks')
+  assert.deepEqual(procs.calls.terminated, [])
+  const list = decisionsOf(w)
+  assert.deepEqual(
+    list.map((d) => [d.trigger, d.result, d.reason ?? null, d.notice ?? null]),
+    [
+      ['stopped', 'skipped', 'near-full', null],
+      ['quota-check', 'skipped', 'has-room', 'not-limit']
+    ]
+  )
+  assert.match(list[1].detail, /^read again 4 times over 6 min, Team a still reads 98% 5h, 0% 7d, not used up: not the limit$/)
+  assert.equal(roomArmed(procs), 0)
+  await later(MIN + 10 * 90 * SEC, () => procs.tick())
+  assert.equal(reads.a, 5)
+})
+
+test('a session that goes on by itself is no longer looked at; a turn that ends at once (a subagent report) does not count as going on', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 98 }, b: { fiveHour: 0 } }
+  fakeBackend(usage, 'b')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  const w = worker
+  await w.request('usage.refresh')
+  const turn = (state: 'working' | 'done', at: number, outcome?: 'success') => ({
+    ...stopped(),
+    state,
+    mainAgent: { state, ...(outcome ? { outcome } : {}), stateStartedAt: at }
+  })
+  await later(MIN, () => w.emit('agent.status.changed', stopped()))
+  // A subagent's report: a turn that Claude ends 20 ms after it began, reported as ended well.
+  await w.emit('agent.status.changed', turn('working', 5_000))
+  await w.emit('agent.status.changed', turn('done', 5_020, 'success'))
+  assert.equal(roomArmed(procs), 1, 'still looked at again')
+  usage.a = { fiveHour: 100 }
+  await later(MIN + 90 * SEC, () => procs.tick())
+  assert.deepEqual(procs.calls.terminated, [601], 'moved once its account reads used up')
+  await w.deactivate()
+  // Someone sends it a message and the turn runs a minute and ends well: it went on.
+  fakeBackend({ a: { fiveHour: 98 }, b: { fiveHour: 0 } }, 'b')
+  const again = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  const w2 = worker
+  await w2.request('usage.refresh')
+  await later(MIN, () => w2.emit('agent.status.changed', stopped()))
+  await w2.emit('agent.status.changed', turn('working', 5_000))
+  await w2.emit('agent.status.changed', turn('done', 65_000, 'success'))
+  assert.equal(roomArmed(again), 0)
+  const list = decisionsOf(w2)
+  assert.deepEqual(list.at(-1) && [list.at(-1)!.trigger, list.at(-1)!.result, list.at(-1)!.reason], ['went-on', 'dropped', 'continued'])
+  assert.match(list.at(-1)!.detail, /^a turn of it ran 60 s and ended without an error/)
+})
+
+test('the normal path is unchanged: an account already read used up is acted on at once, with no read again and nothing armed', async () => {
+  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 10 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  const w = worker
+  await w.request('usage.refresh')
+  const reads = countReads()
+  await later(MIN, () => w.emit('agent.status.changed', stopped()))
+  assert.deepEqual(procs.calls.terminated, [601])
+  assert.deepEqual(reads, {}, 'no extra read')
+  assert.deepEqual(procs.armed(), [])
+  assert.deepEqual(decisionsOf(w).map((d) => [d.trigger, d.result]), [['stopped', 'moved']])
+})
+
+test('an error on an account far from full is still not the limit: no read again, nothing armed', async () => {
+  // Another account near full makes the plugin look the process up; its own account has room.
+  fakeBackend({ a: { fiveHour: 40 }, b: { fiveHour: 10 }, c: { fiveHour: 90 } }, 'b')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { continueStuck: true }, results: listed('done') }) })
+  const w = worker
+  await w.request('usage.refresh')
+  const reads = countReads()
+  await later(MIN, () => w.emit('agent.status.changed', stopped()))
+  assert.equal(procs.calls.find > 0, true)
+  assert.deepEqual(reads, {})
+  assert.deepEqual(procs.armed(), [])
+  assert.deepEqual(decisionsOf(w).map((d) => [d.result, d.reason ?? null, d.notice ?? null]), [['skipped', 'has-room', 'not-limit']])
+})
+
+test('with notifications off too: a chat whose process is gone while its account still reads near full keeps being looked at, then gets one “Continue”', async () => {
+  const usage: Record<string, Partial<AccountUsage>> = { a: { fiveHour: 98 }, b: { fiveHour: 0 } }
+  fakeBackend(usage, 'b')
+  const procs = fakeProcesses('/h/a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { notifyOnLimit: false }, storage: { continueStuck: true }, results: listed('done') }) })
+  const w = worker
+  await w.request('usage.refresh')
+  await later(MIN, () => w.emit('agent.status.changed', stopped()))
+  // Orca ends its process and reports the stop again; a still reads 98%.
+  procs.gone()
+  await later(MIN + 20 * SEC, () => w.emit('agent.status.changed', stopped()))
+  assert.equal(roomArmed(procs), 1, 'still looked at again')
+  assert.deepEqual(procs.calls.sent, [])
+  usage.a = { fiveHour: 100 }
+  await later(MIN + 90 * SEC, () => procs.tick())
+  assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, RESUME_ZH]])
+  assert.deepEqual(decisionsOf(w).at(-1) && [decisionsOf(w).at(-1)!.trigger, decisionsOf(w).at(-1)!.result], ['quota-check', 'resumed'])
+  assert.deepEqual(w.host.callsOf('notifications.show'), [])
 })

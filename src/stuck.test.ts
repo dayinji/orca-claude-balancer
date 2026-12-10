@@ -18,6 +18,7 @@ import {
   limitEpisode,
   limitStop,
   moveFailedNotice,
+  nearFull,
   moveSession,
   orcaSessionOf,
   outOfQuota,
@@ -168,6 +169,33 @@ test('does nothing unless exactly one Orca chat process signed in to an Orca acc
 
 test('does nothing when the session’s own account still has quota (it stopped for another reason)', () => {
   assert.equal(skipOf({ rows: [row('a', { fiveHour: 80 }), row('b')] }), 'has-room')
+})
+
+test('12-10: an account that reads near full may already be at its limit; that is a skip of its own, not has-room', () => {
+  // 14:33:46 the account read 5h 90%, 9 seconds before the same poll read 100%; 20:51 it read 98%.
+  for (const fiveHour of [90, 98]) {
+    const verdict = stuckVerdict(input({ rows: [row('a', { fiveHour, sevenDay: 77 }), row('b')] }))
+    assert.equal(verdict.act, false)
+    if (!verdict.act) {
+      assert.equal(verdict.skip, 'near-full', `5h ${fiveHour}%`)
+      assert.equal(verdict.from?.id, 'a')
+      assert.equal(verdict.proc?.pid, 601)
+      assert.equal(verdict.detail, `Team a reads near full (5h ${fiveHour}%, 7d 77%), not used up; its numbers may lag behind the limit`)
+    }
+  }
+  // Near: 5h from 85%; a weekly window, which moves about a fifth as fast, from 95%.
+  assert.equal(nearFull(row('a', { fiveHour: 85 }), 'claude-opus-5-5'), true)
+  assert.equal(nearFull(row('a', { fiveHour: 84 }), 'claude-opus-5-5'), false)
+  assert.equal(nearFull(row('a', { sevenDay: 95 }), 'claude-opus-5-5'), true)
+  assert.equal(nearFull(row('a', { sevenDay: 94 }), 'claude-opus-5-5'), false)
+  const fable = row('a', { modelQuotas: [{ model: 'fable', used: 96, resetsAt: null }] })
+  assert.equal(nearFull(fable, 'claude-fable-5-2'), true)
+  assert.equal(nearFull(fable, 'claude-opus-5-5'), false, 'Fable counts only for a Fable session')
+  // Out is not near: it is decided as out. Unknown numbers are neither.
+  assert.equal(nearFull(row('a', { fiveHour: 99 }), 'claude-opus-5-5'), false)
+  assert.equal(nearFull(row('a', { locked: 'billing', fiveHour: 90 }), 'claude-opus-5-5'), false)
+  assert.equal(nearFull(row('a', { fiveHour: null, sevenDay: null }), 'claude-opus-5-5'), false)
+  assert.equal(skipOf({ rows: [row('a', { fiveHour: 84 }), row('b')] }), 'has-room')
 })
 
 test('a Fable session counts its account out once Fable is used up, and needs Fable on the default', () => {
@@ -483,6 +511,24 @@ test('a chat stopped at the limit when its own account is out of 5-hour quota; w
   assert.equal(limitStop({ terminal: false, shown: false, account: row('a', { fiveHour: 99 }), before: null }).limit, true)
   assert.equal(limitStop({ terminal: false, shown: false, account: row('a', { fiveHour: 98 }), before: null }).limit, false)
   assert.equal(limitStop({ terminal: false, shown: false, account: row('a', { fiveHour: null }), before: null }).limit, false)
+})
+
+test('a stop on an account near its 5-hour limit is not the limit by the numbers, but is marked near, to be looked at again', () => {
+  const near = row('a', { fiveHour: 98 })
+  assert.deepEqual(limitStop({ terminal: false, shown: false, account: near, before: null }), {
+    limit: false,
+    why: 'its account Team a has 5h left (98% used)',
+    near
+  })
+  const nearDefault = row('b', { fiveHour: 90 })
+  assert.deepEqual(limitStop({ terminal: false, shown: false, account: null, before: nearDefault }), {
+    limit: false,
+    why: 'the default Team b has 5h left (90% used)',
+    near: nearDefault
+  })
+  assert.equal('near' in limitStop({ terminal: false, shown: false, account: row('a', { fiveHour: 84 }), before: null }), false)
+  // The notice is about the 5-hour limit: a near-full week alone does not mark it.
+  assert.equal('near' in limitStop({ terminal: false, shown: false, account: row('a', { fiveHour: 40, sevenDay: 97 }), before: null }), false)
 })
 
 test('Claude in a terminal stopped at the limit only when its terminal shows the limit message', () => {

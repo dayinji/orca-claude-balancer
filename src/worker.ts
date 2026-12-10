@@ -76,6 +76,8 @@ import {
   limitEpisode,
   limitStop,
   moveFailedNotice,
+  NEAR_FIVE_HOUR,
+  nearFull,
   moveSession,
   noticeTail,
   orcaSessionOf,
@@ -171,6 +173,18 @@ const BACKGROUND_CHECK_MS = 30_000
 /** A waiting session found without a process is looked at again this long after (goneVerdict), so
  *  that Orca has closed its pane (a chat closed or archived, a worker stopped) or started it again. */
 const GONE_SETTLE_MS = 15_000
+/** A session that stopped on an error while its account read near full but not used up (stuck.ts
+ *  nearFull) is looked at again this often, that account read again first, at most ROOM_CHECKS
+ *  times: the usage endpoint lags behind the limit itself (12-10: 90% read 9 seconds before the
+ *  same account read 100%; 98% read for about 3 minutes after its sessions stopped at the limit). */
+const ROOM_CHECK_MS = 90_000
+const ROOM_CHECKS = 4
+/** An account near full is read again before a stop on it is decided, unless it was read within this long. */
+const FRESH_MS = 10_000
+/** A turn that ends without an error this soon after it began does not count as the session going
+ *  on: a subagent's report after a stop at the limit starts a turn that Claude ends at once,
+ *  without reaching the model, and Orca reports it as ended well (1.3.20). */
+const INSTANT_TURN_MS = 5_000
 /** How the decision history marks “Continue” sent to a session whose process was gone. */
 const GONE_PREFIX = 'its process was gone; '
 /** Bot chats' titles (`orca bot chats`) are read again after this long: several sessions stopping
@@ -214,7 +228,9 @@ type Settings = Rules & {
   notifyOnLimit: boolean
 }
 
-type RefreshOptions = { autoSelect?: boolean; currentOnly?: boolean }
+/** `currentOnly`: read only the current default (the fast poll). `accountId`: read only that
+ *  account (before a stop on it is decided). Either way no auto-select runs. */
+type RefreshOptions = { autoSelect?: boolean; currentOnly?: boolean; accountId?: string }
 
 /** Tests swap the keychain, CLI and network for a fake through this global. */
 function backend(): Backend {
@@ -249,13 +265,54 @@ type NameSubject = { workspaceId: string | null; terminalId?: string; sessionId?
 /** A session as Orca's `agents.list` gives it, for its name. */
 type ListedName = { title: string | null; task?: { title: string } | null }
 
+/** A stop on an error on an account that reads near full but not used up: the account (`byProcess`:
+ *  the one the session's process runs on, else the default when it stopped, standing in for it) and
+ *  the session's model. Its numbers may lag, so the stop is looked at again (RoomCheck). */
+type NearFull = { id: string; byProcess: boolean; model: string | null }
+
 /** What considering a session came to: whether "Continue stuck sessions" took it in hand (its own
- *  notice then stands for the out-of-quota one), and what it decided, for the history. */
-type Considered = { handled: boolean; part: DecisionPart | null }
+ *  notice then stands for the out-of-quota one), what it decided, for the history, and whether its
+ *  account reads near full. */
+type Considered = { handled: boolean; part: DecisionPart | null; near?: NearFull }
 
 /** The out-of-quota notice's side of a stop: sent; folded into the one already sent for this
- *  limit; none because the person need not act; or none because it was not the limit. */
-type NoticeOutcome = { notice: 'sent' | 'merged' | 'none' | 'not-limit'; why: string; account: AccountUsage | null; before: AccountUsage | null }
+ *  limit; none because the person need not act; or none because it was not the limit (`near`: by
+ *  numbers that may lag). */
+type NoticeOutcome = {
+  notice: 'sent' | 'merged' | 'none' | 'not-limit'
+  why: string
+  account: AccountUsage | null
+  before: AccountUsage | null
+  near?: NearFull
+}
+
+/** A status Orca reported for a session, as the stop handling takes it. */
+type StopPayload = {
+  workspaceId: string | null
+  terminalId?: string
+  sessionId?: string
+  paneKey: string
+  title?: string
+  state: AgentState
+  receivedAt?: number
+  mainAgent?: { state: AgentState; outcome?: string; stateStartedAt?: number }
+}
+
+/** A chat or worker that stopped on an error while its account read near full (NearFull), looked
+ *  at again every ROOM_CHECK_MS. `stop`: the stop as last reported; `since`: when it first stopped;
+ *  `checks`: looks so far; `dueAt`: the next. `latest`: what Orca reported of it since: the stop
+ *  itself, a turn at work (since `workingAt`), or a turn that ended without an error at once after
+ *  it began (INSTANT_TURN_MS), which does not mean it went on. `state`: the whole session's state
+ *  in its latest report. In memory only: it lasts a few minutes. */
+type RoomCheck = NearFull & {
+  stop: StopPayload
+  since: number
+  checks: number
+  dueAt: number
+  latest: 'stop' | 'working' | 'ended'
+  workingAt?: number
+  state: AgentState
+}
 
 /** An account's numbers without what ranking adds (and without `onCredits`, which 1.3.8 snapshots
  *  still carry). */
@@ -285,6 +342,8 @@ function num(value: unknown, fallback: number): number {
 let stopTimer: (() => void) | null = null
 /** Cancels the check on sessions waiting for background work. */
 let stopRecheck: (() => void) | null = null
+/** Cancels the next look at sessions that stopped while their account read near full. */
+let stopRoomChecks: (() => void) | null = null
 /** Cancels the next release check. */
 let stopUpdates: (() => void) | null = null
 /** `orca plugin list` is asked this many times, this far apart, before release checks stay off. */
@@ -344,6 +403,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Cancels the armed check on sessions left for background work; null when none is armed. */
   let recheck: (() => void) | null = null
   let rechecking = false
+  /** Sessions that stopped on an error while their account read near full, by Claude session id. */
+  const roomChecks = new Map<string, RoomCheck>()
+  /** Cancels the armed look at them, and when it is due; null when none is armed. */
+  let roomTimer: (() => void) | null = null
+  let roomTimerAt: number | null = null
+  let roomChecking = false
+  /** When each account was last read again before a stop was decided (freshen). */
+  const freshenedAt = new Map<string, number>()
   /** One try at a time. */
   let moving: Promise<void> = Promise.resolve()
   /** The decision history, kept in storage. */
@@ -503,10 +570,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Reads usage (every account, or only the current one on a fast poll) and, when allowed, moves
    *  the default: at once when it ran out (failover), else to a clearly better account. */
   function refresh(options: RefreshOptions = {}): Promise<Snapshot> {
-    // Answer once the next poll is armed, so the snapshot says whether fast polling is on.
+    // Answer once the next poll is armed, so the snapshot says whether fast polling is on. A read of
+    // one account before a stop is decided leaves the timer as it is, unless it moved the default.
+    const defaultWas = snapshot.currentId
     inFlight ??= doRefresh(options)
       .finally(async () => {
         inFlight = null
+        if (options.accountId !== undefined && snapshot.currentId === defaultWas) return
         await schedule().catch((error) => orca.log(`schedule failed: ${error instanceof Error ? error.message : String(error)}`))
       })
       .then(() => snapshot)
@@ -530,9 +600,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       let currentId = list.selectedId ?? list.systemTwinId
       let currentIsSystem = list.selectedId === null
       const previous = new Map(snapshot.rows.map((row) => [row.id, numbersOf(row)]))
-      const fetchNow = options.currentOnly
-        ? list.accounts.filter((a) => a.id === currentId || !previous.has(a.id))
-        : list.accounts
+      // A fast poll reads the current default, a read before a stop is decided reads that account.
+      const partial = options.currentOnly === true || options.accountId !== undefined
+      const only = options.accountId ?? currentId
+      const fetchNow = partial ? list.accounts.filter((a) => a.id === only || !previous.has(a.id)) : list.accounts
       const read = await Promise.all(fetchNow.map((a) => backend().usage(a)))
       const fetched = new Map(read.map((u) => [u.id, carryOver(u, now)]))
       let usages: AccountUsage[] = list.accounts.map(
@@ -548,9 +619,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (ranOut && !mayAct && welcome !== 'pending') {
         suggestOff(usages, currentId, ranOut.reason, ranOut.switchTo?.team ?? null)
       }
-      if (ranOut && mayAct && options.currentOnly && fetchNow.length < list.accounts.length) {
+      if (ranOut && mayAct && partial && fetchNow.length < list.accounts.length) {
         // Pick the replacement from fresh numbers, not minute-old ones.
-        return await doRefresh({ ...options, currentOnly: false })
+        return await doRefresh({ ...options, currentOnly: false, accountId: undefined })
       }
       // Moving to an account to pay with its usage credits says so: it is real money.
       const pays = activeStage(usages, currentId, rules) === 'paid' ? tr(' (pays with usage credits: real money)', '（用量付费，花真钱）') : ''
@@ -558,7 +629,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (currentId && usageRose(previous.get(currentId), fetched.get(currentId))) activity = noteActivity(activity, now, 'usage')
       // A switch that can wait and is waiting for every session to be quiet; kept over refreshes
       // that do not run auto-select (fast polls, the check when a session stops).
-      const keepsWaiting = options.currentOnly === true || options.autoSelect === false
+      const keepsWaiting = partial || options.autoSelect === false
       let waiting: Snapshot['waiting'] = mayAct && keepsWaiting ? (snapshot.waiting ?? null) : null
       if (ranOut?.switchTo && mayAct) {
         const from = usages.find((u) => u.id === currentId)?.team ?? tr('system sign-in', '系统账号')
@@ -598,7 +669,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           void needsYou(limitEpisode(row, now), allUsedNotice({ from: row?.team ?? tr('The current account', '当前账号'), reason: ranOut.reason }), 'every account is used up')
         }
         waiting = null
-      } else if (!ranOut && mayAct && (options.autoSelect ?? rules.autoSelect) && !options.currentOnly && usages.length > 0) {
+      } else if (!ranOut && mayAct && (options.autoSelect ?? rules.autoSelect) && !partial && usages.length > 0) {
         const decision = decide(usages, currentId, rules, now)
         // "Pick now" is the person asking: it never waits.
         const manual = options.autoSelect === true
@@ -627,7 +698,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
       orca.log(
-        `${options.currentOnly ? 'fast poll' : 'refresh'}: ${[...fetched.values()]
+        `${options.accountId !== undefined ? 'read again' : options.currentOnly ? 'fast poll' : 'refresh'}: ${[...fetched.values()]
           .map((u) =>
             u.error ? `${u.team} no data` : `${u.team} 5h ${pct(u.fiveHour)} 7d ${pct(u.sevenDay)}${fableLog(u)}${u.stale ? ' (old)' : ''}`
           )
@@ -1050,6 +1121,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     return !snapshot.refreshedAt || Date.now() - snapshot.refreshedAt > LIMIT_CHECK_MS
   }
 
+  /** Reads account `id` again before a stop on an error is decided, when its numbers may lag
+   *  behind the limit: it reads near full for a session on `model` (stuck.ts nearFull), and it was
+   *  not read in the last FRESH_MS. Sessions stopping together share one read. */
+  async function freshen(id: string, model: string | null): Promise<void> {
+    for (let i = 0; i < 3; i++) {
+      const row = snapshot.rows.find((r) => r.id === id)
+      if (!row || !nearFull(numbersOf(row), model)) return
+      const now = Date.now()
+      if (now - Math.max(row.fetchedAt ?? 0, freshenedAt.get(id) ?? 0) < FRESH_MS) return
+      if (inFlight) {
+        // A refresh under way may read it; look again once it is done.
+        await inFlight.catch(() => undefined)
+        continue
+      }
+      freshenedAt.set(id, now)
+      orca.log(`read again: ${row.team} reads ${pct(row.fiveHour)} 5h, ${pct(row.sevenDay)} 7d, near full, before a stop on it is decided`)
+      await refresh({ accountId: id, autoSelect: false }).catch(() => undefined)
+      return
+    }
+  }
+
   /** The out-of-quota notice for one session that needs the person: `out` is the full account
    *  (null when only the terminal shows the limit). One report per session within LIMIT_NOTICE_MS
    *  (checked and marked with no wait in between, so two reports of one stop count once: null for
@@ -1134,35 +1226,41 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  sessions" on, a chat goes to that first; when it takes the chat in hand, its own notice is
    *  the only one. Otherwise the out-of-quota notice, if the stop was the limit. What both made of
    *  the stop is kept as one decision. */
-  async function onStopped(payload: {
-    workspaceId: string | null
-    terminalId?: string
-    sessionId?: string
-    paneKey: string
-    title?: string
-    state: AgentState
-    mainAgent?: { state: AgentState; outcome?: string }
-  }): Promise<void> {
+  async function onStopped(payload: StopPayload, again = false): Promise<void> {
     const chat = !!payload.sessionId && !payload.terminalId
     const lead = payload.mainAgent?.state ?? payload.state
     const outcome = payload.mainAgent?.outcome ?? null
     if (lead !== 'done' || outcome !== 'failure') {
       // A new turn, one that ended well, or a question: it may have gone on. Its process decides.
+      if (chat) await roomReport(payload, lead, outcome)
       if (chat) await onWentOn(payload.sessionId!, outcome)
       return
     }
     // The switch is read from storage at startup.
     await loaded
+    const trigger: DecisionTrigger = again ? 'quota-check' : 'stopped'
+    // It stopped before while its account read near full: the account its process ran on then.
+    const pending = chat ? roomChecks.get(payload.sessionId!) : undefined
+    if (pending && !again) {
+      pending.stop = payload
+      pending.latest = 'stop'
+      pending.state = payload.state
+    }
+    const hint = pending ? { id: pending.id, byProcess: pending.byProcess } : null
     let part: DecisionPart | null = null
+    let near: NearFull | null = null
     if (chat && continueOn) {
-      const taken = await continueStopped(payload, lead, outcome)
+      const taken = await continueStopped(payload, lead, outcome, again ? 'its account was read again' : 'it stopped', hint?.byProcess ? hint.id : null)
       part = taken.part
+      near = taken.near ?? null
       if (taken.handled) {
-        if (part) await recordDecision(payload, 'stopped', part)
+        settleRoom(payload.sessionId!)
+        if (part) await recordDecision(payload, trigger, part)
         return
       }
     }
-    const notice = await onLimitStop(payload, part?.reason)
+    const notice = await onLimitStop(payload, part?.reason, hint)
+    near ??= notice?.near ?? null
     if (part && notice) {
       part = {
         ...part,
@@ -1181,7 +1279,186 @@ export default function activate(orca: OrcaWorkerApi): void {
         defaultAccount: accountAt(notice.before)
       }
     }
-    if (part) await recordDecision(payload, 'stopped', part)
+    if (chat) {
+      if (near && (!notice || notice.notice === 'not-limit')) part = await nearStop(payload, near, part, again)
+      else settleRoom(payload.sessionId!)
+    }
+    if (part) await recordDecision(payload, trigger, part)
+  }
+
+  /** The stop of a waiting session as Orca reported it, for a look at it again (RoomCheck). */
+  function stopOf(session: StoppedSession): StopPayload {
+    return {
+      workspaceId: session.workspaceId,
+      sessionId: session.sessionId,
+      paneKey: session.orcaSessionId ? `structured-agent-session-${session.orcaSessionId}:waiting` : '',
+      title: session.title,
+      state: session.state,
+      mainAgent: { state: session.lead, ...(session.outcome ? { outcome: session.outcome } : {}) }
+    }
+  }
+
+  /** The stop of a session is decided: no more looks at it with its account read again. */
+  function settleRoom(sessionId: string): void {
+    if (roomChecks.delete(sessionId)) armRoomCheck()
+  }
+
+  /** A stop on an error while its account reads near full, not used up (`near`), by numbers read
+   *  just now: the usage endpoint lags behind the limit, so this may well be the limit. The session
+   *  is looked at again in ROOM_CHECK_MS, that account read again first (runRoomChecks), at most
+   *  ROOM_CHECKS times; after the last it was not the limit. What to keep as its decision: that it
+   *  waits (when it first stopped, and repeats of that stop), the last look, or nothing (a look that
+   *  changed nothing). */
+  async function nearStop(payload: StopPayload, near: NearFull, part: DecisionPart | null, again: boolean): Promise<DecisionPart | null> {
+    const sessionId = payload.sessionId!
+    const was = roomChecks.get(sessionId)
+    const row = snapshot.rows.find((r) => r.id === near.id)
+    const team = row?.team ?? near.id
+    const title = await nameOf(payload)
+    const used = row ? `${pct(row.fiveHour)} 5h, ${pct(row.sevenDay)} 7d` : 'no numbers'
+    const now = Date.now()
+    if (was && was.checks >= ROOM_CHECKS) {
+      settleRoom(sessionId)
+      const minutes = Math.round((now - was.since) / 60_000)
+      const after = `read again ${was.checks} times over ${minutes} min, ${team} still reads ${used}, not used up: not the limit`
+      orca.log(`quota: ${title}: ${after}`)
+      if (part?.result === 'skipped' && part.reason === 'near-full') return { ...part, reason: 'has-room', detail: after }
+      return part ? { ...part, detail: `${part.detail}; ${after}` } : null
+    }
+    const entry: RoomCheck = {
+      // Once its process was seen on the account, that stays known when it is gone later.
+      id: was?.byProcess && !near.byProcess ? was.id : near.id,
+      byProcess: near.byProcess || !!was?.byProcess,
+      model: near.model ?? was?.model ?? null,
+      stop: payload,
+      since: was?.since ?? now,
+      checks: was?.checks ?? 0,
+      dueAt: was && !again ? was.dueAt : now + ROOM_CHECK_MS,
+      latest: 'stop',
+      state: payload.state
+    }
+    roomChecks.set(sessionId, entry)
+    armRoomCheck()
+    const detail = `${team} reads ${used}, near full but not used up, and its numbers may lag behind the limit; read again in ${Math.round(ROOM_CHECK_MS / 1000)} s (${entry.checks} of ${ROOM_CHECKS} looks so far)`
+    orca.log(`quota: ${title}: ${detail}`)
+    if (again) return null
+    return {
+      result: 'skipped',
+      reason: 'near-full',
+      detail,
+      account: part?.account ?? accountAt(row, near.model),
+      defaultAccount: part?.defaultAccount ?? (snapshot.currentIsSystem ? null : accountAt(current(), near.model)),
+      ...(near.model ? { model: near.model } : {})
+    }
+  }
+
+  /** Orca reported something other than a stop on an error for a session whose stop is to be
+   *  looked at again (RoomCheck). A turn at work is noted (nothing is done to a running turn; its
+   *  end is a report of its own). A turn that ended without an error at once after it began is
+   *  what a subagent's report starts on a used-up account, so the stop still stands. A turn that
+   *  ran and ended well, a question for a person, or a turn someone stopped: it went on, and is no
+   *  longer looked at. */
+  async function roomReport(payload: StopPayload, lead: AgentState, outcome: string | null): Promise<void> {
+    const sessionId = payload.sessionId!
+    const entry = roomChecks.get(sessionId)
+    if (!entry) return
+    entry.state = payload.state
+    const at = payload.mainAgent?.stateStartedAt ?? payload.receivedAt ?? Date.now()
+    if (lead === 'working') {
+      if (entry.latest !== 'working') {
+        entry.latest = 'working'
+        entry.workingAt = at
+      }
+      return
+    }
+    let why: string
+    if (lead === 'blocked' || lead === 'waiting') why = `it asks for a person (${lead})`
+    else if (stoppedOutcome(outcome)) why = `a turn of it was stopped (${outcome})`
+    else {
+      // Ended at once (or with no turn seen to begin): Claude never reached the model.
+      if (entry.latest !== 'working' || entry.workingAt === undefined || at - entry.workingAt < INSTANT_TURN_MS) {
+        entry.latest = 'ended'
+        return
+      }
+      why = `a turn of it ran ${Math.round((at - entry.workingAt) / 1000)} s and ended without an error`
+    }
+    settleRoom(sessionId)
+    const title = await nameOf(payload)
+    orca.log(`quota: ${title} went on (${why}); its account is no longer read again for it`)
+    const row = snapshot.rows.find((r) => r.id === entry.id)
+    await recordDecision(payload, 'went-on', {
+      result: 'dropped',
+      reason: stoppedOutcome(outcome) ? 'cancelled' : 'continued',
+      detail: `${why}, while it waited for its account to be read again`,
+      account: accountAt(row, entry.model),
+      defaultAccount: snapshot.currentIsSystem ? null : accountAt(current(), entry.model),
+      ...(entry.model ? { model: entry.model } : {})
+    })
+  }
+
+  /** Arms the next look at the sessions whose account is to be read again, for when the first of
+   *  them is due; cancels it once none is left. */
+  function armRoomCheck(): void {
+    if (mine !== generation || roomChecks.size === 0) {
+      roomTimer?.()
+      roomTimer = null
+      roomTimerAt = null
+      return
+    }
+    const due = Math.min(...[...roomChecks.values()].map((e) => e.dueAt))
+    if (roomTimer && roomTimerAt !== null && roomTimerAt <= due) return
+    roomTimer?.()
+    roomTimerAt = due
+    roomTimer = stuckIo().later(Math.max(1_000, due - Date.now()), () => {
+      roomTimer = null
+      roomTimerAt = null
+      if (mine !== generation) return
+      void runRoomChecks()
+        .catch((error) => orca.log(`quota: looking again failed (${error instanceof Error ? error.message : String(error)})`))
+        .finally(armRoomCheck)
+    })
+  }
+  stopRoomChecks = () => {
+    roomTimer?.()
+    roomTimer = null
+    roomTimerAt = null
+  }
+
+  /** Looks again at each session that is due (RoomCheck): its stop is decided anew, as when it
+   *  was first reported, with its account read again first. While a turn of it is at work nothing
+   *  is decided; that look still counts. */
+  async function runRoomChecks(): Promise<void> {
+    if (roomChecking) return
+    roomChecking = true
+    try {
+      for (const [sessionId, entry] of [...roomChecks]) {
+        // Due within a few seconds counts as due: one timer serves sessions that stopped together.
+        if (roomChecks.get(sessionId) !== entry || entry.dueAt > Date.now() + 5_000) continue
+        entry.checks++
+        entry.dueAt = Date.now() + ROOM_CHECK_MS
+        if (entry.latest === 'working') {
+          const title = await nameOf(entry.stop)
+          if (entry.checks < ROOM_CHECKS) {
+            orca.log(`quota: ${title}: a turn of it is at work; looked again later`)
+            continue
+          }
+          settleRoom(sessionId)
+          orca.log(`quota: ${title}: a turn of it has been at work since; its account is no longer read again for it`)
+          await recordDecision(entry.stop, 'quota-check', {
+            result: 'dropped',
+            reason: 'continued',
+            detail: `a turn of it has been at work since it stopped; ${entry.checks} looks, no longer read again`,
+            account: accountAt(snapshot.rows.find((r) => r.id === entry.id), entry.model),
+            defaultAccount: snapshot.currentIsSystem ? null : accountAt(current(), entry.model),
+            ...(entry.model ? { model: entry.model } : {})
+          })
+          continue
+        }
+        await onStopped({ ...entry.stop, state: entry.state }, true)
+      }
+    } finally {
+      roomChecking = false
+    }
   }
 
   /** "Continue stuck sessions": a chat whose turn ended on an error, stuck at its account's limit
@@ -1191,16 +1468,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function continueStopped(
     payload: { workspaceId: string | null; sessionId?: string; paneKey: string; title?: string; state: AgentState },
     lead: AgentState,
-    outcome: string
+    outcome: string,
+    trigger: string,
+    ranOn: string | null
   ): Promise<Considered> {
     if (snapshotStale()) await refresh({ autoSelect: false })
-    // No account is out of quota (for any model): no session can be stuck at a limit, so no `ps`.
-    if (!snapshot.rows.some((row) => outOfQuota(row, 'fable'))) {
+    // No account is out of quota or near it (for any model): no session can be stuck at a limit,
+    // so no `ps`.
+    if (!snapshot.rows.some((row) => outOfQuota(row, 'fable') || nearFull(numbersOf(row), 'fable'))) {
       return {
         handled: false,
         part: {
           result: 'unchecked',
-          detail: 'no account is used up (5h, 7d and Fable all under 99%, none locked), so its process was not looked up',
+          detail: `no account is used up or near it (5h under ${NEAR_FIVE_HOUR}%, 7d and Fable under 95%, none locked), so its process was not looked up`,
           defaultAccount: snapshot.currentIsSystem ? null : accountAt(current())
         }
       }
@@ -1215,7 +1495,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         outcome,
         state: payload.state
       },
-      'it stopped'
+      trigger,
+      ranOn
     )
   }
 
@@ -1235,21 +1516,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       paneKey: string
       title?: string
     },
-    skip?: string
+    skip?: string,
+    hint?: { id: string; byProcess: boolean } | null
   ): Promise<NoticeOutcome | null> {
     const rules = await settings()
     if (!rules.notifyOnLimit) return null
     const key = payload.sessionId ?? payload.paneKey
     if (Date.now() - (noticeAt.get(key) ?? 0) < LIMIT_NOTICE_MS) return null
-    const before = current()
+    // The default when the session stopped (for a stop looked at again, the one when it first stopped).
+    const before = (hint && !hint.byProcess ? snapshot.rows.find((r) => r.id === hint.id) : undefined) ?? current()
     if (snapshotStale()) await refresh({ autoSelect: false })
     // The default when the session stopped: a failover in that refresh may have moved it since.
-    const was = (before && snapshot.rows.find((r) => r.id === before.id)) || current()
+    let was = (before && snapshot.rows.find((r) => r.id === before.id)) || current()
     let account: AccountUsage | null = null
+    let fromProcess = false
     let shown = false
     if (payload.terminalId) shown = await terminalLimited(payload.terminalId)
-    else if (payload.sessionId && snapshot.rows.some((row) => (row.fiveHour ?? 0) >= 99)) {
-      // Only when some account is out of 5-hour quota: otherwise no stop is the limit, so no `ps`.
+    else if (payload.sessionId && (hint || snapshot.rows.some((row) => (row.fiveHour ?? 0) >= NEAR_FIVE_HOUR))) {
+      // Only when some account is out of 5-hour quota or near it: otherwise no stop is the limit, so no `ps`.
       // Where there is no `ps` (Windows), Claude Code's own list of running sessions says.
       try {
         if (movesStuckSessions(platform())) {
@@ -1262,13 +1546,30 @@ export default function activate(orca: OrcaWorkerApi): void {
       } catch (error) {
         orca.log(`limit notice: cannot list processes (${error instanceof Error ? error.message : String(error)})`)
       }
+      fromProcess = !!account
+      // Its process is gone, but it was seen on an account when it first stopped near the limit.
+      if (!account && hint?.byProcess) {
+        const row = snapshot.rows.find((r) => r.id === hint.id)
+        if (row) account = numbersOf(row)
+        fromProcess = !!account
+      }
+    }
+    // The account that decides, read again first when its numbers may lag behind the limit.
+    const judge = payload.terminalId ? null : (account ?? (was ? numbersOf(was) : null))
+    if (judge) {
+      await freshen(judge.id, null)
+      const row = (id: string) => snapshot.rows.find((r) => r.id === id)
+      const fresh = account ? row(account.id) : undefined
+      if (fresh) account = numbersOf(fresh)
+      if (was) was = row(was.id) ?? was
     }
     const wasRow = was ? numbersOf(was) : null
     const verdict = limitStop({ terminal: !!payload.terminalId, shown, account, before: wasRow })
     const title = await nameOf(payload)
     if (!verdict.limit) {
       orca.log(`limit notice: none for ${title}, its turn ended on an error but not at the limit (${verdict.why})`)
-      return { notice: 'not-limit', why: verdict.why, account, before: snapshot.currentIsSystem ? null : wasRow }
+      const near = verdict.near ? { id: verdict.near.id, byProcess: fromProcess && verdict.near.id === account?.id, model: null } : undefined
+      return { notice: 'not-limit', why: verdict.why, account, before: snapshot.currentIsSystem ? null : wasRow, ...(near ? { near } : {}) }
     }
     const who = await listedAgent(payload)
     if (!who.claude) return null
@@ -1314,8 +1615,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         await recordDecision(subject, 'default-moved', { result: 'dropped', reason: 'gone', detail: 'Orca no longer lists the session' })
         continue
       }
-      const { part } = await consider({ ...stoppedOf(session), state }, 'the default moved')
-      if (part) await recordDecision(subject, 'default-moved', part)
+      const { part, near } = await consider({ ...stoppedOf(session), state }, 'the default moved')
+      const kept = near ? await nearStop(stopOf(session), near, part, false) : part
+      if (kept) await recordDecision(subject, 'default-moved', kept)
     }
   }
 
@@ -1511,10 +1813,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         if (state === undefined) continue
         const trigger = state === 'done' ? 'background finished' : 'background check'
-        const { part } = await consider({ ...stoppedOf(session), state }, trigger)
+        const { part, near } = await consider({ ...stoppedOf(session), state }, trigger)
+        const kept = near ? await nearStop(stopOf(session), near, part, false) : part
         // Still held: it keeps waiting, as already kept.
-        if (part && !(part.result === 'skipped' && part.reason === 'background')) {
-          await recordDecision(subject, state === 'done' ? 'background-finished' : 'background-check', part)
+        if (kept && !(kept.result === 'skipped' && kept.reason === 'background')) {
+          await recordDecision(subject, state === 'done' ? 'background-finished' : 'background-check', kept)
         }
       }
     } finally {
@@ -1714,8 +2017,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Runs one session through stuckVerdict, and the steps when it says to; one at a time. See
    *  considerNow for what it answers. */
-  function consider(session: StoppedSession, trigger: string): Promise<Considered> {
-    const run = moving.then(() => considerNow(session, trigger))
+  function consider(session: StoppedSession, trigger: string, ranOn: string | null = null): Promise<Considered> {
+    const run = moving.then(() => considerNow(session, trigger, ranOn))
     moving = run.then(
       () => undefined,
       (error) => orca.log(`continue: ${error instanceof Error ? error.message : String(error)}`)
@@ -1732,8 +2035,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** `handled` when it took the session in hand: it moved the session or tried to, or left it alone
    *  for a background command (it tries again later); each comes with its own notice, which also
    *  stands for the out-of-quota notice of that session. `part`: what it decided, for the history
-   *  (null when the switch is off, or for a report of a stop it has just moved). */
-  async function considerNow(session: StoppedSession, trigger: string): Promise<Considered> {
+   *  (null when the switch is off, or for a report of a stop it has just moved). `ranOn`: the account
+   *  its process ran on when it stopped before while that account read near full (RoomCheck), for
+   *  when its process is gone now. */
+  async function considerNow(session: StoppedSession, trigger: string, ranOn: string | null = null): Promise<Considered> {
     if (!continueOn) return { handled: false, part: null }
     const { sessionId, title } = session
     const wasWaiting = stuck.has(sessionId)
@@ -1746,6 +2051,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.log(`continue: ${title}: cannot list processes (${message})`)
       return { handled: false, part: { result: 'error', detail: `cannot list processes (${message})`, defaultAccount: snapshot.currentIsSystem ? null : accountAt(current()) } }
     }
+    // The account it runs on (or ran on, its process gone now), read again first when it reads near
+    // full: the usage numbers lag behind the limit.
+    const runsOn = procs.length === 1 && procs[0].configDir ? accountByHome.get(procs[0].configDir) : undefined
+    const ranModel = procs[0]?.model ?? roomChecks.get(sessionId)?.model ?? null
+    if (runsOn) await freshen(runsOn, procs[0].model)
+    else if (procs.length === 0 && ranOn) await freshen(ranOn, ranModel)
     // The default as it is now, after the process list (a refresh may have moved it meanwhile).
     const defaultId = snapshot.currentIsSystem ? null : snapshot.currentId
     const defaultRow = (): AccountUsage | null => (defaultId ? snapshot.rows.find((r) => r.id === defaultId) : undefined) ?? null
@@ -1767,6 +2078,28 @@ export default function activate(orca: OrcaWorkerApi): void {
       // It waited, and its process is gone now: “Continue” once, if Orca only cleared it away.
       const was = stuck.get(sessionId)
       if (was) return await resumeGone(was, trigger)
+    }
+    const ranRow = ranOn ? snapshot.rows.find((r) => r.id === ranOn) : undefined
+    // Its process is gone, and the account it ran on still reads near full: looked at again.
+    const ranNear: NearFull | undefined =
+      !verdict.act && verdict.skip === 'no-process' && !wasWaiting && ranRow && nearFull(numbersOf(ranRow), ranModel)
+        ? { id: ranRow.id, byProcess: true, model: ranModel }
+        : undefined
+    if (!verdict.act && verdict.skip === 'no-process' && !wasWaiting && ranRow && outOfQuota(numbersOf(ranRow), ranModel)) {
+      // It stopped while its account read near full, and that account now reads used up: it stopped
+      // at the limit. Its process is gone since, as a waiting session's may be: “Continue” once, on
+      // the same terms (resumeGone).
+      orca.log(`continue: ${title} stopped at ${ranRow.team}'s limit (it now reads used up), and its process is gone (${trigger})`)
+      const entry: Waiting = {
+        ...stoppedOf(session),
+        at: Date.now(),
+        skip: 'no-process',
+        worker: await workerOf(session),
+        fromId: ranRow.id,
+        ...(ranModel ? { model: ranModel } : {})
+      }
+      wait(sessionId, entry)
+      return await resumeGone(entry, trigger)
     }
     if (!verdict.act) {
       const waits = verdict.skip === 'same-account' || verdict.skip === 'default-full' || verdict.skip === 'no-default' || verdict.skip === 'background'
@@ -1796,7 +2129,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const moved = movedTo.get(sessionId)
       // The same stop reported again after the move: the session now runs on the default, with room.
       // (One that waited is no longer waited for: that is kept.)
-      const echo = verdict.skip === 'has-room' && !wasWaiting && !!moved && moved.id === from?.id && Date.now() - moved.at < MOVE_ECHO_MS
+      const echo =
+        (verdict.skip === 'has-room' || verdict.skip === 'near-full') && !wasWaiting && !!moved && moved.id === from?.id && Date.now() - moved.at < MOVE_ECHO_MS
       const part: DecisionPart | null = echo
         ? null
         : {
@@ -1812,7 +2146,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         noticeAt.set(sessionId, Date.now())
         return { handled: true, part }
       }
-      return { handled: false, part }
+      if (verdict.skip === 'near-full' && verdict.from && !echo) {
+        return { handled: false, part, near: { id: verdict.from.id, byProcess: true, model } }
+      }
+      return { handled: false, part, ...(ranNear ? { near: ranNear } : {}) }
     }
     const { proc, from, to, stop, keep, subagents } = verdict
     const numbers = { account: accountAt(from, proc.model), defaultAccount: accountAt(to, proc.model) }
@@ -2218,6 +2555,8 @@ export function deactivate(): void {
   stopTimer = null
   stopRecheck?.()
   stopRecheck = null
+  stopRoomChecks?.()
+  stopRoomChecks = null
   stopUpdates?.()
   stopUpdates = null
 }

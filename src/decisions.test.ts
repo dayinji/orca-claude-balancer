@@ -115,7 +115,7 @@ test('each decision reads as one plain sentence, in Chinese and English', () => 
   assert.equal(decisionText(rec({ result: 'failed', reason: 'send' })), '进程已结束，但「继续」没发出去')
   assert.equal(decisionText(rec({ notice: 'sent' })), '先等着：Team a 还是默认号；已发通知提醒你')
   assert.equal(decisionText(rec({ reason: 'has-room', account: { team: 'Team b', fiveHour: 10, sevenDay: 30 } })), '没动：Team b 还有额度，不是撞上限')
-  assert.equal(decisionText(rec({ result: 'unchecked', reason: undefined, account: null })), '没细查：没有哪个号用满')
+  assert.equal(decisionText(rec({ result: 'unchecked', reason: undefined, account: null })), '没细查：没有哪个号用满或快满')
   assert.equal(decisionText(rec({ result: 'not-limit', reason: undefined })), '报错结束，不是额度上限')
   assert.equal(decisionText(rec({ result: 'notice', reason: undefined })), '停在了 Team a 的上限；已发通知提醒你')
   assert.equal(decisionText(rec({ result: 'notice', reason: undefined, account: null })), '撞上了额度上限；已发通知提醒你')
@@ -141,7 +141,7 @@ test('each decision reads as one plain sentence, in Chinese and English', () => 
   try {
     assert.equal(decisionText(rec({ result: 'moved', reason: undefined })), 'Moved to Team b and sent “Continue”')
     assert.equal(decisionText(rec({ reason: 'default-full', notice: 'sent' })), 'Waits: the default Team b has no room either; you got a notification')
-    assert.equal(decisionText(rec({ result: 'unchecked', reason: undefined })), 'Not looked into: no account is used up')
+    assert.equal(decisionText(rec({ result: 'unchecked', reason: undefined })), 'Not looked into: no account is used up or near it')
     assert.equal(decisionText(rec({ result: 'working-full', reason: undefined })), 'Still working while Team a is used up; it may be waiting for the reset')
     assert.equal(decisionText(rec({ result: 'resumed', reason: undefined })), 'Its process was gone; sent “Continue” and it went on, on Team b')
     assert.equal(decisionText(rec({ result: 'dropped', reason: 'closed' })), 'No “Continue”: its process is gone and Orca no longer lists it (closed, archived or stopped)')
@@ -205,6 +205,26 @@ test('the check on background work: its two triggers are kept, read as why it wa
   try {
     assert.equal(decisionText(capped), 'No longer checked: its background work still ran after 30 minutes')
     assert.equal(decisionDetails(finished, () => '')[0].value, 'its background command or subagent finished')
+  } finally {
+    setLang('zh')
+  }
+})
+
+test('a stop while its account read near full: it waits, in plain words, and the later look is kept as why it was looked at', () => {
+  const near = rec({ reason: 'near-full', account: { team: 'Team a', fiveHour: 98, sevenDay: 77 } })
+  const moved = rec({ trigger: 'quota-check', result: 'moved', reason: undefined })
+  const notLimit = rec({ trigger: 'quota-check', reason: 'has-room', notice: 'not-limit', noticeWhy: 'its account Team a has 5h left (98% used)' })
+  assert.deepEqual(storedDecisions([near, moved, notLimit]), [near, moved, notLimit])
+  assert.equal(decisionText(near), '先等着：Team a 读数快满了，用量数字可能慢一拍，过一两分钟重读再看')
+  assert.equal(decisionTone(near), 'wait')
+  assert.equal(isQuiet(near), false, 'a stop that may be the limit is never pushed out as an ordinary error')
+  assert.equal(decisionDetails(moved, () => '')[0].value, '停下时它的号读数快满了，过一会儿重读了用量')
+  assert.equal(decisionText(moved), '已换到 Team b，替你发了「继续」')
+  assert.equal(decisionText(notLimit), '没动：Team a 还有额度，不是撞上限')
+  setLang('en')
+  try {
+    assert.equal(decisionText(near), 'Waits: Team a reads nearly used up and its numbers may lag; read again in a minute or two')
+    assert.equal(decisionDetails(moved, () => '')[0].value, 'it stopped while its account read nearly used up; the account was read again later')
   } finally {
     setLang('zh')
   }
