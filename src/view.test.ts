@@ -649,3 +649,34 @@ test('settings page: a session title is escaped', () => {
   assert.ok(!html.includes('<img'))
   assert.match(html, /<b>&#60;img src=x&#62;<\/b>/)
 })
+
+test('after the worker ended on an error, the panel says so for a day: when, what it was doing, the error', () => {
+  const lastCrash = {
+    at: NOW - 3 * H,
+    kind: 'exception' as const,
+    exited: true,
+    message: 'TypeError: x is not a function',
+    stack: ['doRefresh worker.js:1:2'],
+    steps: [
+      { step: 'event' as const, forMs: 1000 },
+      { step: 'refresh' as const, forMs: 900 }
+    ],
+    version: '1.3.30'
+  }
+  const html = renderPanel(snap(team(), 'a', { lastCrash }), idle, NOW)
+  assert.match(html, /<section class="upd warn" data-state="crashed">/)
+  assert.match(html, /<b>上次异常退出<\/b> <span class="uv">12:20<\/span>/)
+  assert.match(html, /刷新额度时：<span class="uq">TypeError: x is not a function<\/span>/)
+  assert.match(html, /Orca 已经重启了插件，现在照常工作。/)
+  assert.ok(!/worker\.js/.test(html), 'the stack stays in the log')
+  setLang('en')
+  try {
+    const en = renderPanel(snap(team(), 'a', { lastCrash: { ...lastCrash, message: '<b>x</b>', steps: [{ step: 'renew', forMs: 1 }] } }), idle, NOW)
+    assert.match(en, /<b>Last abnormal exit<\/b>/)
+    assert.match(en, /While renewing a sign-in \(running Claude Code\): <span class="uq">&#60;b&#62;x&#60;\/b&#62;<\/span>/)
+  } finally {
+    setLang('zh')
+  }
+  assert.ok(!/data-state="crashed"/.test(renderPanel(snap(team(), 'a', { lastCrash: null }), idle, NOW)))
+  assert.ok(!/data-state="crashed"/.test(renderPanel(snap(team(), 'a'), idle, NOW)))
+})

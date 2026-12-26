@@ -3,9 +3,9 @@
 // without a valid sign-in, and Claude Code renews the access token itself on the way (under its
 // own lock, so a running session and this plugin cannot renew the same account twice).
 // This file sees expiry times only, never a token.
-import { execFile } from 'node:child_process'
 import { mkdir, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { runFile, type RunFailure } from './run'
 
 export type Expiry = {
   /** When the access token lapses (a few hours after Claude Code last renewed it). */
@@ -32,6 +32,10 @@ const RUN_TIMEOUT_MS = 60_000
 export const NETWORK_RETRY_MS = 60_000
 /** After this many such tries in a row, fall back to the usual pause. */
 export const NETWORK_RETRIES = 10
+/** After Anthropic's API was seen not answering (a usage read, a probe), this long the next
+ *  renewal asks it first and starts no Claude Code while it still does not answer: Claude Code
+ *  cannot renew then, and may sit waiting on the network itself. */
+export const NETWORK_SUSPECT_MS = 30 * 60_000
 
 /** What an unauthenticated request to Anthropic's API came to: a status and whether the reply
  *  carried Anthropic's `request-id`, or the error that kept it from getting any reply. */
@@ -233,8 +237,12 @@ export type RenewRecord = {
 
 export type Renewer = {
   /** Renews the account's access token if it is due. Resolves once Claude Code has had its go;
-   *  the caller reads the credential again afterwards. */
+   *  the caller reads the credential again afterwards. A renewal of the account already queued
+   *  or running is the one waited for, never a second. */
   renewIfDue(home: string, team: string, credential: Expiry): Promise<void>
+  /** Whether Anthropic's API just answered (any HTTP answer) or did not (no reply at all), as a
+   *  usage read found. */
+  noteNetwork(reachable: boolean): void
   /** Test hook: forget remembered failures and model calls. */
   reset(): void
 }
@@ -254,6 +262,14 @@ export function makeRenewer(deps: RenewDeps): Renewer {
   /** The optional flags this Claude Code refused, per file, version and method: left out from
    *  then on. A new version has a new key, so it is tried with all of them again. */
   const droppedFor = new Map<string, Set<string>>()
+  /** The renewal queued or running for each account. */
+  const pending = new Map<string, Promise<void>>()
+  /** Until when no account is renewed: Anthropic's API did not answer (shared by every account,
+   *  so an outage costs one try, not one per account), and the pause the log last named. */
+  let networkDownUntil = 0
+  let networkDownLogged = 0
+  /** When Anthropic's API was last seen not answering; null once it answered again. */
+  let unreachableAt: number | null = null
 
   /** The newest Claude Code installed: an old one may not renew at all. CLAUDE_CLI_COMMAND,
    *  when set and runnable, wins. */
@@ -321,14 +337,50 @@ export function makeRenewer(deps: RenewDeps): Renewer {
     }
   }
 
+  /** Whether Anthropic's API cannot be reached right now, and how to say so; null when it can (or
+   *  there is no way to ask). */
+  async function down(): Promise<string | null> {
+    if (!deps.probe) return null
+    let unreachable: string | null
+    try {
+      unreachable = networkDown(await deps.probe())
+    } catch (error) {
+      unreachable = networkDown({ error: String((error as { message?: unknown })?.message ?? error) })
+    }
+    unreachableAt = unreachable ? deps.now() : null
+    return unreachable
+  }
+
   async function renewNow(home: string, team: string): Promise<void> {
     const due = async (): Promise<Expiry | null> => {
       const fresh = await deps.expiry(home)
       return fresh && needsRenewal(fresh, deps.now()) ? fresh : null
     }
+    /** The network is not up: no method is at fault and a model call could not get through
+     *  either. Try again in a minute (every account: the pause is shared); after ten such minutes
+     *  in a row, at the usual pace. `using` is null when Claude Code was not started. A token still
+     *  valid is left for then without a record: only a lapsed one is the network's doing. */
+    const notReady = (why: string, before: Expiry, using: string | null, tried: string[]): void => {
+      const tries = (networkTries.get(home) ?? 0) + 1
+      networkTries.set(home, tries)
+      const slow = tries >= NETWORK_RETRIES
+      const until = deps.now() + (slow ? RENEW_FAILED_PAUSE_MS : NETWORK_RETRY_MS)
+      pausedUntil.set(home, until)
+      networkDownUntil = Math.max(networkDownUntil, until)
+      const ran = using ? `${using}; ${tried.join('; ')}` : 'Claude Code not started'
+      deps.log(`renew ${team}: network not ready; retrying in ${slow ? `10 min (${tries} tries in a row)` : '1 min'} (${why}; ${ran})`)
+      if (before.expiresAt !== null && before.expiresAt <= deps.now()) {
+        deps.record?.({ at: deps.now(), team, result: 'network', reason: `network not ready: ${why}`, ...(using ? { claude: using } : {}) })
+      }
+    }
     const before = await due()
     // Someone else (a session that just started, an earlier job) may have renewed it meanwhile.
     if (!before) return
+    if (unreachableAt !== null && deps.now() - unreachableAt < NETWORK_SUSPECT_MS) {
+      // Anthropic's API did not answer a moment ago: ask it before starting Claude Code.
+      const unreachable = await down()
+      if (unreachable) return notReady(unreachable, before, null, [])
+    }
     const claude = await pickClaude()
     if (!claude) {
       pausedUntil.set(home, deps.now() + RENEW_FAILED_PAUSE_MS)
@@ -346,6 +398,8 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       if (!fresh || needsRenewal(fresh, deps.now()) || fresh.expiresAt === before.expiresAt) return false
       pausedUntil.delete(home)
       networkTries.delete(home)
+      networkDownUntil = 0
+      unreachableAt = null
       const until = fresh.expiresAt === null ? '' : `, valid until ${new Date(fresh.expiresAt).toISOString()}`
       deps.log(`renew ${team}: ok (${how}${until})`)
       deps.record?.({ at: deps.now(), team, result: 'ok', method, claude: using, ...(fresh.expiresAt === null ? {} : { validUntil: fresh.expiresAt }) })
@@ -366,28 +420,8 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       deps.record?.({ at: now, team, result: 'not-yet', reason: tried.join('; '), claude: using, validUntil: before.expiresAt })
       return
     }
-    /** The network is not up: no method is at fault and a model call could not get through
-     *  either. Try /usage again in a minute; after ten such minutes, at the usual pace. */
-    const notReady = (why: string): void => {
-      const tries = (networkTries.get(home) ?? 0) + 1
-      networkTries.set(home, tries)
-      const slow = tries >= NETWORK_RETRIES
-      pausedUntil.set(home, deps.now() + (slow ? RENEW_FAILED_PAUSE_MS : NETWORK_RETRY_MS))
-      deps.log(
-        `renew ${team}: network not ready; retrying in ${slow ? `10 min (${tries} tries in a row)` : '1 min'} (${why}; ${using}; ${tried.join('; ')})`
-      )
-      deps.record?.({ at: deps.now(), team, result: 'network', reason: `network not ready: ${why}`, claude: using })
-    }
-    const down = async (): Promise<string | null> => {
-      if (!deps.probe) return null
-      try {
-        return networkDown(await deps.probe())
-      } catch (error) {
-        return networkDown({ error: String((error as { message?: unknown })?.message ?? error) })
-      }
-    }
     const unreachable = await down()
-    if (unreachable) return notReady(unreachable)
+    if (unreachable) return notReady(unreachable, before, using, tried)
     const lastModelCall = modelCallAt.get(home)
     if ((lastModelCall ?? -Infinity) + MODEL_CALL_EVERY_MS <= deps.now()) {
       modelCallAt.set(home, deps.now())
@@ -399,7 +433,7 @@ export function makeRenewer(deps: RenewDeps): Renewer {
         // It never got through, so it does not count as this account's model call.
         if (lastModelCall === undefined) modelCallAt.delete(home)
         else modelCallAt.set(home, lastModelCall)
-        return notReady(why)
+        return notReady(why, before, using, tried)
       }
     } else {
       tried.push('model call: skipped, one was made in the last 7 h')
@@ -413,18 +447,34 @@ export function makeRenewer(deps: RenewDeps): Renewer {
   }
 
   return {
-    async renewIfDue(home, _team, credential) {
+    renewIfDue(home, team, credential) {
+      const running = pending.get(home)
+      if (running) return running
       const now = deps.now()
-      if ((pausedUntil.get(home) ?? -Infinity) > now) return
-      if (!needsRenewal(credential, now)) return
+      if ((pausedUntil.get(home) ?? -Infinity) > now) return Promise.resolve()
+      if (!needsRenewal(credential, now)) return Promise.resolve()
+      if (networkDownUntil > now) {
+        if (networkDownLogged !== networkDownUntil) {
+          networkDownLogged = networkDownUntil
+          deps.log(`renew: Anthropic's API did not answer a moment ago; no renewal until ${new Date(networkDownUntil).toISOString()}`)
+        }
+        return Promise.resolve()
+      }
       const lapsed = needsRenewal(credential, now, 0)
-      if (!lapsed && earlyFor.get(home) === credential.expiresAt) return
-      // An account in use renews itself with its next request: step in only once its token has
-      // actually lapsed (a session left open and idle), never ahead of time.
-      if (!lapsed && (await deps.hasLiveSession(home))) return
-      const job = queue.then(() => renewNow(home, _team))
-      queue = job.catch(() => undefined)
-      await job.catch((error) => deps.log(`renew ${_team}: ${failureReason(error)}`))
+      if (!lapsed && earlyFor.get(home) === credential.expiresAt) return Promise.resolve()
+      const job = (async () => {
+        // An account in use renews itself with its next request: step in only once its token has
+        // actually lapsed (a session left open and idle), never ahead of time.
+        if (!lapsed && (await deps.hasLiveSession(home))) return
+        const run = queue.then(() => renewNow(home, team))
+        queue = run.catch(() => undefined)
+        await run.catch((error) => deps.log(`renew ${team}: ${failureReason(error)}`))
+      })().finally(() => pending.delete(home))
+      pending.set(home, job)
+      return job
+    },
+    noteNetwork(reachable) {
+      unreachableAt = reachable ? null : deps.now()
     },
     reset() {
       pausedUntil.clear()
@@ -433,34 +483,26 @@ export function makeRenewer(deps: RenewDeps): Renewer {
       earlyFor.clear()
       lastPick = ''
       droppedFor.clear()
+      networkDownUntil = 0
+      networkDownLogged = 0
+      unreachableAt = null
     }
   }
 }
 
-function exec(
+async function exec(
   file: string,
   args: string[],
   options: { env?: Record<string, string | undefined>; cwd?: string; timeoutMs: number }
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      file,
-      args,
-      {
-        timeout: options.timeoutMs,
-        maxBuffer: 4 * 1024 * 1024,
-        ...(options.env ? { env: options.env } : {}),
-        ...(options.cwd ? { cwd: options.cwd } : {})
-      },
-      (error, stdout, stderr) => {
-        if (!error) return resolve(String(stdout))
-        const failure: ExecFailure = { code: error.code, killed: error.killed, signal: error.signal, stdout: String(stdout), stderr: String(stderr) }
-        reject(failure)
-      }
-    )
+  try {
     // Claude Code waits on an open stdin before it starts a print-mode turn.
-    child.stdin?.end()
-  })
+    return await runFile(file, args, { timeoutMs: options.timeoutMs, maxBuffer: 4 * 1024 * 1024, env: options.env, cwd: options.cwd, closeStdin: true })
+  } catch (error) {
+    const e = error as RunFailure
+    const failure: ExecFailure = { code: e.code, killed: e.killed, signal: e.signal, stdout: e.stdout, stderr: e.stderr }
+    throw failure
+  }
 }
 
 /** Claude Code lists its running sessions as <config dir>/sessions/<pid>.json. */
@@ -513,7 +555,10 @@ async function probe(): Promise<Probe> {
       headers: { 'User-Agent': 'claude-code/2.1.0' },
       signal: AbortSignal.timeout(10_000)
     })
-    return { status: response.status, requestId: !!response.headers.get('request-id') }
+    const answer = { status: response.status, requestId: !!response.headers.get('request-id') }
+    // Only the status and headers matter: let go of the body now.
+    void response.body?.cancel().catch(() => undefined)
+    return answer
   } catch (error) {
     const e = error as { name?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } }
     return { error: String(e?.cause?.code ?? e?.cause?.message ?? e?.name ?? e?.message ?? 'failed') }

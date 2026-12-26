@@ -3,7 +3,6 @@
 // a shell's process group, messages a chat with the `orca agent send` CLI, and keeps time with
 // setTimeout. Only stuck.ts's rules decide which process; this file checks once more, right before
 // each signal, that the pid is still that same process.
-import { execFile } from 'node:child_process'
 import { readdir, readFile } from 'node:fs/promises'
 import {
   chatProcessesOf,
@@ -19,20 +18,22 @@ import {
   type StuckIo
 } from './stuck'
 import { orcaCli } from './platform'
+import { runFile, type RunFailure } from './run'
 
 const SIGTERM = 15
 const SIGKILL = 9
 
 /** Runs `file`; its output, or an error. With `partial`, output it printed before failing counts
  *  (lsof exits 1 when one of the processes asked about is gone). */
-function run(file: string, args: string[], timeoutMs = 15_000, partial = false): Promise<string> {
-  return new Promise((resolve, reject) => {
+async function run(file: string, args: string[], timeoutMs = 15_000, partial = false): Promise<string> {
+  try {
     // LC_ALL=C keeps `ps`'s start times in one fixed format.
-    execFile(file, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } }, (error, stdout) => {
-      if (error && !(partial && String(stdout).trim())) reject(error)
-      else resolve(String(stdout))
-    })
-  })
+    return await runFile(file, args, { timeoutMs, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
+  } catch (error) {
+    const stdout = (error as Partial<RunFailure>)?.stdout ?? ''
+    if (partial && stdout.trim()) return stdout
+    throw error
+  }
 }
 
 async function processes(): Promise<Proc[]> {

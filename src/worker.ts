@@ -4,6 +4,20 @@
 // keeps it running while the plugin is enabled because it owns a status bar item.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { realBackend, setBackendLog, type Backend } from './backend'
+import {
+  burst,
+  crashLine,
+  crashOf,
+  EXCEPTION_BURST,
+  EXCEPTION_BURST_MS,
+  guardProcess,
+  shownCrash,
+  steps,
+  storedCrash,
+  type CrashRecord,
+  type ProcessLike,
+  type StepName
+} from './crash'
 import { accountAt, scrub, storedDecisions, withDecision, DECISIONS_KEPT, type DecisionRecord, type DecisionTrigger } from './decisions'
 import { realStuckIo } from './procs'
 import { getLang, langOf, setLang, tr, type Lang } from './i18n'
@@ -160,6 +174,11 @@ const WAITING_KEY = 'waiting'
  *  stuck sessions" and the out-of-quota notice made of each, kept so a stop can be looked into
  *  after the log has rolled over. The settings page reads them from storage. */
 const DECISIONS_KEY = 'decisions'
+/** The last error nothing caught that ended the worker (crash.ts), and the last one it went on
+ *  after (written down at most every ERROR_SAVE_EVERY_MS). */
+const CRASH_KEY = 'lastCrash'
+const ERROR_KEY = 'lastError'
+const ERROR_SAVE_EVERY_MS = 60_000
 /** A session at work is checked for running on a used-up account at most this often. */
 const WORKING_CHECK_MS = 10 * 60_000
 /** After a move, the same stop reported again finds the session on the default with room: that
@@ -250,6 +269,23 @@ function stuckIo(): StuckIo {
 /** Tests swap GitHub, `orca plugin list` / `update` and the timer for a fake through this global. */
 function updateIo(): UpdateIo {
   return (globalThis as { __claudeBalancerUpdateIo?: UpdateIo }).__claudeBalancerUpdateIo ?? realUpdateIo
+}
+
+/** Node's process, whose error handlers the worker takes over inside Orca's host (crash.ts); tests
+ *  hand in a fake through this global. */
+function processOf(): ProcessLike {
+  return (globalThis as { __claudeBalancerProcess?: ProcessLike }).__claudeBalancerProcess ?? process
+}
+
+/** Orca ends a worker whose event handler runs past 5 minutes, or that has 64 events unanswered;
+ *  each end counts towards Orca marking the plugin errored. So an event is answered within this
+ *  long and whatever it still waits for (a refresh, a session's move) goes on without Orca
+ *  waiting. Tests shorten it through this global. */
+const EVENT_ANSWER_MS = 10_000
+/** A late event is logged at most this often (a hung refresh makes every event late). */
+const LATE_LOGGED_EVERY_MS = 60_000
+function eventAnswerMs(): number {
+  return (globalThis as { __claudeBalancerEventAnswerMs?: number }).__claudeBalancerEventAnswerMs ?? EVENT_ANSWER_MS
 }
 
 /** What one decision found, before the session's name, kind and time are added (decisions.ts). */
@@ -346,6 +382,8 @@ let stopRecheck: (() => void) | null = null
 let stopRoomChecks: (() => void) | null = null
 /** Cancels the next release check. */
 let stopUpdates: (() => void) | null = null
+/** Gives the process's error handlers back to Orca (crash.ts). */
+let stopGuard: (() => void) | null = null
 /** `orca plugin list` is asked this many times, this far apart, before release checks stay off. */
 const INSTALL_TRIES = 3
 const INSTALL_RETRY_MS = 10 * 60_000
@@ -355,6 +393,70 @@ let generation = 0
 export default function activate(orca: OrcaWorkerApi): void {
   setBackendLog((line) => orca.log(line))
   const mine = ++generation
+  /** The last error that ended the worker, as stored (crash.ts); the panel shows it for a day. */
+  let lastCrash: CrashRecord | null = null
+  /** When the uncaught exceptions of this run came, and when one it went on after was last written. */
+  const exceptionTimes: number[] = []
+  let errorSavedAt = Number.NEGATIVE_INFINITY
+  // First of all: an error nothing catches no longer ends the worker unseen (crash.ts).
+  stopGuard?.()
+  stopGuard = guardProcess(processOf(), (error, kind) => {
+    const now = Date.now()
+    const exit = kind === 'exception' && burst(exceptionTimes, now)
+    const record = crashOf(error, kind, exit, steps.list(now), install?.version ?? null, now)
+    orca.log(
+      `${crashLine(record)}; ${exit ? `${EXCEPTION_BURST} within ${EXCEPTION_BURST_MS / 60_000} min, so the worker ends and Orca starts it again` : 'the worker goes on'}`
+    )
+    if (exit) return { exit: true, ready: orca.storage.set(CRASH_KEY, record) }
+    if (now - errorSavedAt >= ERROR_SAVE_EVERY_MS) {
+      errorSavedAt = now
+      orca.storage.set(ERROR_KEY, record).catch(() => undefined)
+    }
+    return { exit: false }
+  })
+
+  /** Runs `promise` without waiting for it; a failure is logged, never left uncaught. */
+  function quietly(what: string, promise: Promise<unknown>): void {
+    promise.catch((error) => orca.log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`))
+  }
+
+  /** `run()` marked as `step` while it is under way, for the record of an error (crash.ts). */
+  function marked<T>(step: StepName, run: () => Promise<T>): Promise<T> {
+    const end = steps.begin(step)
+    let job: Promise<T>
+    try {
+      job = run()
+    } catch (error) {
+      end()
+      return Promise.reject(error)
+    }
+    return job.finally(end)
+  }
+
+  let lateLoggedAt = Number.NEGATIVE_INFINITY
+  /** An event's work, answered to Orca within eventAnswerMs (EVENT_ANSWER_MS); the rest goes on
+   *  and a failure is logged. */
+  async function answerWithin(what: string, run: () => Promise<unknown>): Promise<void> {
+    const job = marked('event', run).then(
+      () => true,
+      (error) => {
+        orca.log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`)
+        return true
+      }
+    )
+    const ms = eventAnswerMs()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), ms)
+    })
+    const done = await Promise.race([job, late])
+    clearTimeout(timer)
+    if (!done && Date.now() - lateLoggedAt >= LATE_LOGGED_EVERY_MS) {
+      lateLoggedAt = Date.now()
+      const under = steps.list().map((s) => s.step).filter((s) => s !== 'event')
+      orca.log(`${what}: still at work after ${ms / 1000}s${under.length ? ` (waiting on: ${under.join(', ')})` : ''}; answered Orca, the rest goes on`)
+    }
+  }
   let snapshot = emptySnapshot()
   let inFlight: Promise<Snapshot> | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -490,14 +592,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       continueStuck: continueOn,
       platform: platform(),
       switches: switches.slice(-SWITCHES_SHOWN),
-      update: updateView(update, install, Date.now())
+      update: updateView(update, install, Date.now()),
+      lastCrash: shownCrash(lastCrash, Date.now())
     }
     next = snapshot
     orca.panels.post('usage.changed', snapshot)
     await orca.storage.set(SNAPSHOT_KEY, snapshot)
     await paintStatusBar()
     // The default moved: sessions left on the old one may go on now.
-    if (!snapshot.currentIsSystem && snapshot.currentId && snapshot.currentId !== defaultWas) void retryStuck()
+    if (!snapshot.currentIsSystem && snapshot.currentId && snapshot.currentId !== defaultWas) quietly('looking at waiting sessions', retryStuck())
     return snapshot
   }
 
@@ -573,7 +676,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Answer once the next poll is armed, so the snapshot says whether fast polling is on. A read of
     // one account before a stop is decided leaves the timer as it is, unless it moved the default.
     const defaultWas = snapshot.currentId
-    inFlight ??= doRefresh(options)
+    inFlight ??= marked('refresh', () => doRefresh(options))
       .finally(async () => {
         inFlight = null
         if (options.accountId !== undefined && snapshot.currentId === defaultWas) return
@@ -1001,7 +1104,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
       orca.panels.post('usage.changed', snapshot)
     }
-    timer = Number.isFinite(next.delayMs) ? setTimeout(() => void refresh({ currentOnly: next.fast }), next.delayMs) : null
+    timer = Number.isFinite(next.delayMs) ? setTimeout(() => quietly('timed refresh', refresh({ currentOnly: next.fast })), next.delayMs) : null
     stopTimer = () => timer && clearTimeout(timer)
   }
 
@@ -2018,7 +2121,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Runs one session through stuckVerdict, and the steps when it says to; one at a time. See
    *  considerNow for what it answers. */
   function consider(session: StoppedSession, trigger: string, ranOn: string | null = null): Promise<Considered> {
-    const run = moving.then(() => considerNow(session, trigger, ranOn))
+    const run = moving.then(() => marked('move', () => considerNow(session, trigger, ranOn)))
     moving = run.then(
       () => undefined,
       (error) => orca.log(`continue: ${error instanceof Error ? error.message : String(error)}`)
@@ -2260,9 +2363,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function checkRelease(): Promise<void> {
     if (!offersUpdates(install)) return
     const here = install
-    const result = await updateIo()
-      .latest(here.repo, update.etag)
-      .catch((error): CheckResult => ({ kind: 'error', message: errorText(error) }))
+    const result = await marked('update', () => updateIo().latest(here.repo, update.etag)).catch(
+      (error): CheckResult => ({ kind: 'error', message: errorText(error) })
+    )
     if (mine !== generation) return
     const now = Date.now()
     update = afterCheck(update, result, now, Math.random())
@@ -2289,7 +2392,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (mine !== generation || update.pending !== pending || updateRunning) return
       orca.log(`update to ${pending.to} did not finish`)
       update = afterOutcome(update, { kind: 'failed', code: 'lost', message: '' }, Date.now())
-      void saveUpdate().then(() => publish(snapshot))
+      quietly('saving the update state', saveUpdate().then(() => publish(snapshot)))
     })
   }
 
@@ -2351,8 +2454,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await publish(snapshot)
     orca.log(`update: ${here.version} -> ${release.version}: orca plugin update ${here.pluginKey}`)
     updateRunning = true
-    void updateIo()
-      .update(here.pluginKey)
+    void marked('update', () => updateIo().update(here.pluginKey))
       .then(async (run) => {
         updateRunning = false
         // Stopped meanwhile (Orca replaced the plugin): the new version takes it from here.
@@ -2477,18 +2579,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     await setAutoSwitch(false)
     return tr('Auto-switch is off: the plugin will only suggest switches', '自动切换已关闭：插件只给建议，不会自己切换')
   })
-  orca.events.on('agent.status.changed', async (payload) => {
-    await Promise.all([noteSession(payload), onAgentWaiting(payload), onStopped(payload), watchWorking(payload)])
-  })
+  orca.events.on('agent.status.changed', (payload) =>
+    answerWithin('agent.status.changed', () => Promise.all([noteSession(payload), onAgentWaiting(payload), onStopped(payload), watchWorking(payload)]))
+  )
   orca.settings.onDidChange(({ key }) => {
     if (key === 'language') {
-      void applyLanguage().then(() => reword())
+      quietly('applying the language', applyLanguage().then(() => reword()))
     } else if (key === 'refreshMinutes') {
-      void schedule().then(() => reword())
-    } else if (key === 'leaveFiveHour' || key === 'fiveHourSkip') void schedule()
+      quietly('rescheduling', schedule().then(() => reword()))
+    } else if (key === 'leaveFiveHour' || key === 'fiveHourSkip') quietly('rescheduling', schedule())
     else if (key === 'autoSwitch') {
-      void settings().then((rules) => publish({ ...snapshot, autoSwitch: rules.autoSwitch }))
-    } else void paintStatusBar()
+      quietly('showing auto-switch', settings().then((rules) => publish({ ...snapshot, autoSwitch: rules.autoSwitch })))
+    } else quietly('painting the status bar', paintStatusBar())
   })
 
   // The last snapshot answers panels at once after a restart, before the first refresh lands.
@@ -2503,9 +2605,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.storage.get(CONTINUE_KEY),
     orca.storage.get(DECISIONS_KEY),
     orca.storage.get(WAITING_KEY),
-    orca.storage.get(UPDATE_KEY)
+    orca.storage.get(UPDATE_KEY),
+    orca.storage.get(CRASH_KEY)
   ]).then(
-    async ([stored, locale, seen, history, storedModeKey, legacyFable, switchHistory, continueStored, decisionHistory, waitingStored, updateStored]) => {
+    async ([stored, locale, seen, history, storedModeKey, legacyFable, switchHistory, continueStored, decisionHistory, waitingStored, updateStored, crashStored]) => {
+      lastCrash = storedCrash(crashStored)
+      const shown = shownCrash(lastCrash, Date.now())
+      if (shown) orca.log(`last abnormal exit: ${new Date(shown.at).toISOString()}, ${crashLine(shown)}${shown.version ? ` (${shown.version})` : ''}`)
       mode = storedMode(storedModeKey, legacyFable)
       update = storedUpdate(updateStored)
       continueOn = continueStored === true && movesStuckSessions(platform())
@@ -2533,9 +2639,15 @@ export default function activate(orca: OrcaWorkerApi): void {
         welcome = last && Array.isArray(last.rows) ? 'done' : 'pending'
         await orca.storage.set(WELCOME_KEY, welcome)
       }
-      snapshot = { ...snapshot, welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null, switches: switches.slice(-SWITCHES_SHOWN) }
+      snapshot = {
+        ...snapshot,
+        welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null,
+        switches: switches.slice(-SWITCHES_SHOWN),
+        lastCrash: shown
+      }
     }
   )
+  const startup = steps.begin('startup')
   void (async () => {
     await loaded
     void startUpdates().catch((error) => orca.log(`update check not started: ${errorText(error)}`))
@@ -2546,11 +2658,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     // A restart (reload, settings save) right after a refresh would only earn a 429.
     if (!snapshot.refreshedAt || Date.now() - snapshot.refreshedAt > STARTUP_FRESH_MS) await refresh()
     else await schedule()
-  })().catch((error) => orca.log(`startup failed: ${error instanceof Error ? error.message : String(error)}`))
+  })()
+    .catch((error) => orca.log(`startup failed: ${error instanceof Error ? error.message : String(error)}`))
+    .finally(startup)
 }
 
 export function deactivate(): void {
   generation++
+  stopGuard?.()
+  stopGuard = null
   stopTimer?.()
   stopTimer = null
   stopRecheck?.()

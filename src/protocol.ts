@@ -1,4 +1,5 @@
 // The panel <-> worker contract, declared once: src/panel.ts, src/view.ts and src/worker.ts read it.
+import type { CrashRecord } from './crash'
 import type { LanguageSetting } from './prefs'
 import type { SwitchRecord } from './quiet'
 import type { Mode, Ranked, Rules } from './scoring'
@@ -50,6 +51,8 @@ export type Snapshot = {
   /** A newer release for a copy installed from its GitHub link, and what pressing Update did
    *  (update.ts); null or absent when there is nothing to say. */
   update?: UpdateView | null
+  /** The error the worker last ended on, within the last day (crash.ts); null or absent when none. */
+  lastCrash?: CrashRecord | null
 }
 
 declare module 'orca' {

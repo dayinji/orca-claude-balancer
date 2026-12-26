@@ -3,12 +3,13 @@
 // Claude sign-in (the macOS keychain, or `.credentials.json` on Windows), read only, and Anthropic's
 // usage endpoint (renew.ts runs Claude Code). Tokens stay in local
 // variables here and never leave this file: not in logs, storage, posts or notifications.
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { steps } from './crash'
 import { tr } from './i18n'
 import { orcaCli } from './platform'
 import { needsRenewal, realRenewer, type Expiry, type RenewRecord } from './renew'
+import { runFile } from './run'
 import type { AccountUsage, Credits, ModelQuota } from './scoring'
 import { botChatsOf, botNamesOf, type BotChat } from './stuck'
 
@@ -34,12 +35,7 @@ export type Backend = {
 }
 
 function run(file: string, args: string[], timeoutMs = 20_000, env?: Record<string, string | undefined>): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) }, (error, stdout) => {
-      if (error) reject(error)
-      else resolve(String(stdout))
-    })
-  })
+  return runFile(file, args, { timeoutMs, maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) })
 }
 
 async function orcaJson(args: string[]): Promise<any> {
@@ -148,6 +144,48 @@ const renewer = realRenewer(
 /** Test hook: forget remembered renewal failures. */
 export function resetRenewals(): void {
   renewer.reset()
+}
+
+/** The longest a usage read waits for its account's renewal (Claude Code's run, its deadline and
+ *  the network check fit in it). Past it the read goes on with the sign-in as it is, and the
+ *  renewal finishes in the background for the next refresh: one slow Claude Code must not hold up
+ *  every account's numbers, failover included. */
+export const RENEW_WAIT_MS = 75_000
+let renewWaitMs = RENEW_WAIT_MS
+
+/** Test hook: how long a usage read waits for a renewal. */
+export function setRenewWait(ms: number): void {
+  renewWaitMs = ms
+}
+
+/** The wait before the usage request is sent again after a network error. */
+let networkRetryMs = 3000
+/** Test hook: that wait. */
+export function setNetworkRetry(ms: number): void {
+  networkRetryMs = ms
+}
+
+/** `job`, or nothing once `ms` have passed (the job goes on). True when it ended in time; a failed
+ *  job counts as ended (the usage read goes on with the credential it has). */
+async function within(job: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms)
+  })
+  try {
+    return await Promise.race([job.then(() => true, () => true), late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Lets go of an answer's body that will not be read, so its connection is freed now. */
+function discard(response: Response): void {
+  try {
+    void response.body?.cancel().catch(() => undefined)
+  } catch {
+    // Already read or gone.
+  }
 }
 
 function minutesLeft(until: number, now = Date.now()): number {
@@ -289,7 +327,12 @@ export const realBackend: Backend = {
     }
     if (needsRenewal(credential, now)) {
       // An idle account's access token lapses after a few hours; have Claude Code renew it.
-      await renewer.renewIfDue(account.home, account.team, credential)
+      const end = steps.begin('renew')
+      const renewal = renewer.renewIfDue(account.home, account.team, credential)
+      renewal.then(end, end)
+      if (!(await within(renewal, renewWaitMs))) {
+        log(`renew ${account.team}: still running after ${Math.round(renewWaitMs / 1000)}s; reading usage without waiting for it`)
+      }
       credential = (await readCredential(account.home)) ?? credential
     }
     const signIn = credential.signInExpiresAt === null ? {} : { signInExpiresAt: credential.signInExpiresAt }
@@ -302,7 +345,7 @@ export const realBackend: Backend = {
     let response: Response | null = null
     // One retry, for network errors only: a 429 is answered by waiting out its Retry-After.
     for (let attempt = 0; attempt < 2 && !response; attempt++) {
-      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 3000))
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, networkRetryMs))
       try {
         response = await fetch('https://api.anthropic.com/api/oauth/usage', {
           headers: {
@@ -316,7 +359,10 @@ export const realBackend: Backend = {
         response = null
       }
     }
+    // Whether Anthropic's API answers at all: a renewal asks it first while it does not.
+    renewer.noteNetwork(!!response)
     if (!response) return { ...base, ...signIn, errorKind: 'network', error: tr('network request failed', '网络请求失败') }
+    if (response.status !== 200) discard(response)
     if (response.status === 429) {
       const until = Date.now() + retryAfterMs(response.headers.get('retry-after'))
       rateLimitedUntil.set(account.home, until)
@@ -327,7 +373,17 @@ export const realBackend: Backend = {
     if (!response.ok) {
       return { ...base, ...signIn, errorKind: 'http', error: tr(`usage endpoint returned ${response.status}`, `用量接口返回 ${response.status}`) }
     }
-    const body: any = await response.json()
+    let body: any
+    try {
+      body = await response.json()
+    } catch (error) {
+      // The connection dropped or timed out while the answer was arriving, or it was not JSON:
+      // this account has no numbers this time, the others still do.
+      const name = (error as { name?: unknown })?.name
+      return name === 'SyntaxError'
+        ? { ...base, ...signIn, errorKind: 'http', error: tr('usage endpoint returned an unreadable answer', '用量接口返回的内容读不了') }
+        : { ...base, ...signIn, errorKind: 'network', error: tr('network request failed', '网络请求失败') }
+    }
     return { ...base, ...signIn, ...readUsage(body) }
   }
 }

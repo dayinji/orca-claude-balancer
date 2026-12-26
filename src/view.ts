@@ -2,6 +2,7 @@
 // it in Node. src/panel.ts puts it on the page, wires the buttons (data-action attributes) and runs
 // the motion. One look since 1.3.14: three lines of status on top, then one tile per account with
 // three upright bars (5h, 7d and Fable left), then the last switches.
+import type { CrashRecord, StepName } from './crash'
 import { tr } from './i18n'
 import { readsSignIn } from './platform'
 import { DEFAULT_PREFS, type MenuPrefs } from './prefs'
@@ -224,6 +225,35 @@ function statusBlock(data: Snapshot, now: number, working: boolean): string {
   <p class="hl" data-swap="hl">${s.dot ? '<span class="dot" aria-hidden="true"></span>' : ''}${escapeHtml(s.headline)}</p>
   ${sub ? `<p class="sub" data-swap="sub">${sub}</p>` : ''}${action}
 </section>`
+}
+
+// ---- the last abnormal exit ----------------------------------------------------------------------
+
+function stepWords(step: StepName): string {
+  switch (step) {
+    case 'startup':
+      return tr('While starting', '启动时')
+    case 'refresh':
+      return tr('While reading quota', '刷新额度时')
+    case 'renew':
+      return tr('While renewing a sign-in (running Claude Code)', '续登录（运行 Claude Code）时')
+    case 'event':
+      return tr('While handling a session change', '处理会话状态时')
+    case 'move':
+      return tr('While moving a stuck session', '挪卡住的会话时')
+    case 'update':
+      return tr('While checking for updates', '检查更新时')
+  }
+}
+
+/** One line about the error the worker last ended on, for a day after (crash.ts). */
+export function crashNotice(record: CrashRecord | null | undefined, now: number): string {
+  if (!record) return ''
+  const last = record.steps[record.steps.length - 1]
+  const doing = last ? `${stepWords(last.step)}${tr(': ', '：')}` : ''
+  return `<section class="upd warn" data-state="crashed"><div class="uh"><p><b>${tr('Last abnormal exit', '上次异常退出')}</b> <span class="uv">${escapeHtml(pastWhen(record.at, now))}</span></p></div>
+<p class="um">${escapeHtml(doing)}<span class="uq">${escapeHtml(record.message)}</span></p>
+<p class="um">${tr('Orca restarted the plugin; it carries on as usual.', 'Orca 已经重启了插件，现在照常工作。')}</p></section>`
 }
 
 // ---- a newer release ---------------------------------------------------------------------------
@@ -456,7 +486,7 @@ export function renderPanel(data: Snapshot | null, state: ViewState, now: number
   const head = header(data, working)
   const message = state.message ? `<div class="banner"><b>${tr('Something went wrong', '出错了')}</b> ${escapeHtml(state.message)}</div>` : ''
   const { blocking, notes } = guides(data, working)
-  const update = updateLine(data?.update)
+  const update = updateLine(data?.update) + crashNotice(data?.lastCrash, now)
   if (blocking || !data) return `<div class="pn">${head}${update}${message}${blocking}</div>`
   const error = data.error ? `<div class="banner"><b>${tr('Refresh failed', '刷新失败')}</b> ${escapeHtml(data.error)}</div>` : ''
   const welcome = showsWelcome(data) ? welcomeCard(data, working) : ''

@@ -2,8 +2,8 @@
 // `orca plugin update` through Orca's command line tool, which the worker already runs for
 // `orca account`. Nothing here sends anything about the person: the GitHub request names only the
 // repository, and its User-Agent only the plugin.
-import { execFile } from 'node:child_process'
 import { orcaCli } from './platform'
+import { runFile, type RunFailure } from './run'
 import { githubRetryMs, installOf, releaseOf, type CheckResult, type CliRun, type UpdateIo } from './update'
 
 /** The plugin's id in its manifest; Orca's key for it is `<publisher>.<id>`. */
@@ -21,18 +21,17 @@ function runCli(args: string[], timeoutMs: number): Promise<CliRun> {
   } catch (error) {
     return Promise.resolve({ exitCode: null, signal: null, timedOut: false, stdout: '', stderr: error instanceof Error ? error.message : String(error) })
   }
-  return new Promise((resolve) => {
-    execFile(cli, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
-      resolve({
-        exitCode: error ? (typeof error.code === 'number' ? error.code : null) : 0,
-        signal: error?.signal ?? null,
-        // Node ends the CLI itself only for the timeout here (or a full buffer, which is no timeout).
-        timedOut: error?.killed === true && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
-        stdout: String(stdout ?? ''),
-        stderr: String(stderr ?? '') || (error && typeof error.code === 'string' ? error.message : '')
-      })
+  return runFile(cli, args, { timeoutMs, maxBuffer: 16 * 1024 * 1024 }).then(
+    (stdout): CliRun => ({ exitCode: 0, signal: null, timedOut: false, stdout, stderr: '' }),
+    (failure: RunFailure): CliRun => ({
+      exitCode: typeof failure.code === 'number' ? failure.code : null,
+      signal: failure.signal ?? null,
+      // The CLI is ended only at the deadline here (or for a full buffer, which is no timeout).
+      timedOut: failure.killed === true && failure.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+      stdout: failure.stdout ?? '',
+      stderr: failure.stderr || (typeof failure.code === 'string' ? failure.message : '')
     })
-  })
+  )
 }
 
 /** This module's file on disk: Orca keeps an installed plugin in a folder named by its content hash. */

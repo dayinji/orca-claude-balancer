@@ -510,7 +510,7 @@ test('tells a network that is not up from an answer of Anthropic', () => {
   assert.ok(!saysNetworkDown('exit 1: Not logged in'))
 })
 
-test('with the network down it makes no model call and tries /usage again in a minute', async () => {
+test('with the network down it makes no model call, and a minute later asks the API before starting Claude Code', async () => {
   const m = machine({ onRun: () => '{"result":"You are currently using your subscription"}', probe: () => ({ error: 'ENETUNREACH' }) })
   await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
   assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage')])
@@ -522,13 +522,17 @@ test('with the network down it makes no model call and tries /usage again in a m
   assert.deepEqual(m.records, [
     { at: t0, team: 'Account A', result: 'network', reason: 'network not ready: no reply from api.anthropic.com (ENETUNREACH)', claude: `${NEW} 2.1.333` }
   ])
-  // Nothing within the minute; after it, /usage again.
+  // Nothing within the minute; after it, the API first: it still does not answer, so no Claude Code.
   m.now += 59_000
   await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
   assert.equal(m.runs.length, 1)
+  assert.equal(m.probes, 1)
   m.now += 1_000
   await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
-  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage'), renewArgs('usage')])
+  assert.deepEqual(m.runs.map((r) => r.args), [renewArgs('usage')])
+  assert.equal(m.probes, 2)
+  assert.equal(m.logs[m.logs.length - 1], 'renew Account A: network not ready; retrying in 1 min (no reply from api.anthropic.com (ENETUNREACH); Claude Code not started)')
+  assert.deepEqual(m.records[1], { at: t0 + 60_000, team: 'Account A', result: 'network', reason: 'network not ready: no reply from api.anthropic.com (ENETUNREACH)' })
 })
 
 test('a 403 without a request id is the network; with one it is not', async () => {
@@ -558,11 +562,17 @@ test('once the network is back /usage renews, and the model call was never spent
   m.now += 60_000
   await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
   assert.ok(m.runs.every((r) => !r.args.includes('--model')))
-  assert.equal(m.runs.length, 3)
+  // The first try ran /usage; the second asked the API only; the third asked it, then /usage renewed.
+  assert.equal(m.runs.length, 2)
   assert.match(m.logs[m.logs.length - 1], /^renew Account A: ok \(\/usage, no quota used/)
   assert.deepEqual(m.records.map((r) => r.result), ['network', 'network', 'ok'])
-  // The network was not asked when /usage renewed.
-  assert.equal(m.probes, 2)
+  assert.equal(m.probes, 3)
+  // Back to normal: the next renewal runs /usage without asking first.
+  m.expiry = lapsed
+  m.now += hour
+  await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(m.probes, 3)
+  assert.equal(m.runs.length, 3)
 })
 
 test('a model call that never reached Anthropic counts as the network and keeps its turn', async () => {
@@ -590,21 +600,23 @@ test('after ten tries in a row with the network down it falls back to every ten 
   const m = machine({ onRun: () => '', probe: () => ({ error: 'ETIMEDOUT' }) })
   for (let i = 1; i <= 9; i++) {
     await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
-    assert.equal(m.runs.length, i)
+    assert.equal(m.probes, i)
     assert.match(m.logs[m.logs.length - 1], /network not ready; retrying in 1 min /)
     m.now += 60_000
   }
   await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
-  assert.equal(m.runs.length, 10)
+  assert.equal(m.probes, 10)
   assert.match(m.logs[m.logs.length - 1], /^renew Account A: network not ready; retrying in 10 min \(10 tries in a row\) /)
   // One minute on: nothing. Ten minutes on: the eleventh try, still at the slow pace.
   m.now += 60_000
   await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
-  assert.equal(m.runs.length, 10)
+  assert.equal(m.probes, 10)
   m.now += 9 * 60_000
   await m.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
-  assert.equal(m.runs.length, 11)
+  assert.equal(m.probes, 11)
   assert.match(m.logs[m.logs.length - 1], /retrying in 10 min \(11 tries in a row\)/)
+  // Claude Code ran once, at the first try: after that the API was asked first and never answered.
+  assert.equal(m.runs.length, 1)
   assert.ok(m.runs.every((r) => !r.args.includes('--model')))
 })
 
@@ -630,4 +642,73 @@ test('a token still valid ahead of time is not a network matter', async () => {
   await m.renewer.renewIfDue('/acct/a', 'Account A', soon)
   assert.equal(m.probes, 0)
   assert.equal(m.records[0].result, 'not-yet')
+})
+
+/** Two accounts, A and B, both lapsed, over one machine: `onRun` sees the account's config dir. */
+function twoAccounts(options: { probe: () => Probe; onRun?: (home: string) => Promise<string> | string }) {
+  const m = { now: t0, logs: [] as string[], records: [] as RenewRecord[], runs: [] as string[], probes: 0 }
+  const expiries = new Map<string, Expiry>([['/acct/a', lapsed], ['/acct/b', lapsed]])
+  const renewer = makeRenewer({
+    async exec(_file, args, opts) {
+      if (args[0] === '--version') return '2.1.333 (Claude Code)'
+      m.runs.push(opts.env!.CLAUDE_CONFIG_DIR!)
+      return options.onRun ? await options.onRun(opts.env!.CLAUDE_CONFIG_DIR!) : ''
+    },
+    expiry: async (home) => expiries.get(home) ?? null,
+    hasLiveSession: async () => false,
+    workDir: async () => '/tmp/clean',
+    env: () => ({ HOME: '/home/u', PATH: '' }),
+    log: (line) => m.logs.push(line),
+    probe: async () => (m.probes++, options.probe()),
+    record: (entry) => m.records.push(entry),
+    now: () => m.now
+  })
+  return { m, renewer }
+}
+
+test('with the API not answering, one account finds out and the others do not each start Claude Code', async () => {
+  const { m, renewer } = twoAccounts({ probe: () => ({ error: 'TimeoutError' }) })
+  await renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  await renewer.renewIfDue('/acct/b', 'Account B', lapsed)
+  assert.deepEqual(m.runs, ['/acct/a'], 'Account B waits out the same pause')
+  assert.equal(m.probes, 1)
+  assert.match(m.logs[m.logs.length - 1], /^renew: Anthropic's API did not answer a moment ago; no renewal until 2026-12-02T00:01:00\.000Z$/)
+  // Said once per pause, not for every account and every refresh.
+  await renewer.renewIfDue('/acct/b', 'Account B', lapsed)
+  assert.equal(m.logs.filter((l) => l.includes('did not answer a moment ago')).length, 1)
+  // After the pause the API is asked first; still down, so no Claude Code for anyone.
+  m.now += 60_000
+  await renewer.renewIfDue('/acct/b', 'Account B', lapsed)
+  assert.deepEqual(m.runs, ['/acct/a'])
+  assert.equal(m.probes, 2)
+})
+
+test('a usage read that got no reply makes the next renewal ask the API first', async () => {
+  const { m, renewer } = twoAccounts({ probe: () => ({ error: 'ENOTFOUND' }) })
+  renewer.noteNetwork(false)
+  await renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.deepEqual(m.runs, [], 'no Claude Code while api.anthropic.com does not answer (DNS)')
+  assert.equal(m.records[0].result, 'network')
+  assert.match(m.records[0].reason!, /no reply from api\.anthropic\.com \(ENOTFOUND\)/)
+  // A reply to a usage read clears it: the next renewal goes straight to /usage.
+  const back = twoAccounts({ probe: () => up })
+  back.renewer.noteNetwork(false)
+  back.renewer.noteNetwork(true)
+  await back.renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  // Asked only after /usage, then the model call, left it lapsed: not before starting Claude Code.
+  assert.equal(back.m.probes, 2)
+  assert.deepEqual(back.m.runs, ['/acct/a', '/acct/a'])
+})
+
+test('a renewal already queued or running for an account is the one waited for, never a second', async () => {
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const { m, renewer } = twoAccounts({ probe: () => up, onRun: async () => (await gate, '') })
+  const first = renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  const again = renewer.renewIfDue('/acct/a', 'Account A', lapsed)
+  assert.equal(again, first)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  release()
+  await Promise.all([first, again])
+  assert.equal(m.runs.filter((r) => r === '/acct/a').length, 2, '/usage and the model call of one renewal, not two renewals')
 })

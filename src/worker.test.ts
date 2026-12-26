@@ -2035,11 +2035,16 @@ test('a normal end, a running turn or an interrupted one is no stop at the limit
   const procs = fakeProcesses('/h/a')
   worker = await mountWorker(main, { host: seenHost({ settings: { autoFailover: false, autoSelect: false }, results: chatListed }) })
   await worker.request('usage.get')
+  // The first refresh is in, as it is a moment after start.
+  await settle()
   await worker.emit('agent.status.changed', stopped({ outcome: 'success' }))
   await worker.emit('agent.status.changed', stopped({ state: 'working', lead: 'working' }))
   await worker.emit('agent.status.changed', { ...stopped(), mainAgent: { state: 'done', outcome: 'interruption', stateStartedAt: 1 } })
   assert.deepEqual(limitNotes(worker), [])
-  assert.equal(procs.calls.find, 0)
+  assert.ok(decisionsOf(worker).every((d) => d.trigger !== 'stopped'))
+  // The one process lookup is the check of a session that reports working while an account is used up.
+  assert.equal(procs.calls.find, 1)
+  assert.ok(worker.logs.includes('working on a used-up account: Port the parser on Team a (5h 100%, 7d 0%)'))
 })
 
 test('with no process to go by, the default it started on decides', async () => {
@@ -2880,4 +2885,122 @@ test('with notifications off too: a chat whose process is gone while its account
   assert.deepEqual(procs.calls.sent, [[STUCK_ORCA, RESUME_ZH]])
   assert.deepEqual(decisionsOf(w).at(-1) && [decisionsOf(w).at(-1)!.trigger, decisionsOf(w).at(-1)!.result], ['quota-check', 'resumed'])
   assert.deepEqual(w.host.callsOf('notifications.show'), [])
+})
+
+// ---- an Anthropic API that does not answer, and errors nothing caught ------------------------------
+
+type Hook = typeof globalThis & { __claudeBalancerEventAnswerMs?: number; __claudeBalancerProcess?: unknown; __claudeBalancerBackend?: Backend }
+
+test('replay 12-25: a refresh that never ends no longer holds an event past its answer; the event is answered, its work goes on', async () => {
+  // Then: from 09:13 no refresh finished for 49 minutes, every agent.status.changed waited for
+  // it, and Orca ended the worker on its 5-minute event limit until it marked the plugin errored.
+  fakeBackend({ a: { fiveHour: 100 }, b: {} }, 'a')
+  fakeProcesses('/h/a')
+  const hook = globalThis as Hook
+  const backend = hook.__claudeBalancerBackend!
+  const read = backend.usage.bind(backend)
+  let answer: () => void = () => {}
+  const network = new Promise<void>((resolve) => {
+    answer = resolve
+  })
+  backend.usage = async (account) => {
+    await network
+    return read(account)
+  }
+  hook.__claudeBalancerEventAnswerMs = 50
+  try {
+    worker = await mountWorker(main, { host: seenHost({ settings: { autoFailover: false }, results: chatListed }) })
+    const started = Date.now()
+    await worker.emit('agent.status.changed', stopped())
+    await worker.emit('agent.status.changed', stopped())
+    assert.ok(Date.now() - started < 2000, `answered in ${Date.now() - started} ms`)
+    const late = worker.logs.filter((line) => line.startsWith('agent.status.changed: still at work'))
+    assert.equal(late.length, 1, 'said once a minute at most')
+    assert.match(late[0], /^agent\.status\.changed: still at work after 0\.05s \(waiting on: [^)]*refresh[^)]*\); answered Orca, the rest goes on$/)
+    // The network answers again: the refresh lands and the stop is decided as before.
+    answer()
+    await settle()
+    assert.ok(worker.logs.some((line) => line.startsWith('refresh: Team a 5h 100%')))
+    assert.equal(limitNotes(worker).length, 1, 'the session stopped at the limit gets its notice, once')
+    assert.ok(!worker.logs.some((line) => line.includes('failed')))
+  } finally {
+    delete hook.__claudeBalancerEventAnswerMs
+  }
+})
+
+/** Node's process as Orca's plugin host has it, as a fake: Orca's one handler on each error event
+ *  (which ends the worker) records what it hears instead. */
+function orcaHostProcess() {
+  const handlers = new Map<string, ((value: unknown) => void)[]>()
+  const ended: unknown[] = []
+  const orca = (value: unknown) => ended.push(value)
+  handlers.set('uncaughtException', [orca])
+  handlers.set('unhandledRejection', [orca])
+  const proc = {
+    argv: ['/Applications/Orca.app/Contents/Frameworks/Orca Helper', '/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/main/plugin-host-entry.js'],
+    listeners: (event: string) => [...(handlers.get(event) ?? [])],
+    on(event: string, listener: (value: unknown) => void) {
+      handlers.set(event, [...(handlers.get(event) ?? []), listener])
+    },
+    removeListener(event: string, listener: (value: unknown) => void) {
+      handlers.set(event, (handlers.get(event) ?? []).filter((l) => l !== listener))
+    },
+    emit(event: string, value: unknown) {
+      for (const listener of handlers.get(event) ?? []) listener(value)
+    }
+  }
+  ;(globalThis as Hook).__claudeBalancerProcess = proc
+  return { proc, ended, handlers, orca }
+}
+
+test("in Orca's host an error nothing caught is logged and kept, and the worker goes on; a burst ends it once the record is written", async () => {
+  fakeBackend({ a: {}, b: {} }, 'a')
+  const { proc, ended, handlers, orca } = orcaHostProcess()
+  try {
+    worker = await mountWorker(main, { host: seenHost() })
+    await worker.request('usage.refresh')
+    const failure = Object.assign(new TypeError('fetch failed'), {
+      stack: 'TypeError: fetch failed\n    at node:internal/deps/undici:13510:13\n    at async usage (/Users/someone/.orca/plugins/x/worker.js:350:20)'
+    })
+    proc.emit('unhandledRejection', failure)
+    await settle()
+    assert.deepEqual(ended, [], "Orca's handler, which ends the worker, heard nothing")
+    assert.ok(worker.logs.some((line) => /^unhandled rejection: TypeError: fetch failed at undici:13510:13; doing: .*; the worker goes on$/.test(line)))
+    const kept = worker.host.data().storage.lastError as { message: string; exited: boolean; stack: string[] }
+    assert.equal(kept.message, 'TypeError: fetch failed')
+    assert.equal(kept.exited, false)
+    assert.deepEqual(kept.stack, ['undici:13510:13', 'usage worker.js:350:20'])
+    assert.ok(!JSON.stringify(kept).includes('someone'))
+    assert.equal(worker.host.data().storage.lastCrash, undefined, 'the panel has nothing to say')
+    assert.equal((await worker.request('usage.get')).lastCrash, null)
+    // Five uncaught exceptions in ten minutes: a fresh start is the safer course.
+    for (let i = 0; i < 5; i++) proc.emit('uncaughtException', new Error(`broken ${i}`))
+    await settle()
+    const crash = worker.host.data().storage.lastCrash as { message: string; exited: boolean; kind: string }
+    assert.equal(crash.exited, true)
+    assert.equal(crash.kind, 'exception')
+    assert.equal(crash.message, 'broken 4')
+    assert.equal(ended.length, 1, "then Orca's handler ends it")
+    await worker.deactivate()
+    worker = undefined
+    assert.deepEqual(handlers.get('uncaughtException'), [orca], "deactivated: Orca's handlers are back")
+    assert.deepEqual(handlers.get('unhandledRejection'), [orca])
+  } finally {
+    delete (globalThis as Hook).__claudeBalancerProcess
+  }
+})
+
+test('after an abnormal exit the next start logs it and the panel shows it for a day; an older one is not shown', async () => {
+  fakeBackend({ a: {}, b: {} }, 'a')
+  const at = Date.now() - 2 * H
+  const lastCrash = { at, kind: 'exception', exited: true, message: 'TypeError: x is not a function', stack: ['doRefresh worker.js:10:5'], steps: [{ step: 'refresh', forMs: 61_000 }], version: '1.3.30' }
+  worker = await mountWorker(main, { host: seenHost({ storage: { lastCrash } }) })
+  const snapshot = await worker.request('usage.get')
+  assert.equal(snapshot.lastCrash?.message, 'TypeError: x is not a function')
+  assert.ok(worker.logs.includes(`last abnormal exit: ${new Date(at).toISOString()}, uncaught exception: TypeError: x is not a function at doRefresh worker.js:10:5; doing: refresh (1 min) (1.3.30)`))
+  assert.equal((await worker.request('usage.refresh')).lastCrash?.message, 'TypeError: x is not a function', 'kept through refreshes')
+  await worker.deactivate()
+  worker = await mountWorker(main, { host: seenHost({ storage: { lastCrash: { ...lastCrash, at: Date.now() - 25 * H } } }) })
+  assert.equal((await worker.request('usage.get')).lastCrash, null)
+  assert.ok(!worker.logs.some((line) => line.startsWith('last abnormal exit')))
 })

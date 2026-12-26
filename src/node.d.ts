@@ -1,15 +1,25 @@
 // The few Node APIs the worker uses; the plugin's tsconfig has no @types/node.
 declare module 'node:child_process' {
-  export function execFile(
+  type Readable = { setEncoding(encoding: 'utf8'): void; on(event: 'data', listener: (chunk: unknown) => void): void; destroy(): void }
+  export function spawn(
     file: string,
     args: readonly string[],
-    options: { timeout?: number; maxBuffer?: number; env?: Record<string, string | undefined>; cwd?: string },
-    callback: (
-      error: (Error & { code?: string | number | null; killed?: boolean; signal?: string | null }) | null,
-      stdout: string,
-      stderr: string
-    ) => void
-  ): { stdin?: { end(): void } | null }
+    options: {
+      stdio?: readonly ('pipe' | 'ignore')[]
+      env?: Record<string, string | undefined>
+      cwd?: string
+      detached?: boolean
+      windowsHide?: boolean
+    }
+  ): {
+    pid?: number
+    stdin: { end(): void; on(event: 'error', listener: (error: unknown) => void): void } | null
+    stdout: Readable | null
+    stderr: Readable | null
+    kill(signal?: string): boolean
+    on(event: 'error', listener: (error: { message?: unknown; code?: unknown }) => void): void
+    on(event: 'close', listener: (code: number | null, signal: string | null) => void): void
+  }
 }
 
 declare module 'node:crypto' {
@@ -36,5 +46,9 @@ declare const process: {
   platform: string
   execPath: string
   pid: number
-  kill(pid: number, signal: number): boolean
+  argv: string[]
+  kill(pid: number, signal: number | string): boolean
+  listeners(event: string): ((...args: any[]) => void)[]
+  on(event: string, listener: (...args: any[]) => void): unknown
+  removeListener(event: string, listener: (...args: any[]) => void): unknown
 }

@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { assert, test } from 'orca/testing'
-import { credits, modelQuotas, readUsage, realBackend, resetRateLimits, retryAfterMs, signInExpiry, useCredentialSource, USAGE_USER_AGENT } from './backend'
+import { credits, modelQuotas, readUsage, realBackend, resetRateLimits, retryAfterMs, setNetworkRetry, signInExpiry, useCredentialSource, USAGE_USER_AGENT } from './backend'
 import { setLang } from './i18n'
 import { orcaCliFallback } from './platform'
 
@@ -149,4 +149,73 @@ test("without ORCA_CLI_COMMAND, Orca's command line is found next to Orca.exe on
   assert.equal(orcaCliFallback({}, 'win32', 'C:\\node\\node.exe'), null, 'no LOCALAPPDATA: no fallback, never \\Programs\\orca at the drive root')
   assert.equal(orcaCliFallback({}, 'win32', 'D:\\Apps\\orca\\Orca.exe'), 'D:\\Apps\\orca\\resources\\bin\\orca.exe')
   assert.equal(orcaCliFallback(env, 'darwin', '/Applications/Orca.app/Contents/MacOS/Orca'), '/Applications/Orca.app/Contents/Resources/bin/orca')
+})
+
+/** A usage read on a fake sign-in (file, as on Windows) with `fetch` replaced; the network retry's
+ *  wait shortened. */
+async function readWith(fake: () => Promise<Response>) {
+  setLang('en')
+  useCredentialSource('file')
+  resetRateLimits()
+  setNetworkRetry(1)
+  const home = await fakeHome({ claudeAiOauth: { accessToken: 'fake-access', expiresAt: Date.now() + 5 * 3600_000, scopes: [] } })
+  const realFetch = globalThis.fetch
+  let asked = 0
+  globalThis.fetch = (async () => {
+    asked++
+    return fake()
+  }) as unknown as typeof fetch
+  try {
+    const usage = await realBackend.usage({ id: 'a', team: 'Team a', home, organizationUuid: null })
+    return { usage, asked }
+  } finally {
+    globalThis.fetch = realFetch
+    setNetworkRetry(3000)
+    useCredentialSource(process.platform === 'darwin' ? 'keychain' : 'file')
+    setLang('zh')
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+const refused = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED 160.79.104.10:443'), { code: 'ECONNREFUSED' }) })
+const notFound = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND api.anthropic.com'), { code: 'ENOTFOUND' }) })
+const timedOut = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+
+test('no network (refused, no DNS, timed out): asked twice, then the account reads as a network error; nothing is thrown', async () => {
+  for (const error of [refused, notFound, timedOut]) {
+    const { usage, asked } = await readWith(async () => {
+      throw error()
+    })
+    assert.equal(asked, 2)
+    assert.equal(usage.errorKind, 'network')
+    assert.equal(usage.error, 'network request failed')
+    assert.equal(usage.fiveHour, null)
+  }
+  // The second try gets through.
+  let tries = 0
+  const { usage } = await readWith(async () => {
+    if (tries++ === 0) throw refused()
+    return new Response(JSON.stringify(answer()), { status: 200 })
+  })
+  assert.equal(usage.fiveHour, 97)
+})
+
+test('an answer cut off while it arrives is a network error; one that is not JSON is unreadable; neither throws', async () => {
+  const cut = await readWith(async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"five_hour":'))
+        controller.error(timedOut())
+      }
+    })
+    return new Response(body, { status: 200 })
+  })
+  assert.equal(cut.usage.errorKind, 'network')
+  assert.equal(cut.asked, 1)
+  const html = await readWith(async () => new Response('<html>bad gateway</html>', { status: 200 }))
+  assert.equal(html.usage.errorKind, 'http')
+  assert.equal(html.usage.error, 'usage endpoint returned an unreadable answer')
+  const down = await readWith(async () => new Response('upstream connect error', { status: 503 }))
+  assert.equal(down.usage.errorKind, 'http')
+  assert.equal(down.usage.error, 'usage endpoint returned 503')
 })
