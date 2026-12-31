@@ -331,8 +331,8 @@ test('disabling the default while no enabled account has room: it stays, the pan
   assert.match((w.host.callsOf('notifications.show')[0] as { body: string }).body, /Team a 已禁用，已换到 Team b；要用它先在面板里启用。/)
 })
 
-test('a disabled account picked as the default outside the plugin is left by the same rule, with auto-switch off too, and the person is told', async () => {
-  for (const settings of [{}, { autoSwitch: false }, { autoFailover: false, autoSelect: false }] as Record<string, boolean>[]) {
+test('a disabled account picked as the default outside the plugin is left while the plugin may act on its own, and the person is told', async () => {
+  for (const settings of [{}, { autoFailover: false, autoSelect: false }] as Record<string, boolean>[]) {
     const fake = fakeBackend({ a: {}, b: { fiveHour: 20 } }, 'a')
     worker = await mountWorker(main, { host: seenHost({ storage: { disabledAccounts: ['b'] }, settings }) })
     await worker.request('usage.refresh')
@@ -346,6 +346,66 @@ test('a disabled account picked as the default outside the plugin is left by the
     await worker.deactivate()
     worker = undefined
   }
+})
+
+test('auto-switch off: a refresh that finds the default disabled does not move it and sends nothing; turning auto-switch on leaves it', async () => {
+  const fake = fakeBackend({ a: {}, b: { fiveHour: 20 } }, 'a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { disabledAccounts: ['b'] }, settings: { autoSwitch: false } }) })
+  const w = worker
+  await w.request('usage.refresh')
+  // The person picks b in Orca's own account switcher.
+  fake.select('b')
+  let snapshot = await w.request('usage.refresh')
+  assert.deepEqual(fake.selected, [], 'the master switch is off: the plugin does not switch on its own')
+  assert.equal(snapshot.currentId, 'b')
+  assert.equal(snapshot.lastDecision, 'Team b 已禁用；自动换号关着，先留在它上面，要换走就把别的号设为默认')
+  assert.equal(lastBar(w).text, 'Team b · 已禁用，自动换号关着')
+  assert.match(lastBar(w).tooltip, /Team b 已禁用；自动换号关着，先留在它上面/)
+  // Later refreshes do not move it either.
+  snapshot = await later(6 * MIN, () => w.request('usage.refresh'))
+  snapshot = await later(40 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(fake.selected, [])
+  assert.deepEqual(notes(w), [])
+  assert.deepEqual(switches(w), [])
+  // Auto-switch back on: left by the usual rule, and the person is told.
+  snapshot = await w.request('autoSwitch.set', { on: true })
+  assert.deepEqual(fake.selected, ['a'])
+  assert.equal(snapshot.currentId, 'a')
+  assert.deepEqual(switches(w), [['must', 'Team b', 'Team a']])
+  assert.deepEqual(notes(w), ['Claude 默认账号已切到 Team a'])
+})
+
+test('auto-switch off: pressing Disable on the default still leaves it at once, because the person asked', async () => {
+  const fake = fakeBackend({ a: { fiveHour: 10 }, b: { fiveHour: 30, sevenDay: 60 }, c: { fiveHour: 5, sevenDay: 5 } }, 'a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSwitch: false } }) })
+  await worker.request('usage.refresh')
+  assert.deepEqual(fake.selected, [])
+  const snapshot = await worker.request('account.setDisabled', { id: 'a', disabled: true })
+  assert.deepEqual(fake.selected, ['c'])
+  assert.equal(snapshot.currentId, 'c')
+  assert.deepEqual(switches(worker), [['must', 'Team a', 'Team c']])
+  assert.deepEqual(notes(worker), [])
+})
+
+test('auto-switch off: disabling or enabling another account does not move a disabled default; nor does a default disabled while nothing had room', async () => {
+  const fake = fakeBackend({ a: { fiveHour: 10 }, b: { fiveHour: 100 }, c: { fiveHour: 100 } }, 'a')
+  worker = await mountWorker(main, { host: seenHost({ settings: { autoSwitch: false } }) })
+  const w = worker
+  await w.request('usage.refresh')
+  // Pressed while no enabled account has room: it stays.
+  await w.request('account.setDisabled', { id: 'a', disabled: true })
+  assert.deepEqual(fake.selected, [])
+  // b has room again: a refresh finds the disabled default, and leaves it alone.
+  fake.usage.b = { fiveHour: 0 }
+  let snapshot = await later(6 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(fake.selected, [])
+  assert.match(snapshot.lastDecision ?? '', /Team a 已禁用；自动换号关着/)
+  // Pressing Disable / Enable on another account is not a request to leave the default.
+  await w.request('account.setDisabled', { id: 'c', disabled: true })
+  snapshot = await w.request('account.setDisabled', { id: 'c', disabled: false })
+  assert.deepEqual(fake.selected, [])
+  assert.equal(snapshot.currentId, 'a')
+  assert.deepEqual(notes(w), [])
 })
 
 test('at startup a disabled default is left, and the marks outlive a restart, an update and a stored snapshot without them', async () => {
@@ -491,7 +551,7 @@ test('a disabled account is read like the others (usage, and with it its sign-in
   assert.deepEqual(fake.reads.sort(), ['a', 'b', 'c'])
 })
 
-test('a disabled account sends no notification: not for a sign-in about to lapse, not for one that is not renewed', async () => {
+test('a disabled account still warns about its sign-in: one about to lapse, and one that is not renewed', async () => {
   const soon = Date.now() + 24 * H
   const unrenewed = { fiveHour: null, sevenDay: null, errorKind: 'expired' as const, error: 'x' }
   fakeBackend({ a: {}, b: { ...unrenewed, signInExpiresAt: soon }, c: { ...unrenewed } }, 'a')
@@ -499,9 +559,20 @@ test('a disabled account sends no notification: not for a sign-in about to lapse
   const w = worker
   await w.request('usage.refresh')
   const snapshot = await later(31 * MIN, () => w.request('usage.refresh'))
-  assert.deepEqual(notes(w), ['Team c 读不到额度：登录没续上'], 'c is enabled and says so; b says nothing')
-  // Its error still shows on its own row.
+  const all = (w.host.callsOf('notifications.show') as { title: string; body: string }[]).map((n) => `${n.title} ${n.body}`).join(' | ')
+  assert.match(all, /Team b/, `the disabled account's sign-in is warned about: ${all}`)
+  assert.match(all, /Team c/, all)
   assert.equal(snapshot.rows.find((r) => r.id === 'b')!.error, 'x')
+})
+
+test('a disabled account that is used up and back sends nothing about its quota', async () => {
+  const fake = fakeBackend({ a: {}, b: { fiveHour: 100, sevenDay: 100 } }, 'a')
+  worker = await mountWorker(main, { host: seenHost({ storage: { disabledAccounts: ['b'] } }) })
+  const w = worker
+  await w.request('usage.refresh')
+  fake.usage.b = { fiveHour: 0, sevenDay: 0 }
+  await later(6 * MIN, () => w.request('usage.refresh'))
+  assert.deepEqual(notes(w), [])
 })
 
 const SID = '0b7e1c52-9a43-4d0e-8f6a-2c1d3e4f5a6b'
@@ -579,15 +650,20 @@ test('a waiting chat whose process is gone gets no “Continue” onto a disable
   assert.deepEqual((host.data().storage.waiting as { skip: string }[]).map((s) => s.skip), ['default-disabled'])
 })
 
-test('a session that stops on a used-up disabled account sends no “quota full” notification', async () => {
-  // The chat ran on b (disabled, now full); the default is a.
-  fakeBackend({ a: { fiveHour: 100 }, b: { fiveHour: 100 } }, 'a')
+test('a session that stops on a used-up disabled account is reported like any other, once, and is pointed at an enabled account only', async () => {
+  // The chat ran on b (disabled, now full); the default is a, with room; c is disabled and empty.
+  fakeBackend({ a: { fiveHour: 20 }, b: { fiveHour: 100 }, c: { fiveHour: 0 } }, 'a')
   fakeProcesses('/h/b')
-  const host = seenHost({ results: listedChat, storage: { disabledAccounts: ['b'] }, settings: { autoSwitch: false } })
+  const host = seenHost({ results: listedChat, storage: { disabledAccounts: ['b', 'c'] }, settings: { autoSwitch: false } })
   worker = await mountWorker(main, { host })
   await worker.request('usage.refresh')
   await worker.emit('agent.status.changed', stoppedChat)
   await settle()
-  assert.ok(!notes(worker).some((title) => /Team b/.test(title)), notes(worker).join(' | '))
-  assert.ok(worker.logs.some((line) => /stopped on Team b, which is disabled in the panel; no notification/.test(line)))
+  const sent = worker.host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.deepEqual(sent.map((n) => n.title), ['Claude 额度满了：Team b'])
+  assert.ok(!/Team c/.test(sent[0]!.body), 'a disabled account is never where to go on')
+  // The same stop reported again: still one notification for this limit.
+  await worker.emit('agent.status.changed', stoppedChat)
+  await settle()
+  assert.equal(worker.host.callsOf('notifications.show').length, 1)
 })

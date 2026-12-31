@@ -44,7 +44,7 @@ export function liveCurrentId(data: Snapshot): string | null {
   return data.rows.some((row) => row.id === data.currentId && row.disabled) ? null : data.currentId
 }
 
-/** The disabled accounts' names, "Extended 3, Team 2" / "Extended 3、Team 2"; '' when none is. */
+/** The disabled accounts' names, "Team 3, Team 2" / "Team 3、Team 2"; '' when none is. */
 export function disabledNames(data: Snapshot): string {
   return data.rows
     .filter((row) => row.disabled)
@@ -238,6 +238,15 @@ export function panelStatus(data: Snapshot, now: number): PanelStatus {
     return plain('paused', tr('No account is enabled', '没有启用的号'), tr('Nothing switches. Enable an account below to go on.', '插件不会换号；在下面启用一个号就恢复'))
   }
   if (cur?.disabled) {
+    // With the master switch off the plugin does not leave it on its own.
+    if (data.autoSwitch === false) {
+      return plain(
+        'disabled',
+        tr(`${curName} is disabled; auto-switch is off, so staying on it`, `${curName} 已禁用；自动换号关着，先留在它上面`),
+        tr('To leave it, set another account as default', '要换走就把别的号设为默认'),
+        { dot: true }
+      )
+    }
     // The default is a disabled account: left at once when an enabled one can be picked.
     if (next) return plain('disabled', tr(`${curName} is disabled: switching to ${nextName}`, `${curName} 已禁用，马上换到 ${nextName}`), '', { dot: true })
     const back = firstBack(data, stages, now)

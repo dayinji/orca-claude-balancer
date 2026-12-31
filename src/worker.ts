@@ -740,7 +740,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     if (status.kind === 'waiting' && snapshot.waiting) return { text: tr(` · after idle: ${shortTeam(snapshot.waiting.to)}`, ` · 空闲后换 ${shortTeam(snapshot.waiting.to)}`), tone: 'neutral' }
     const left = (used: number | null) => pct(used === null ? null : Math.max(0, 100 - used))
-    if (status.kind === 'disabled') return { text: tr(' · disabled, leaving it', ' · 已禁用，等着换走'), tone: 'warning' }
+    if (status.kind === 'disabled') return rules.autoSwitch
+      ? { text: tr(' · disabled, leaving it', ' · 已禁用，等着换走'), tone: 'warning' }
+      : { text: tr(' · disabled, auto-switch off', ' · 已禁用，自动换号关着'), tone: 'warning' }
     if (status.kind === 'paused') return { text: tr(' · switching paused', ' · 暂停换号'), tone: 'warning' }
     const stage = activeStage(liveRows(), liveCurrent(), rules)
     const down = stage !== null && stage !== MODES[modeOf(rules)][0]
@@ -820,7 +822,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (ranOut && !mayAct && welcome !== 'pending') {
         suggestOff(usages, currentId, ranOut.reason, ranOut.switchTo?.team ?? null)
       }
-      const leave = !paused && curOff ? leaveDisabled(usages, off, rules, now) : null
+      const leave = !paused && curOff && mayAct ? leaveDisabled(usages, off, rules, now) : null
       if (((ranOut && mayAct) || leave) && partial && fetchNow.length < list.accounts.length) {
         // Pick the replacement from fresh numbers, not minute-old ones.
         return await doRefresh({ ...options, currentOnly: false, accountId: undefined })
@@ -839,9 +841,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       } else if (paused) {
         lastDecision = tr('No account is enabled, so nothing switches', '没有启用的号，不换号')
         orca.log('no account is enabled: nothing switches')
+      } else if (curOff && !mayAct) {
+        // Found on a refresh with the master switch off (or the welcome card still up): the plugin
+        // does not move the default on its own, and sends nothing. The panel says how to leave it.
+        const held = displayTeam(usages.find((u) => u.id === currentId)?.team ?? currentId!)
+        lastDecision = rules.autoSwitch
+          ? tr(
+              `${held} is disabled; automatic switching has not started yet, so staying on it. To leave it, set another account as default.`,
+              `${held} 已禁用；自动换号还没开始，先留在它上面，要换走就把别的号设为默认`
+            )
+          : tr(
+              `${held} is disabled; auto-switch is off, so staying on it. To leave it, set another account as default.`,
+              `${held} 已禁用；自动换号关着，先留在它上面，要换走就把别的号设为默认`
+            )
+        if (snapshot.lastDecision !== lastDecision) orca.log(`default ${held} is disabled, and automatic switching ${rules.autoSwitch ? 'has not started' : 'is off'}: staying on it`)
       } else if (curOff) {
-        // The default is a disabled account, however it came to be (disabled just now, or picked
-        // in Orca by hand): left at once for the best enabled one, whatever the other switches say.
+        // The default is a disabled account and the plugin may act (auto-switch on, or "pick now"):
+        // left for the best enabled one. Pressing Disable on the default leaves it at once in
+        // applyDisabled, whatever the master switch says, because the person asked.
         const left = await leaveDefault(usages, currentId!, currentIsSystem, rules, now, true)
         lastDecision = left.decision
         if (left.failover) {
@@ -935,10 +952,11 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
           .join('; ')}`
       )
-      // A disabled account's problems show on its own tile only: no notification about it.
+      // A disabled account is kept for something else, which needs its sign-in too: its sign-in
+      // warnings go out like any other account's.
       const offNow = offSet()
-      warnSignIns(enabledOf(usages, offNow), now)
-      warnUnrenewed(enabledOf(read, offNow), enabledOf(list.accounts, offNow), now)
+      warnSignIns(usages, now)
+      warnUnrenewed(read, list.accounts, now)
       logStage(activeStage(enabledOf(usages, offNow), enabledCurrent(currentId, offNow), rules))
       return await publish({
         rows: rankAccounts(usages, offNow, currentId, rules, now),
@@ -1218,7 +1236,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function setAutoSwitch(on: boolean): Promise<Snapshot> {
     await orca.settings.set('autoSwitch', on)
     orca.log(`auto-switch ${on ? 'on' : 'off'}`)
-    return await publish({ ...snapshot, autoSwitch: on })
+    const next = await publish({ ...snapshot, autoSwitch: on })
+    // Turned on while the default is a disabled account: leave it now, not at the next timed refresh.
+    return on && next.currentId !== null && offSet().has(next.currentId) ? await refresh() : next
   }
 
   /** Got it on the welcome card: never show it again; auto-switch (if on) starts working now. */
@@ -1298,7 +1318,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const team = snapshot.rows.find((row) => row.id === id)?.team ?? id
     orca.log(`account ${off ? 'disabled' : 'enabled'}: ${team} (${id}); disabled now: ${next.size === 0 ? 'none' : [...next].join(', ')}`)
-    return await applyDisabled()
+    return await applyDisabled(off && id === snapshot.currentId)
   }
 
   /** What is stored is not a list (the panel says so): the person starts it over with every
@@ -1315,9 +1335,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** The list of disabled accounts changed: with the numbers at hand (nothing is read), leaves a
-   *  default that is disabled now, drops a switch that waited for a disabled account, and ranks the
+   *  default that is disabled now (`asked`: the person just pressed Disable on the default, so it
+   *  is left with the master switch off too; otherwise only when the plugin may act on its own), drops a switch that waited for a disabled account, and ranks the
    *  accounts again. After a refresh under way, which may have decided by the list as it was. */
-  async function applyDisabled(): Promise<Snapshot> {
+  async function applyDisabled(asked = false): Promise<Snapshot> {
     if (inFlight) await inFlight.catch(() => undefined)
     const rules = await settings()
     const now = Date.now()
@@ -1325,7 +1346,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const usages = snapshot.rows.map(numbersOf)
     let { currentId, currentIsSystem, lastDecision } = snapshot
     let lastFailover = snapshot.lastFailover ?? null
-    if (disabled !== null && currentId !== null && off.has(currentId) && enabledOf(usages, off).length > 0) {
+    const mayAct = asked || (rules.autoSwitch && welcome !== 'pending')
+    if (mayAct && disabled !== null && currentId !== null && off.has(currentId) && enabledOf(usages, off).length > 0) {
       const left = await leaveDefault(usages, currentId, currentIsSystem, rules, now, false)
       lastDecision = left.decision
       if (left.failover) {
@@ -1352,7 +1374,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const active = liveRules(rules)
     // A disabled default is not watched for its own limit: it waits to be left, and every account
     // is read again soon to see whether an enabled one has room by now.
-    const held = snapshot.currentId !== null && offSet().has(snapshot.currentId)
+    const held = snapshot.currentId !== null && offSet().has(snapshot.currentId) && rules.autoSwitch && welcome !== 'pending'
     const next = held ? { delayMs: Math.min(base, HELD_CHECK_MS), fast: false } : nextPoll(current(), base, fastMs, active)
     fastMs = next.fast ? next.delayMs : null
     if ((snapshot.fastPolling ?? false) !== next.fast) {
@@ -1520,12 +1542,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (Date.now() - (noticeAt.get(input.key) ?? 0) < LIMIT_NOTICE_MS) return null
     noticeAt.set(input.key, Date.now())
     const { out } = input
-    // A disabled account is kept for something else: no notification that it is used up. The stop
-    // stays in the log.
-    if (out && offSet().has(out.id)) {
-      orca.log(`limit: ${input.title} stopped on ${out.team}, which is disabled in the panel; no notification`)
-      return null
-    }
+    // A session that stopped on a disabled account (open since before it was disabled) needs the
+    // person like any other: the notice is about the session, not about the account being full.
     const team = out ? displayTeam(out.team) : null
     const active = liveRules(rules)
     // Where to go on: the default if it has room (the plugin may just have moved it), else the
