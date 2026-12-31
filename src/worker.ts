@@ -19,7 +19,21 @@ import {
   type StepName
 } from './crash'
 import { accountAt, scrub, storedDecisions, withDecision, DECISIONS_KEPT, type DecisionRecord, type DecisionTrigger } from './decisions'
-import { cannotDisable, DISABLED_KEY, refusal, storedDisabled, type DisabledProblem } from './disabled'
+import {
+  cannotDisable,
+  DISABLED_KEY,
+  DISABLED_TEAMS_KEY,
+  disabledIds,
+  isLastEnabled,
+  isOff,
+  learnMarks,
+  marksToStore,
+  storedMarks,
+  toggleMarks,
+  type DisabledProblem,
+  type Listed,
+  type Marks
+} from './disabled'
 import { realStuckIo } from './procs'
 import { getLang, langOf, setLang, tr, type Lang } from './i18n'
 import { movesStuckSessions, readsSignIn } from './platform'
@@ -363,7 +377,7 @@ type RoomCheck = NearFull & {
 /** An account's numbers without what ranking adds (and without `onCredits`, which 1.3.8 snapshots
  *  still carry). */
 function numbersOf(row: Snapshot['rows'][number]): AccountUsage {
-  const { score: _score, skip: _skip, disabled: _disabled, onCredits: _credits, ...numbers } = row as Snapshot['rows'][number] & { onCredits?: boolean }
+  const { score: _score, skip: _skip, disabled: _disabled, onlyEnabled: _only, onCredits: _credits, ...numbers } = row as Snapshot['rows'][number] & { onCredits?: boolean }
   return numbers
 }
 
@@ -546,10 +560,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** `orca plugin update` runs in this worker now. */
   let updateRunning = false
   let updateSaved: Promise<unknown> = Promise.resolve()
-  /** The accounts the person disabled in the panel (disabled.ts), by Orca account id, as kept in
-   *  storage. Null while that list is not known (not read yet, the read failed, or it holds
-   *  something else): then nothing switches, as any account might be a disabled one. */
+  /** What the person disabled in the panel (disabled.ts), as kept in storage: teams, and account
+   *  ids. Null while it is not known (not read yet, the read failed, or it holds something else):
+   *  then nothing switches, as any account might be a disabled one. */
+  let marks: Marks | null = null
+  /** The disabled accounts by Orca account id, worked out from `marks` for every account known
+   *  (listed by Orca since this start, or in the snapshot): what the rules below count. Null with
+   *  `marks`. Set again whenever the marks or the account list change (remark). */
   let disabled: Set<string> | null = null
+  /** Each account's team (Orca's organizationUuid) as last listed; an id is in here once Orca
+   *  listed it since this start. Never shrinks: an entry removed from Orca keeps its team. */
+  const teamOf = new Map<string, string | null>()
+  /** Marks learnt from an account list (learnMarks) that are not in storage yet. */
+  let marksUnsaved = false
+  let marksSaving: Promise<void> = Promise.resolve()
   let disabledProblem: DisabledProblem | null = 'unread'
   /** What was last logged about the list, so that a read failing at every refresh is logged once. */
   let disabledLogged = ''
@@ -564,31 +588,91 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Reads the list of disabled accounts while it is not known. A failed read leaves it unknown
    *  (never "none disabled"); the next refresh, toggle or switch reads again. */
   async function knowDisabled(): Promise<void> {
-    if (disabled !== null) return
+    if (marks !== null) return
     const say = (line: string) => {
       if (line !== disabledLogged) orca.log(line)
       disabledLogged = line
     }
-    let value: unknown
+    let ids: unknown
+    let teams: unknown
     try {
-      value = await orca.storage.get(DISABLED_KEY)
+      ids = await orca.storage.get(DISABLED_KEY)
+      teams = await orca.storage.get(DISABLED_TEAMS_KEY)
     } catch (error) {
-      if (disabled !== null) return
+      if (marks !== null) return
       disabledProblem = 'unread'
       say(`disabled accounts: the list could not be read (${error instanceof Error ? error.message : String(error)}); nothing switches until it can`)
       return
     }
     // Set meanwhile (another read, or the person started the list over).
-    if (disabled !== null) return
-    const list = storedDisabled(value)
-    if (!list) {
+    if (marks !== null) return
+    const read = storedMarks(ids, teams)
+    if (!read) {
       disabledProblem = 'corrupt'
       say('disabled accounts: what is stored is not a list; nothing switches until the list is started over in the panel')
       return
     }
-    disabled = list
+    marks = read
     disabledProblem = null
-    say(`disabled accounts: ${list.size === 0 ? 'none' : [...list].join(', ')}`)
+    // Accounts listed before the marks were read (knowHomes) count at once.
+    learnAccounts([])
+    say(`disabled accounts: ${offNames()}`)
+  }
+
+  /** The disabled accounts for the log: names where Orca listed them, else ids; never a team's id. */
+  function offNames(): string {
+    if (!marks) return 'not known'
+    const names = new Set<string>()
+    for (const id of new Set([...(disabled ?? []), ...marksToStore(marks).ids])) {
+      names.add(snapshot.rows.find((row) => row.id === id)?.team ?? id)
+    }
+    const hidden = [...marks.teams.values()].filter((seen) => seen.size === 0).length
+    return `${names.size === 0 ? 'none' : [...names].join(', ')}${hidden ? ` and ${hidden} team(s) not listed` : ''}`
+  }
+
+  /** Works out `disabled` again from the marks, for every account known. */
+  function remark(): void {
+    disabled = marks ? disabledIds(marks, new Set([...teamOf.keys(), ...snapshot.rows.map((row) => row.id), ...marksToStore(marks).ids]), teamOf) : null
+  }
+
+  /** Orca listed its accounts: before anything is picked among them, the disabled ones are told by
+   *  team. An account of a disabled team is disabled whatever its Orca id (the team signed in again
+   *  under a new one, with the plugin running or not); a disabled id that has a team marks the team
+   *  (the list 1.3.31 stored). No wait in here, so the list just read is never used unmarked. What
+   *  was learnt is stored afterwards; a failed write is tried again with the next list. */
+  function learnAccounts(accounts: readonly (Listed & { team?: string })[]): void {
+    for (const a of accounts) teamOf.set(a.id, a.organizationUuid ?? null)
+    if (marks) {
+      const listed = [...teamOf].map(([id, organizationUuid]) => ({ id, organizationUuid }))
+      const learnt = learnMarks(marks, listed)
+      if (learnt) {
+        const was = disabled ?? new Set<string>()
+        marks = learnt
+        marksUnsaved = true
+        remark()
+        const fresh = [...(disabled ?? [])].filter((id) => !was.has(id) && teamOf.has(id))
+        const name = (id: string) => accounts.find((a) => a.id === id)?.team ?? snapshot.rows.find((row) => row.id === id)?.team ?? id
+        if (fresh.length > 0) orca.log(`disabled accounts: ${fresh.map(name).join(', ')} counted as disabled by team (same team as a disabled account, or signed in again under a new Orca id)`)
+      }
+    }
+    remark()
+    if (marksUnsaved) saveMarks()
+  }
+
+  /** Stores the marks learnt from an account list, one write after the other. */
+  function saveMarks(): void {
+    marksSaving = marksSaving.then(async () => {
+      if (!marksUnsaved || !marks || mine !== generation) return
+      const stored = marksToStore(marks)
+      marksUnsaved = false
+      try {
+        await orca.storage.set(DISABLED_KEY, stored.ids)
+        await orca.storage.set(DISABLED_TEAMS_KEY, stored.teams)
+      } catch (error) {
+        marksUnsaved = true
+        orca.log(`disabled accounts: what was learnt from the account list is not stored yet (${errorText(error)}); it counts meanwhile and is stored with the next list`)
+      }
+    })
   }
 
   /** The disabled accounts as the rules count them; none while the list is not known (nothing
@@ -613,9 +697,11 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  the list of disabled accounts is not known. Asked with no wait before the switch itself, so a
    *  press on Disable a moment earlier counts. */
   function mayUse(id: string): string | null {
-    const why = refusal(id, disabled)
-    if (why === 'disabled') return 'it is disabled in the panel'
-    if (why === 'unknown') return 'the list of disabled accounts is not known'
+    if (marks === null) return 'the list of disabled accounts is not known'
+    // By team, as Orca last listed this account: the same team under a new Orca id is refused too.
+    if (isOff(id, teamOf.get(id) ?? null, marks)) return 'it is disabled in the panel'
+    // Not listed by Orca since this start: its team is not known, and it might be a disabled one.
+    if (!teamOf.has(id)) return 'Orca has not listed this account since the plugin started, so its team is not known'
     return null
   }
 
@@ -672,8 +758,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function publish(next: Snapshot): Promise<Snapshot> {
     const rules = await settings()
     const defaultWas = snapshot.currentIsSystem ? null : snapshot.currentId
+    // "One account stays enabled" goes by team, which the panel does not know: told per row.
+    const ids = next.rows.map((row) => row.id)
+    const off = offSet()
     snapshot = {
       ...next,
+      rows: next.rows.map((row) => {
+        const { onlyEnabled: _was, ...rest } = row
+        return isLastEnabled(row.id, ids, off, teamOf) ? { ...rest, onlyEnabled: true } : rest
+      }),
       prefs: { ...rules.prefs, refreshMinutes: rules.refreshMinutes },
       welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null,
       continueStuck: continueOn,
@@ -789,6 +882,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     await knowDisabled()
     try {
       const list = await backend().listAccounts()
+      // First of all: which of these accounts are disabled, by team. Nothing is picked before it.
+      learnAccounts(list.accounts)
       accountByHome = new Map(list.accounts.map((a) => [a.home, a.id]))
       homeById = new Map(list.accounts.map((a) => [a.id, a.home]))
       homesListed = true
@@ -1262,6 +1357,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function select(id: string): Promise<Snapshot> {
     await loaded
     await knowDisabled()
+    // The account's team has to be known before it is switched to (mayUse).
+    if (!teamOf.has(id)) await knowHomes()
     const team = snapshot.rows.find((row) => row.id === id)?.team ?? id
     // "Set as default" and "Switch now" are refused for a disabled account, as every switch is.
     if (!(await switchDefault(id, `Set as default on ${team}`))) {
@@ -1300,24 +1397,33 @@ export default function activate(orca: OrcaWorkerApi): void {
           : tr('The list of disabled accounts could not be read. Try again in a moment.', '读不到禁用名单，稍后再试。')
       )
     }
-    const was = disabled
-    if (was.has(id) === off) return snapshot
+    const was = marks!
+    const wasOff = disabled
+    if (wasOff.has(id) === off) return snapshot
+    const ids = snapshot.rows.map((row) => row.id)
     if (off) {
-      const why = cannotDisable(id, snapshot.rows.map((row) => row.id), was)
+      const why = cannotDisable(id, ids, wasOff, teamOf)
       if (why) throw new Error(why)
     }
-    const next = new Set(was)
-    if (off) next.add(id)
-    else next.delete(id)
-    disabled = next
+    // For the whole team: every account of it, under whichever Orca id.
+    const next = toggleMarks(was, id, off, teamOf)
+    marks = next
+    remark()
+    const stored = marksToStore(next)
     try {
-      await orca.storage.set(DISABLED_KEY, [...next])
+      // The ids first: if the second write fails, the team is still disabled either way.
+      await orca.storage.set(DISABLED_KEY, stored.ids)
+      await orca.storage.set(DISABLED_TEAMS_KEY, stored.teams)
     } catch (error) {
-      if (disabled === next) disabled = was
+      if (marks === next) {
+        marks = was
+        remark()
+      }
       throw new Error(tr(`Could not save it, so nothing changed (${errorText(error)})`, `没存上，所以没有改（${errorText(error)}）`))
     }
     const team = snapshot.rows.find((row) => row.id === id)?.team ?? id
-    orca.log(`account ${off ? 'disabled' : 'enabled'}: ${team} (${id}); disabled now: ${next.size === 0 ? 'none' : [...next].join(', ')}`)
+    const mates = ids.filter((other) => other !== id && wasOff.has(other) !== (disabled ?? wasOff).has(other)).length
+    orca.log(`account ${off ? 'disabled' : 'enabled'}: ${team} (${id})${mates ? ` and ${mates} more of the same team` : ''}; disabled now: ${offNames()}`)
     return await applyDisabled(off && id === snapshot.currentId)
   }
 
@@ -1325,9 +1431,11 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  account enabled, and switching goes on. */
   async function resetDisabled(): Promise<Snapshot> {
     await knowDisabled()
-    if (disabled !== null || disabledProblem !== 'corrupt') return await publish(snapshot)
+    if (marks !== null || disabledProblem !== 'corrupt') return await publish(snapshot)
     await orca.storage.set(DISABLED_KEY, [])
-    disabled = new Set()
+    await orca.storage.set(DISABLED_TEAMS_KEY, {})
+    marks = { ids: new Set(), teams: new Map() }
+    remark()
     disabledProblem = null
     disabledLogged = ''
     orca.log('disabled accounts: the list was started over by the person, every account enabled')
@@ -2092,6 +2200,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (homesListed) return
     try {
       const list = await backend().listAccounts()
+      learnAccounts(list.accounts)
       if (homesListed) return
       accountByHome = new Map(list.accounts.map((a) => [a.home, a.id]))
       homeById = new Map(list.accounts.map((a) => [a.id, a.home]))
@@ -2972,7 +3081,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         ...snapshot,
         // The marks as the list says now, whatever the stored snapshot carried.
         rows: snapshot.rows.map((row) => {
-          const { disabled: _was, ...rest } = row
+          const { disabled: _was, onlyEnabled: _only, ...rest } = row
           return offSet().has(row.id) ? { ...rest, disabled: true } : rest
         }),
         welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null,

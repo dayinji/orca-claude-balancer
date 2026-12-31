@@ -3,7 +3,7 @@
 // disabled account in the way.
 import { afterEach, assert, hostError, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { Backend } from './backend'
-import { cannotDisable, isLastEnabled, refusal, storedDisabled } from './disabled'
+import { cannotDisable, isLastEnabled, refusal, storedMarks } from './disabled'
 import { setLang } from './i18n'
 import type { SwitchRecord } from './quiet'
 import { DEFAULT_RULES, decide, enabledOf, failover, leaveDisabled, rankAccounts, type AccountUsage, type Mode } from './scoring'
@@ -37,11 +37,13 @@ const row = (id: string, fiveHour: number, sevenDay = 10, extra: Partial<Account
 })
 
 test('the stored list: nothing stored is none disabled, a list is read by id, anything else is not known', () => {
-  assert.deepEqual([...storedDisabled(undefined)!], [])
-  assert.deepEqual([...storedDisabled(null)!], [])
-  assert.deepEqual([...storedDisabled(['a', 'b', 'a', 7, ''])!], ['a', 'b'])
-  assert.equal(storedDisabled('a'), null)
-  assert.equal(storedDisabled({ a: true }), null)
+  assert.deepEqual([...storedMarks(undefined, undefined)!.ids], [])
+  assert.deepEqual([...storedMarks(null, null)!.ids], [])
+  assert.deepEqual([...storedMarks(['a', 'b', 'a', 7, ''], undefined)!.ids], ['a', 'b'])
+  assert.equal(storedMarks('a', undefined), null)
+  assert.equal(storedMarks({ a: true }, undefined), null)
+  assert.equal(storedMarks(['a'], ['t']), null, 'teams that are not a record are not known either')
+  assert.equal(storedMarks(['a'], 'x'), null)
   assert.equal(refusal('a', null), 'unknown', 'a list that is not known refuses every account')
   assert.equal(refusal('a', new Set(['a'])), 'disabled')
   assert.equal(refusal('b', new Set(['a'])), null)

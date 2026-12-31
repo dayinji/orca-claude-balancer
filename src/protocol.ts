@@ -83,7 +83,7 @@ declare module 'orca' {
     /** Makes `id` the account new Claude sessions use. */
     'account.select': { input: { id: string }; output: Snapshot }
     /** Disable or Enable on an account's tile: a disabled account is never switched to (kept in the
-     *  plugin's storage by account id). Refused for the last enabled account. */
+     *  plugin's storage by team, so it holds after signing in again). Refused for the last enabled account. */
     'account.setDisabled': { input: { id: string; disabled: boolean }; output: Snapshot }
     /** The stored list of disabled accounts is not a list: start it over, every account enabled. */
     'disabled.reset': { output: Snapshot }

@@ -285,7 +285,7 @@ export function fableScore(row: AccountUsage, now: number): number | null {
 
 /** `disabled`: the person disabled the account in the panel (disabled.ts). It is never picked, and
  *  it counts for nothing in the rules: its `skip` says so. */
-export type Ranked = AccountUsage & { score: number; skip: string | null; disabled?: boolean }
+export type Ranked = AccountUsage & { score: number; skip: string | null; disabled?: boolean; onlyEnabled?: boolean }
 
 /** The skip reason of a disabled account. */
 export function disabledSkip(): string {

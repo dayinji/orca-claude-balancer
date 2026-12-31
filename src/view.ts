@@ -467,7 +467,7 @@ function details(row: UsageRow, data: Snapshot, now: number, working: boolean, r
   const ids = data.rows.map((r) => r.id)
   const off = new Set(data.rows.filter((r) => r.disabled).map((r) => r.id))
   // One account has to stay enabled; while the list is not known, nothing can be changed in it.
-  const last = isLastEnabled(row.id, ids, off)
+  const last = row.onlyEnabled ?? isLastEnabled(row.id, ids, off)
   const unknown = !!data.disabledProblem
   const toggle = row.disabled
     ? `<button class="btn" data-action="disable" data-id="${id}" data-off="false"${working || unknown ? ' disabled' : ''}>${tr('Enable', '启用')}</button>`
