@@ -250,6 +250,8 @@ const AUTO_WAITS: readonly string[] = ['same-account', 'default-full', 'default-
 const HELD_CHECK_MS = 5 * 60_000
 /** No account is disabled: what the rules count while the list is not known (nothing switches then). */
 const NONE_DISABLED: ReadonlySet<string> = new Set()
+/** How long a new account without a team is not switched to while a team is disabled. */
+const NO_TEAM_HOLD_MS = 10 * 60_000
 
 /** Ask Orca which agent runs in a workspace's sessions at most this often per workspace. */
 const KIND_LOOKUP_MS = 60_000
@@ -571,6 +573,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Each account's team (Orca's organizationUuid) as last listed; an id is in here once Orca
    *  listed it since this start. Never shrinks: an entry removed from Orca keeps its team. */
   const teamOf = new Map<string, string | null>()
+  /** The ids in Orca's last account list that read. */
+  let listedNow: ReadonlySet<string> = new Set()
+  /** Accounts first listed without a team while a team was disabled: not switched to until then
+   *  (NO_TEAM_HOLD_MS), in case Orca gives the team a moment later and it is a disabled one. */
+  const heldUntil = new Map<string, number>()
   /** Marks learnt from an account list (learnMarks) that are not in storage yet. */
   let marksUnsaved = false
   let marksSaving: Promise<void> = Promise.resolve()
@@ -640,8 +647,11 @@ export default function activate(orca: OrcaWorkerApi): void {
    *  under a new one, with the plugin running or not); a disabled id that has a team marks the team
    *  (the list 1.3.31 stored). No wait in here, so the list just read is never used unmarked. What
    *  was learnt is stored afterwards; a failed write is tried again with the next list. */
-  function learnAccounts(accounts: readonly (Listed & { team?: string })[]): void {
+  function learnAccounts(accounts: readonly (Listed & { team?: string })[], listed = false): void {
+    if (listed) listedNow = new Set(accounts.map((a) => a.id))
+    const fresh = accounts.filter((a) => !teamOf.has(a.id) && !snapshot.rows.some((row) => row.id === a.id))
     for (const a of accounts) teamOf.set(a.id, a.organizationUuid ?? null)
+    holdNew(fresh)
     if (marks) {
       const listed = [...teamOf].map(([id, organizationUuid]) => ({ id, organizationUuid }))
       const learnt = learnMarks(marks, listed)
@@ -657,6 +667,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     remark()
     if (marksUnsaved) saveMarks()
+  }
+
+  /** Accounts the plugin has not seen before (not in a list since the start, not in the snapshot)
+   *  and that Orca gives no team for: held back for a while when a team is disabled. Orca stores the
+   *  team in the same write that adds the account, but takes it from Claude Code's own file and can
+   *  fill it in at a later listing; an account that never gets a team is used as usual afterwards. */
+  function holdNew(fresh: readonly (Listed & { team?: string })[]): void {
+    for (const a of fresh) {
+      if (a.organizationUuid || (marks !== null && marks.teams.size === 0)) continue
+      heldUntil.set(a.id, Date.now() + NO_TEAM_HOLD_MS)
+      orca.log(`new account ${a.team ?? a.id} has no team in Orca's list yet: not switched to for ${NO_TEAM_HOLD_MS / 60_000} min, in case it is a disabled team`)
+    }
   }
 
   /** Stores the marks learnt from an account list, one write after the other. */
@@ -693,16 +715,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     return activeRules(liveRows(), liveCurrent(), rules)
   }
 
-  /** Why account `id` may not be switched to right now, or null when it may: it is disabled, or
-   *  the list of disabled accounts is not known. Asked with no wait before the switch itself, so a
-   *  press on Disable a moment earlier counts. */
-  function mayUse(id: string): string | null {
-    if (marks === null) return 'the list of disabled accounts is not known'
-    // By team, as Orca last listed this account: the same team under a new Orca id is refused too.
-    if (isOff(id, teamOf.get(id) ?? null, marks)) return 'it is disabled in the panel'
-    // Not listed by Orca since this start: its team is not known, and it might be a disabled one.
-    if (!teamOf.has(id)) return 'Orca has not listed this account since the plugin started, so its team is not known'
+  /** Why account `id` may not be switched to right now, or null when it may. Asked with no wait
+   *  before the switch itself, so a press on Disable a moment earlier counts.
+   *  - 'unknown': the list of disabled accounts is not known.
+   *  - 'disabled': by team, as Orca last listed this account, so the same team under a new Orca id
+   *    is refused too.
+   *  - 'unlisted': Orca's last account list does not have it (none was read since the start, or the
+   *    account was removed): its team is not known, and it might be a disabled one.
+   *  - 'held': a new account Orca gives no team for yet (see NO_TEAM_HOLD_MS). */
+  function refusalOf(id: string): 'unknown' | 'disabled' | 'unlisted' | 'held' | null {
+    if (marks === null) return 'unknown'
+    if (isOff(id, teamOf.get(id) ?? null, marks)) return 'disabled'
+    if (!listedNow.has(id)) return 'unlisted'
+    if (isHeld(id, Date.now())) return 'held'
     return null
+  }
+  function mayUse(id: string): string | null {
+    const why = refusalOf(id)
+    if (why === 'unknown') return 'the list of disabled accounts is not known'
+    if (why === 'disabled') return 'it is disabled in the panel'
+    if (why === 'unlisted') return 'Orca does not list this account now, so its team is not known'
+    if (why === 'held') return 'it is new and Orca gives no team for it yet; it might be a disabled team'
+    return null
+  }
+
+  /** A new account without a team, while a team is disabled (or the marks are not known): not
+   *  switched to for NO_TEAM_HOLD_MS after it was first listed. */
+  function isHeld(id: string, now: number): boolean {
+    return (teamOf.get(id) ?? null) === null && (heldUntil.get(id) ?? 0) > now
   }
 
   /** The one place the default account is changed (`orca account select`). Refuses a disabled
@@ -883,7 +923,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       const list = await backend().listAccounts()
       // First of all: which of these accounts are disabled, by team. Nothing is picked before it.
-      learnAccounts(list.accounts)
+      learnAccounts(list.accounts, true)
       accountByHome = new Map(list.accounts.map((a) => [a.home, a.id]))
       homeById = new Map(list.accounts.map((a) => [a.id, a.home]))
       homesListed = true
@@ -905,7 +945,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       // Disabled accounts are read like the others (above) and count for nothing below: every rule
       // runs among the enabled ones. `paused`: the list is not known, or no account is enabled.
       const off = offSet()
-      const eligible = enabledOf(usages, off)
+      const eligible = enabledOf(usages, off).filter((u) => !isHeld(u.id, now))
       const offTeams = usages.filter((u) => off.has(u.id)).map((u) => u.team)
       const curOff = currentId !== null && off.has(currentId)
       const paused = disabled === null || (usages.length > 0 && eligible.length === 0)
@@ -1358,14 +1398,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     await loaded
     await knowDisabled()
     // The account's team has to be known before it is switched to (mayUse).
-    if (!teamOf.has(id)) await knowHomes()
+    if (!listedNow.has(id)) await knowHomes()
     const team = snapshot.rows.find((row) => row.id === id)?.team ?? id
     // "Set as default" and "Switch now" are refused for a disabled account, as every switch is.
+    // Why, as it is at the switch: nothing waits between the two.
+    const why = refusalOf(id)
     if (!(await switchDefault(id, `Set as default on ${team}`))) {
+      const name = displayTeam(team)
       throw new Error(
-        disabled === null
+        why === 'unknown'
           ? tr('The list of disabled accounts could not be read, so nothing switches yet. Try again in a moment.', '读不到禁用名单，暂时不换号，稍后再试。')
-          : tr(`${displayTeam(team)} is disabled. Enable it in the panel first.`, `${displayTeam(team)} 已禁用，先在面板里启用，才能设为默认。`)
+          : why === 'unlisted'
+            ? tr(`Orca does not list ${name} right now, so it was not made the default. Refresh, then try again.`, `Orca 现在没有列出 ${name}，所以没有设为默认。刷新后再试。`)
+            : why === 'held'
+              ? tr(`${name} was just added and Orca has no team for it yet, so it was not made the default. Refresh in a few minutes, then try again.`, `${name} 刚加进来，Orca 还没给出它的团队，所以没有设为默认。过几分钟刷新后再试。`)
+              : tr(`${name} is disabled. Enable it in the panel first.`, `${name} 已禁用，先在面板里启用，才能设为默认。`)
       )
     }
     const from = current()?.team ?? tr('system sign-in', '系统账号')
@@ -2200,7 +2247,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (homesListed) return
     try {
       const list = await backend().listAccounts()
-      learnAccounts(list.accounts)
+      learnAccounts(list.accounts, true)
       if (homesListed) return
       accountByHome = new Map(list.accounts.map((a) => [a.home, a.id]))
       homeById = new Map(list.accounts.map((a) => [a.id, a.home]))

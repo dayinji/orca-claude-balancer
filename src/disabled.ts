@@ -13,7 +13,10 @@ import { tr } from './i18n'
 export const DISABLED_KEY = 'disabledAccounts'
 export const DISABLED_TEAMS_KEY = 'disabledTeams'
 
-/** What is disabled: account ids, and teams with the ids seen for each (those are in `ids` too). */
+/** What is disabled. `teams`: each disabled team, with the Orca account ids seen for it (kept so
+ *  that 1.3.31 still holds them disabled, and to tell an account whose team Orca does not give at
+ *  the moment). `ids`: accounts marked by id alone, which no team has been found for yet: an
+ *  account Orca gives no team for, or an id 1.3.31 stored. An id is never in both. */
 export type Marks = { ids: Set<string>; teams: Map<string, Set<string>> }
 
 /** An account as Orca lists it, as far as the marks care. */
@@ -21,9 +24,12 @@ export type Listed = { id: string; organizationUuid: string | null }
 
 const isId = (value: unknown): value is string => typeof value === 'string' && value !== ''
 
+const copyOf = (marks: Marks): Marks => ({ ids: new Set(marks.ids), teams: new Map([...marks.teams].map(([team, seen]) => [team, new Set(seen)])) })
+
 /** The stored marks: none when nothing was ever stored, null when what is there cannot be read as
  *  marks (it is then not known who is disabled, and nothing switches until the person starts the
- *  list over). `teams` is absent after an update from 1.3.31: its ids are all there is. */
+ *  list over). `teams` is absent after an update from 1.3.31: its ids are all there is. The stored
+ *  list of ids also holds every id seen for a team (marksToStore); those belong to their team. */
 export function storedMarks(ids: unknown, teams: unknown): Marks | null {
   const marks: Marks = { ids: new Set(), teams: new Map() }
   if (ids !== undefined && ids !== null) {
@@ -37,6 +43,7 @@ export function storedMarks(ids: unknown, teams: unknown): Marks | null {
       marks.teams.set(team, new Set(Array.isArray(seen) ? seen.filter(isId) : []))
     }
   }
+  for (const seen of marks.teams.values()) for (const id of seen) marks.ids.delete(id)
   return marks
 }
 
@@ -52,68 +59,77 @@ export function marksToStore(marks: Marks): { ids: string[]; teams: Record<strin
   return { ids: [...ids], teams }
 }
 
-/** The team a marked id was seen under, if any. */
+/** The disabled team an id was last seen under, if any. */
 function teamOfMarked(id: string, marks: Marks): string | null {
   for (const [team, seen] of marks.teams) if (seen.has(id)) return team
   return null
 }
 
-/** Whether an account is disabled: its team is, or its id is. `team`: its organizationUuid as
- *  Orca lists it now, null when Orca gives none or it has not been listed. */
+/** Whether an account is disabled. `team`: its organizationUuid as Orca lists it now, null when
+ *  Orca gives none or has not listed it.
+ *  - With a team, the team decides: the account is disabled when its team is, under whichever Orca
+ *    id, and enabled when it is not, even if the same entry used to be a disabled team's (signed in
+ *    again as another team). Its id counts only while no team was found for it yet (learnMarks does
+ *    that as soon as Orca lists it).
+ *  - Without a team, the id decides: marked by id, or last seen under a disabled team. */
 export function isOff(id: string, team: string | null, marks: Marks): boolean {
-  return marks.ids.has(id) || (team !== null && marks.teams.has(team)) || teamOfMarked(id, marks) !== null
+  if (team !== null) return marks.teams.has(team) || marks.ids.has(id)
+  return marks.ids.has(id) || teamOfMarked(id, marks) !== null
 }
 
 /** The marks after Orca listed `accounts`, or null when nothing is new. Done before anything is
  *  picked from that list:
- *  - a disabled id that now has a team marks the team (the list 1.3.31 stored had ids only);
+ *  - an id marked alone that now has a team marks that team (the list 1.3.31 stored had ids only);
+ *  - an id seen under one team and listed under another now is that other team's: it is taken out
+ *    of the first one's ids, and the other team is not disabled because of it;
  *  - every account of a disabled team is noted under it (the same team signed in again).
- *  Nothing is ever taken away here: an account or a whole team missing from the list (removed for
- *  now, a failed or empty read) keeps its mark. */
+ *  No team's mark is ever taken away here: a team missing from the list (removed for now, a failed
+ *  or empty read) stays disabled, with or without ids. */
 export function learnMarks(marks: Marks, accounts: readonly Listed[]): Marks | null {
   let next: Marks | null = null
-  const edit = (): Marks => (next ??= { ids: new Set(marks.ids), teams: new Map([...marks.teams].map(([team, seen]) => [team, new Set(seen)])) })
+  const edit = (): Marks => (next ??= copyOf(marks))
   for (const { id, organizationUuid: team } of accounts) {
-    if (!team) continue
-    const now = next ?? marks
-    if (now.ids.has(id) && !now.teams.has(team)) edit().teams.set(team, new Set([id]))
+    if (!team || !(next ?? marks).ids.has(id)) continue
+    const to = edit()
+    to.ids.delete(id)
+    to.teams.set(team, (to.teams.get(team) ?? new Set<string>()).add(id))
   }
   for (const { id, organizationUuid: team } of accounts) {
     if (!team) continue
-    const now = next ?? marks
-    const seen = now.teams.get(team)
-    if (!seen) continue
-    if (!seen.has(id) || !now.ids.has(id)) {
-      const to = edit()
-      to.teams.get(team)!.add(id)
-      to.ids.add(id)
+    for (const [other, seen] of (next ?? marks).teams) {
+      if (other !== team && seen.has(id)) edit().teams.get(other)!.delete(id)
     }
+    const seen = (next ?? marks).teams.get(team)
+    if (seen && !seen.has(id)) edit().teams.get(team)!.add(id)
   }
   return next
 }
 
-/** The marks after Disable (`off`) or Enable on account `id`. It counts for the whole team:
- *  disabling marks the team and every listed account of it; enabling takes away the team and every
- *  id seen for it, whichever of its accounts was pressed. `teamOf`: each listed account's team. */
+/** The marks after Disable (`off`) or Enable on account `id`. It counts for the whole team the
+ *  account is in now: disabling marks the team and every listed account of it; enabling takes away
+ *  the team and every id seen for it, whichever of its accounts was pressed. `teamOf`: each listed
+ *  account's team. An account without a team is marked by its id. */
 export function toggleMarks(marks: Marks, id: string, off: boolean, teamOf: ReadonlyMap<string, string | null>): Marks {
-  const next: Marks = { ids: new Set(marks.ids), teams: new Map([...marks.teams].map(([team, seen]) => [team, new Set(seen)])) }
+  const next = copyOf(marks)
   const team = teamOf.get(id) ?? teamOfMarked(id, marks)
   const mates = team ? [...teamOf].filter(([, other]) => other === team).map(([mate]) => mate) : []
   if (off) {
-    next.ids.add(id)
-    if (team) {
-      const seen = next.teams.get(team) ?? new Set<string>()
-      for (const mate of [id, ...mates]) {
-        seen.add(mate)
-        next.ids.add(mate)
-      }
-      next.teams.set(team, seen)
+    if (!team) {
+      next.ids.add(id)
+      return next
     }
+    const seen = next.teams.get(team) ?? new Set<string>()
+    for (const mate of [id, ...mates]) {
+      seen.add(mate)
+      next.ids.delete(mate)
+      for (const [other, theirs] of next.teams) if (other !== team) theirs.delete(mate)
+    }
+    next.teams.set(team, seen)
     return next
   }
   next.ids.delete(id)
   if (team) {
-    for (const mate of [...(next.teams.get(team) ?? []), ...mates]) next.ids.delete(mate)
+    for (const mate of mates) next.ids.delete(mate)
     next.teams.delete(team)
   }
   return next
@@ -159,10 +175,4 @@ export function isLastEnabled(id: string, ids: readonly string[], disabled: Read
 
 export function lastEnabledReason(): string {
   return tr('One account has to stay enabled: enable another one first', '至少要留一个启用的号：先启用别的号，才能禁用它')
-}
-
-/** Why an account may not be switched to (as the default, or for a session), or null when it may. */
-export function refusal(id: string, disabled: ReadonlySet<string> | null): 'disabled' | 'unknown' | null {
-  if (disabled === null) return 'unknown'
-  return disabled.has(id) ? 'disabled' : null
 }
