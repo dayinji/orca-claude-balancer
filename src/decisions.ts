@@ -210,6 +210,7 @@ export function decisionTone(d: DecisionRecord): DecisionTone {
     d.result === 'skipped' &&
     (d.reason === 'same-account' ||
       d.reason === 'default-full' ||
+      d.reason === 'default-disabled' ||
       d.reason === 'no-default' ||
       d.reason === 'background' ||
       d.reason === 'still-out' ||
@@ -296,6 +297,8 @@ export function decisionText(d: DecisionRecord): string {
       return tr(`Waits: ${acc} is still the default${sent}`, `先等着：${acc} 还是默认号${sent}`)
     case 'default-full':
       return tr(`Waits: the default ${def} has no room either${sent}`, `先等着：默认号 ${def} 也没有额度${sent}`)
+    case 'default-disabled':
+      return tr(`Waits: the default ${def} is disabled, so nothing is moved onto it${sent}`, `先等着：默认号 ${def} 已禁用，不往它上面挪${sent}`)
     case 'no-default':
       return tr(`Waits: the default is Claude’s own sign-in${sent}`, `先等着：默认是 Claude 自己的登录${sent}`)
     case 'background':

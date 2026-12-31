@@ -1,11 +1,13 @@
 // The panel <-> worker contract, declared once: src/panel.ts, src/view.ts and src/worker.ts read it.
 import type { CrashRecord } from './crash'
+import type { DisabledProblem } from './disabled'
 import type { LanguageSetting } from './prefs'
 import type { SwitchRecord } from './quiet'
 import type { Mode, Ranked, Rules } from './scoring'
 import type { UpdateView } from './update'
 
-/** An account as ranked: its numbers, score, skip reason, and whether it would pay for Fable. */
+/** An account as ranked: its numbers, score, skip reason, and `disabled` when the person disabled it
+ *  in the panel (never switched to; ranked after the enabled ones). */
 export type UsageRow = Ranked
 
 export type Failover = { at: number; from: string; to: string; reason: string }
@@ -53,6 +55,9 @@ export type Snapshot = {
   update?: UpdateView | null
   /** The error the worker last ended on, within the last day (crash.ts); null or absent when none. */
   lastCrash?: CrashRecord | null
+  /** Why the list of disabled accounts is not known (disabled.ts): nothing switches meanwhile, and
+   *  no row is marked. Null or absent when it is known. */
+  disabledProblem?: DisabledProblem | null
 }
 
 declare module 'orca' {
@@ -77,6 +82,11 @@ declare module 'orca' {
     'welcome.show': { output: Snapshot }
     /** Makes `id` the account new Claude sessions use. */
     'account.select': { input: { id: string }; output: Snapshot }
+    /** Disable or Enable on an account's tile: a disabled account is never switched to (kept in the
+     *  plugin's storage by account id). Refused for the last enabled account. */
+    'account.setDisabled': { input: { id: string; disabled: boolean }; output: Snapshot }
+    /** The stored list of disabled accounts is not a list: start it over, every account enabled. */
+    'disabled.reset': { output: Snapshot }
     /** The switch mode on the settings page: kept in the plugin's storage (not a setting), then
      *  every account is read again and the rules run. */
     'mode.set': { input: { mode: Mode }; output: Snapshot }

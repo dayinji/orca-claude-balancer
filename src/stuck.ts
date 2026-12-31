@@ -358,6 +358,9 @@ export type StuckInput = {
   tried: ReadonlySet<number>
   /** An earlier try for this session failed: no more tries. */
   gaveUp: boolean
+  /** The accounts the person disabled (disabled.ts): no session is moved onto one. Null when that
+   *  list could not be read: then nothing is moved. Left out: none is disabled. */
+  disabled?: ReadonlySet<string> | null
 }
 
 export type StuckSkip =
@@ -374,7 +377,21 @@ export type StuckSkip =
   | 'no-default'
   | 'same-account'
   | 'default-full'
+  | 'default-disabled'
   | 'background'
+
+/** Why no session may be moved onto the default for the person's disabling (the default is
+ *  disabled, or the list of disabled accounts could not be read), or null when it may. */
+export function disabledReason(team: string, defaultId: string, disabled: ReadonlySet<string> | null | undefined): string | null {
+  if (disabled === null) return 'the list of disabled accounts could not be read, so nothing is moved until it is'
+  if (disabled?.has(defaultId)) return `the default ${team} is disabled in the panel, so no session is moved onto it`
+  return null
+}
+
+/** The accounts the rules count: all of them but the disabled ones. */
+function countable(rows: readonly AccountUsage[], disabled: ReadonlySet<string> | null | undefined): readonly AccountUsage[] {
+  return disabled && disabled.size > 0 ? rows.filter((r) => !disabled.has(r.id)) : rows
+}
 
 /** What a move does with the session's background work: shells to stop first (Monitors and
  *  waits), commands to leave running (then Claude's process is killed outright, so they live on),
@@ -425,7 +442,9 @@ export function stuckVerdict(input: StuckInput): StuckVerdict {
   if (!input.defaultId) return skip('no-default', 'the default is Claude’s own sign-in', { proc, from })
   if (fromId === input.defaultId) return skip('same-account', `${from.team} is still the default`, { proc, from })
   const to = input.rows.find((r) => r.id === input.defaultId)
-  const noRoom = noRoomReason(input.rows, input.defaultId, input.rules, proc.model)
+  const off = disabledReason(to?.team ?? input.defaultId, input.defaultId, input.disabled)
+  if (off) return skip('default-disabled', off, { proc, from })
+  const noRoom = noRoomReason(countable(input.rows, input.disabled), input.defaultId, input.rules, proc.model)
   if (!to || noRoom) return skip('default-full', `the default ${to?.team ?? input.defaultId}: ${noRoom}`, { proc, from })
   const { known, unknown } = shellsOf(proc)
   if (unknown > 0) {
@@ -640,7 +659,7 @@ export type GoneListing = { listed: false } | { listed: true; state: AgentState;
  *  why, for the decision history). */
 export type GoneVerdict =
   | { kind: 'send'; detail: string }
-  | { kind: 'wait'; skip: 'no-default' | 'default-full'; detail: string }
+  | { kind: 'wait'; skip: 'no-default' | 'default-full' | 'default-disabled'; detail: string }
   | { kind: 'drop'; reason: 'tried' | 'cancelled' | 'unsure' | 'restarted' | 'closed' | 'busy' | 'task-closed'; detail: string }
 
 /** The checks that need nothing but what the plugin already knows: one “Continue” per session, a
@@ -672,6 +691,8 @@ export function goneVerdict(input: {
   rows: readonly AccountUsage[]
   defaultId: string | null
   rules: Rules
+  /** As in StuckInput: the disabled accounts, null when the list could not be read. */
+  disabled?: ReadonlySet<string> | null
 }): GoneVerdict {
   const early = goneEarly(input.session, input.tried)
   if (early) return early
@@ -699,7 +720,9 @@ export function goneVerdict(input: {
   const what = listing.task ? 'a worker with its task open' : 'an open chat'
   if (!input.defaultId) return { kind: 'wait', skip: 'no-default', detail: `its process is gone (Orca lists it as ${what}), but the default is Claude’s own sign-in; waits for the default to move` }
   const to = input.rows.find((r) => r.id === input.defaultId)
-  const noRoom = noRoomReason(input.rows, input.defaultId, input.rules, session.model ?? null)
+  const off = disabledReason(to?.team ?? input.defaultId, input.defaultId, input.disabled)
+  if (off) return { kind: 'wait', skip: 'default-disabled', detail: `its process is gone (Orca lists it as ${what}), but ${off}; waits for the default to move` }
+  const noRoom = noRoomReason(countable(input.rows, input.disabled), input.defaultId, input.rules, session.model ?? null)
   if (!to || noRoom) {
     return { kind: 'wait', skip: 'default-full', detail: `its process is gone (Orca lists it as ${what}), but the default ${to?.team ?? input.defaultId}: ${noRoom}; waits for the default to move` }
   }
@@ -838,8 +861,21 @@ export function noticeTail(): string {
 }
 
 /** The notification when every account is used up and there is nothing to switch to. */
-export function allUsedNotice(input: { from: string; reason: string }): { title: string; body: string } {
+export function allUsedNotice(input: { from: string; reason: string; disabled?: readonly string[] }): { title: string; body: string } {
   const from = displayTeam(input.from)
+  const off = (input.disabled ?? []).map(displayTeam)
+  if (off.length > 0) {
+    // Some account may still show quota: say that it is disabled, so this does not read as a fault.
+    const names = off.join(tr(', ', '、'))
+    return {
+      title: tr('Every enabled Claude account is used up', '启用的 Claude 账号都用满了'),
+      body:
+        tr(
+          `${from}: ${input.reason}, and no other enabled account has room. ${names} ${off.length > 1 ? 'are' : 'is'} disabled in the panel, so the plugin does not switch to ${off.length > 1 ? 'them' : 'it'}. Sessions that stop now wait for a reset; the panel shows when each account resets.`,
+          `${from} ${input.reason}，其余启用的号也都没有余量。${names} 在面板里禁用了，所以插件不会切过去。现在停下的会话只能等额度重置，面板里能看到每个号什么时候重置。`
+        ) + noticeTail()
+    }
+  }
   return {
     title: tr('Every Claude account is used up', 'Claude 所有账号额度都满了'),
     body:

@@ -19,6 +19,7 @@ import {
   type StepName
 } from './crash'
 import { accountAt, scrub, storedDecisions, withDecision, DECISIONS_KEPT, type DecisionRecord, type DecisionTrigger } from './decisions'
+import { cannotDisable, DISABLED_KEY, refusal, storedDisabled, type DisabledProblem } from './disabled'
 import { realStuckIo } from './procs'
 import { getLang, langOf, setLang, tr, type Lang } from './i18n'
 import { movesStuckSessions, readsSignIn } from './platform'
@@ -50,6 +51,8 @@ import {
   decide,
   displayTeam,
   effectiveRules,
+  enabledCurrent,
+  enabledOf,
   exhaustedReason,
   fableFastPollFrom,
   fableOutReason,
@@ -73,7 +76,9 @@ import {
   stageName,
   storedMode,
   isMode,
+  leaveDisabled,
   limitNotice,
+  rankAccounts,
   type AccountUsage,
   type Mode,
   type Rules,
@@ -225,7 +230,12 @@ const STARTUP_FRESH_MS = 3 * 60_000
  *  auto-switch off. */
 const LIMIT_NOTICE_MS = 30 * 60_000
 /** Skips that the plugin resolves by itself once the default moves, as automatic failover does. */
-const AUTO_WAITS: readonly string[] = ['same-account', 'default-full', 'background', 'no-home']
+const AUTO_WAITS: readonly string[] = ['same-account', 'default-full', 'default-disabled', 'background', 'no-home']
+/** While the default is a disabled account that could not be left yet (no enabled account has
+ *  room), every account is read again at least this often, so it is left soon after one has. */
+const HELD_CHECK_MS = 5 * 60_000
+/** No account is disabled: what the rules count while the list is not known (nothing switches then). */
+const NONE_DISABLED: ReadonlySet<string> = new Set()
 
 /** Ask Orca which agent runs in a workspace's sessions at most this often per workspace. */
 const KIND_LOOKUP_MS = 60_000
@@ -353,7 +363,7 @@ type RoomCheck = NearFull & {
 /** An account's numbers without what ranking adds (and without `onCredits`, which 1.3.8 snapshots
  *  still carry). */
 function numbersOf(row: Snapshot['rows'][number]): AccountUsage {
-  const { score: _score, skip: _skip, onCredits: _credits, ...numbers } = row as Snapshot['rows'][number] & { onCredits?: boolean }
+  const { score: _score, skip: _skip, disabled: _disabled, onCredits: _credits, ...numbers } = row as Snapshot['rows'][number] & { onCredits?: boolean }
   return numbers
 }
 
@@ -536,6 +546,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** `orca plugin update` runs in this worker now. */
   let updateRunning = false
   let updateSaved: Promise<unknown> = Promise.resolve()
+  /** The accounts the person disabled in the panel (disabled.ts), by Orca account id, as kept in
+   *  storage. Null while that list is not known (not read yet, the read failed, or it holds
+   *  something else): then nothing switches, as any account might be a disabled one. */
+  let disabled: Set<string> | null = null
+  let disabledProblem: DisabledProblem | null = 'unread'
+  /** What was last logged about the list, so that a read failing at every refresh is logged once. */
+  let disabledLogged = ''
   backend().onRenewal?.((entry) => {
     if (mine !== generation) return
     renewals = withRenewal(renewals, entry)
@@ -543,6 +560,76 @@ export default function activate(orca: OrcaWorkerApi): void {
       .set(RENEWALS_KEY, renewals)
       .catch((error) => orca.log(`renewal history not saved: ${error instanceof Error ? error.message : String(error)}`))
   })
+
+  /** Reads the list of disabled accounts while it is not known. A failed read leaves it unknown
+   *  (never "none disabled"); the next refresh, toggle or switch reads again. */
+  async function knowDisabled(): Promise<void> {
+    if (disabled !== null) return
+    const say = (line: string) => {
+      if (line !== disabledLogged) orca.log(line)
+      disabledLogged = line
+    }
+    let value: unknown
+    try {
+      value = await orca.storage.get(DISABLED_KEY)
+    } catch (error) {
+      if (disabled !== null) return
+      disabledProblem = 'unread'
+      say(`disabled accounts: the list could not be read (${error instanceof Error ? error.message : String(error)}); nothing switches until it can`)
+      return
+    }
+    // Set meanwhile (another read, or the person started the list over).
+    if (disabled !== null) return
+    const list = storedDisabled(value)
+    if (!list) {
+      disabledProblem = 'corrupt'
+      say('disabled accounts: what is stored is not a list; nothing switches until the list is started over in the panel')
+      return
+    }
+    disabled = list
+    disabledProblem = null
+    say(`disabled accounts: ${list.size === 0 ? 'none' : [...list].join(', ')}`)
+  }
+
+  /** The disabled accounts as the rules count them; none while the list is not known (nothing
+   *  switches then, see mayUse). */
+  function offSet(): ReadonlySet<string> {
+    return disabled ?? NONE_DISABLED
+  }
+
+  /** The snapshot's accounts that switching may use, the default among them (null when it is
+   *  disabled), and the rules that apply among them. */
+  function liveRows(): AccountUsage[] {
+    return enabledOf(snapshot.rows.map(numbersOf), offSet())
+  }
+  function liveCurrent(): string | null {
+    return enabledCurrent(snapshot.currentId, offSet())
+  }
+  function liveRules(rules: Rules): Rules {
+    return activeRules(liveRows(), liveCurrent(), rules)
+  }
+
+  /** Why account `id` may not be switched to right now, or null when it may: it is disabled, or
+   *  the list of disabled accounts is not known. Asked with no wait before the switch itself, so a
+   *  press on Disable a moment earlier counts. */
+  function mayUse(id: string): string | null {
+    const why = refusal(id, disabled)
+    if (why === 'disabled') return 'it is disabled in the panel'
+    if (why === 'unknown') return 'the list of disabled accounts is not known'
+    return null
+  }
+
+  /** The one place the default account is changed (`orca account select`). Refuses a disabled
+   *  account, whatever decided on it: false then, and nothing was changed. */
+  async function switchDefault(id: string, what: string): Promise<boolean> {
+    const why = mayUse(id)
+    if (why) {
+      orca.log(`switch refused: ${what}: ${why}`)
+      return false
+    }
+    await backend().selectAccount(id)
+    return true
+  }
 
   /** The person's settings, with the leave thresholds raised to the candidate limits if below. */
   async function settings(): Promise<Settings> {
@@ -593,7 +680,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       platform: platform(),
       switches: switches.slice(-SWITCHES_SHOWN),
       update: updateView(update, install, Date.now()),
-      lastCrash: shownCrash(lastCrash, Date.now())
+      lastCrash: shownCrash(lastCrash, Date.now()),
+      disabledProblem
     }
     next = snapshot
     orca.panels.post('usage.changed', snapshot)
@@ -652,7 +740,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     if (status.kind === 'waiting' && snapshot.waiting) return { text: tr(` · after idle: ${shortTeam(snapshot.waiting.to)}`, ` · 空闲后换 ${shortTeam(snapshot.waiting.to)}`), tone: 'neutral' }
     const left = (used: number | null) => pct(used === null ? null : Math.max(0, 100 - used))
-    const stage = activeStage(snapshot.rows, snapshot.currentId, rules)
+    if (status.kind === 'disabled') return { text: tr(' · disabled, leaving it', ' · 已禁用，等着换走'), tone: 'warning' }
+    if (status.kind === 'paused') return { text: tr(' · switching paused', ' · 暂停换号'), tone: 'warning' }
+    const stage = activeStage(liveRows(), liveCurrent(), rules)
     const down = stage !== null && stage !== MODES[modeOf(rules)][0]
     const near = status.kind === 'near' && rules.autoSwitch
     const credits = runsOnCredits(row, rules)
@@ -660,7 +750,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (down && stage) text += tr(` · ${stageName(stage)} stage`, ` · ${stageName(stage)} 档`)
     if (near) text += tr(' · switching soon', ' · 马上换')
     if (credits) text += tr(' · Fable pays credits', ' · Fable 花用量额度')
-    const active = activeRules(snapshot.rows, snapshot.currentId, rules)
+    const active = liveRules(rules)
     const tone =
       (row.fiveHour ?? 0) >= 99 || (row.sevenDay ?? 0) >= 99 || !canRunFable(row, active)
         ? 'danger'
@@ -694,6 +784,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     snapshot = { ...snapshot, refreshing: true }
     orca.panels.post('usage.changed', snapshot)
     const rules = await settings()
+    await knowDisabled()
     try {
       const list = await backend().listAccounts()
       accountByHome = new Map(list.accounts.map((a) => [a.home, a.id]))
@@ -714,30 +805,56 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
       let lastDecision = snapshot.lastDecision
       let lastFailover = snapshot.lastFailover ?? null
+      // Disabled accounts are read like the others (above) and count for nothing below: every rule
+      // runs among the enabled ones. `paused`: the list is not known, or no account is enabled.
+      const off = offSet()
+      const eligible = enabledOf(usages, off)
+      const offTeams = usages.filter((u) => off.has(u.id)).map((u) => u.team)
+      const curOff = currentId !== null && off.has(currentId)
+      const paused = disabled === null || (usages.length > 0 && eligible.length === 0)
 
       // A manual "pick now" (options.autoSelect) still acts with the master switch off; the timer never does.
       // A new user's welcome card holds automatic switching until they press Got it.
       const mayAct = (rules.autoSwitch && welcome !== 'pending') || options.autoSelect === true
-      const ranOut = rules.autoFailover ? failover(usages, currentId, rules, now) : null
+      const ranOut = !paused && !curOff && rules.autoFailover ? failover(eligible, currentId, rules, now) : null
       if (ranOut && !mayAct && welcome !== 'pending') {
         suggestOff(usages, currentId, ranOut.reason, ranOut.switchTo?.team ?? null)
       }
-      if (ranOut && mayAct && partial && fetchNow.length < list.accounts.length) {
+      const leave = !paused && curOff ? leaveDisabled(usages, off, rules, now) : null
+      if (((ranOut && mayAct) || leave) && partial && fetchNow.length < list.accounts.length) {
         // Pick the replacement from fresh numbers, not minute-old ones.
         return await doRefresh({ ...options, currentOnly: false, accountId: undefined })
       }
       // Moving to an account to pay with its usage credits says so: it is real money.
-      const pays = activeStage(usages, currentId, rules) === 'paid' ? tr(' (pays with usage credits: real money)', '（用量付费，花真钱）') : ''
+      const pays = activeStage(eligible, enabledCurrent(currentId, off), rules) === 'paid' ? tr(' (pays with usage credits: real money)', '（用量付费，花真钱）') : ''
       // The current default's usage went up since the last reading: a session is at work on it.
       if (currentId && usageRose(previous.get(currentId), fetched.get(currentId))) activity = noteActivity(activity, now, 'usage')
       // A switch that can wait and is waiting for every session to be quiet; kept over refreshes
       // that do not run auto-select (fast polls, the check when a session stops).
       const keepsWaiting = partial || options.autoSelect === false
       let waiting: Snapshot['waiting'] = mayAct && keepsWaiting ? (snapshot.waiting ?? null) : null
-      if (ranOut?.switchTo && mayAct) {
+      if (waiting && (paused || curOff || off.has(waiting.toId))) waiting = null
+      if (disabled === null) {
+        lastDecision = tr('The list of disabled accounts could not be read, so nothing switches until it can', '读不到禁用名单，先不换号，读到了再继续')
+      } else if (paused) {
+        lastDecision = tr('No account is enabled, so nothing switches', '没有启用的号，不换号')
+        orca.log('no account is enabled: nothing switches')
+      } else if (curOff) {
+        // The default is a disabled account, however it came to be (disabled just now, or picked
+        // in Orca by hand): left at once for the best enabled one, whatever the other switches say.
+        const left = await leaveDefault(usages, currentId!, currentIsSystem, rules, now, true)
+        lastDecision = left.decision
+        if (left.failover) {
+          lastFailover = left.failover
+          currentId = left.id
+          currentIsSystem = false
+        }
+      } else if (ranOut?.switchTo && mayAct && !(await switchDefault(ranOut.switchTo.id, `failover to ${ranOut.switchTo.team}`))) {
+        // Disabled since it was picked: the next refresh picks among the accounts enabled then.
+        lastDecision = tr(`${displayTeam(ranOut.switchTo.team)} was disabled just now, so not switched to`, `${displayTeam(ranOut.switchTo.team)} 刚被禁用，没有切过去`)
+      } else if (ranOut?.switchTo && mayAct) {
         const from = usages.find((u) => u.id === currentId)?.team ?? tr('system sign-in', '系统账号')
         const to = ranOut.switchTo.team
-        await backend().selectAccount(ranOut.switchTo.id)
         lastFailover = { at: now, from, to, reason: ranOut.reason }
         lastDecision = tr(`${displayTeam(from)}: ${ranOut.reason}; switched to ${displayTeam(to)}${pays}`, `${displayTeam(from)} ${ranOut.reason}，已自动切到 ${displayTeam(to)}${pays}`)
         waiting = null
@@ -761,19 +878,29 @@ export default function activate(orca: OrcaWorkerApi): void {
         currentIsSystem = false
       } else if (ranOut && mayAct) {
         const from = displayTeam(usages.find((u) => u.id === currentId)?.team ?? tr('The current account', '当前账号'))
-        lastDecision = tr(
-          `${from}: ${ranOut.reason}, but no account to switch to in ${modeName(mode)} mode`,
-          `${from} ${ranOut.reason}，但按「${modeName(mode)}」没有可切换的账号`
-        )
-        orca.log(`failover: current account ${ranOut.reason}, but no candidate to switch to`)
+        const offNames = offTeams.map(displayTeam).join(tr(', ', '、'))
+        lastDecision = offNames
+          ? tr(
+              `${from}: ${ranOut.reason}, but no enabled account to switch to in ${modeName(mode)} mode (${offNames} disabled)`,
+              `${from} ${ranOut.reason}，但按「${modeName(mode)}」启用的号里没有可切换的（${offNames} 已禁用）`
+            )
+          : tr(
+              `${from}: ${ranOut.reason}, but no account to switch to in ${modeName(mode)} mode`,
+              `${from} ${ranOut.reason}，但按「${modeName(mode)}」没有可切换的账号`
+            )
+        orca.log(`failover: current account ${ranOut.reason}, but no ${offNames ? 'enabled ' : ''}candidate to switch to${offNames ? ` (disabled: ${offTeams.join(', ')})` : ''}`)
         // Nothing the plugin can do: the person may want to know, once for this limit.
         const row = usages.find((u) => u.id === currentId)
         if (rules.notifyOnLimit) {
-          void needsYou(limitEpisode(row, now), allUsedNotice({ from: row?.team ?? tr('The current account', '当前账号'), reason: ranOut.reason }), 'every account is used up')
+          void needsYou(
+            limitEpisode(row, now),
+            allUsedNotice({ from: row?.team ?? tr('The current account', '当前账号'), reason: ranOut.reason, disabled: offTeams }),
+            offTeams.length > 0 ? 'every enabled account is used up' : 'every account is used up'
+          )
         }
         waiting = null
-      } else if (!ranOut && mayAct && (options.autoSelect ?? rules.autoSelect) && !partial && usages.length > 0) {
-        const decision = decide(usages, currentId, rules, now)
+      } else if (!ranOut && mayAct && (options.autoSelect ?? rules.autoSelect) && !partial && eligible.length > 0) {
+        const decision = decide(eligible, currentId, rules, now)
         // "Pick now" is the person asking: it never waits.
         const manual = options.autoSelect === true
         const from = usages.find((u) => u.id === currentId)?.team ?? tr('system sign-in', '系统账号')
@@ -785,8 +912,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           orca.log(
             `auto-select: ${from} -> ${to.team} waits until every Claude session has been idle 60 min (${decision.reason}; ${activityText(now)})`
           )
+        } else if (decision.switchTo && !(await switchDefault(decision.switchTo.id, `auto-select of ${decision.switchTo.team}`))) {
+          lastDecision = tr(`${displayTeam(decision.switchTo.team)} was disabled just now, so not switched to`, `${displayTeam(decision.switchTo.team)} 刚被禁用，没有切过去`)
         } else if (decision.switchTo) {
-          await backend().selectAccount(decision.switchTo.id)
           lastDecision = tr(
             `Switched to ${displayTeam(decision.switchTo.team)}${pays}: ${decision.reason}`,
             `已自动切到 ${displayTeam(decision.switchTo.team)}${pays}：${decision.reason}`
@@ -807,11 +935,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
           .join('; ')}`
       )
-      warnSignIns(usages, now)
-      warnUnrenewed(read, list.accounts, now)
-      logStage(activeStage(usages, currentId, rules))
+      // A disabled account's problems show on its own tile only: no notification about it.
+      const offNow = offSet()
+      warnSignIns(enabledOf(usages, offNow), now)
+      warnUnrenewed(enabledOf(read, offNow), enabledOf(list.accounts, offNow), now)
+      logStage(activeStage(enabledOf(usages, offNow), enabledCurrent(currentId, offNow), rules))
       return await publish({
-        rows: rank(usages, activeRules(usages, currentId, rules), now),
+        rows: rankAccounts(usages, offNow, currentId, rules, now),
         currentId,
         currentIsSystem,
         refreshedAt: now,
@@ -829,6 +959,54 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.log(`refresh failed: ${message}`)
       return await publish({ ...snapshot, refreshing: false, error: message })
     }
+  }
+
+  /** The default is a disabled account: makes the best enabled one the default at once, by the
+   *  usual rules among the enabled accounts (leaveDisabled). While none of them can be picked,
+   *  nothing moves and `decision` says why; the next refresh looks again. `tell`: the person did
+   *  not just press Disable on it in the panel (they picked it in Orca by hand, say), so they are
+   *  told in a notification, at most once per LIMIT_NOTICE_MS for that account. Moving onto usage
+   *  credits always says so: it is real money. */
+  async function leaveDefault(
+    usages: AccountUsage[],
+    fromId: string,
+    fromSystem: boolean,
+    rules: Settings,
+    now: number,
+    tell: boolean
+  ): Promise<{ id: string; decision: string; failover: NonNullable<Snapshot['lastFailover']> } | { id: null; decision: string; failover: null }> {
+    const fromTeam = usages.find((u) => u.id === fromId)?.team ?? fromId
+    const from = `${displayTeam(fromTeam)}${fromSystem ? tr(' (system sign-in)', '（系统登录）') : ''}`
+    const leave = leaveDisabled(usages, offSet(), rules, now)
+    if (!leave) {
+      orca.log(`default ${fromTeam} is disabled, but no enabled account can be picked now: staying on it until one can`)
+      return {
+        id: null,
+        failover: null,
+        decision: tr(
+          `${from} is disabled, but no enabled account has room now: staying on it until one does`,
+          `${from} 已禁用，但启用的号现在都没有额度，先留在它上面，等有号恢复就换走`
+        )
+      }
+    }
+    const { to } = leave
+    if (!(await switchDefault(to.id, `leaving the disabled default ${fromTeam} for ${to.team}`))) {
+      return { id: null, failover: null, decision: tr(`${displayTeam(to.team)} was disabled just now, so not switched to`, `${displayTeam(to.team)} 刚被禁用，没有切过去`) }
+    }
+    const pays = leave.pays ? tr(' (pays with usage credits: real money)', '（用量付费，花真钱）') : ''
+    const reason = tr('disabled', '已禁用')
+    recordSwitch({ at: now, from: fromTeam, to: to.team, reason, kind: 'must' }, `the default was a disabled account${leave.pays ? ' · usage credits' : ''}`)
+    const decision = tr(
+      `${from} is disabled: switched to ${displayTeam(to.team)}${pays}. To use it, enable it in the panel first.`,
+      `${from} 已禁用，已换到 ${displayTeam(to.team)}${pays}；要用它先在面板里启用。`
+    )
+    const key = `disabled:${fromId}`
+    if ((tell || leave.pays) && now - (noticeAt.get(key) ?? 0) >= LIMIT_NOTICE_MS) {
+      noticeAt.set(key, now)
+      orca.log(`notification: default ${fromTeam} is disabled, moved to ${to.team}`)
+      void notify(tr(`Claude default switched to ${displayTeam(to.team)}${pays}`, `Claude 默认账号已切到 ${displayTeam(to.team)}${pays}`), decision)
+    }
+    return { id: to.id, decision, failover: { at: now, from: fromTeam, to: to.team, reason } }
   }
 
   /** Whether every Claude session has been quiet for an hour: no status from one, and no rise in
@@ -1023,8 +1201,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** The rows ranked again by the rules that apply with `currentId` as the default. */
   function rerank(rows: Snapshot['rows'], currentId: string | null, rules: Rules): Snapshot['rows'] {
-    const numbers = rows.map(numbersOf)
-    return rank(numbers, activeRules(numbers, currentId, rules), Date.now())
+    return rankAccounts(rows.map(numbersOf), offSet(), currentId, rules, Date.now())
   }
 
   /** The switch mode on the settings page: stored, then everyone is read again so the new stages
@@ -1063,8 +1240,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function select(id: string): Promise<Snapshot> {
-    await backend().selectAccount(id)
+    await loaded
+    await knowDisabled()
     const team = snapshot.rows.find((row) => row.id === id)?.team ?? id
+    // "Set as default" and "Switch now" are refused for a disabled account, as every switch is.
+    if (!(await switchDefault(id, `Set as default on ${team}`))) {
+      throw new Error(
+        disabled === null
+          ? tr('The list of disabled accounts could not be read, so nothing switches yet. Try again in a moment.', '读不到禁用名单，暂时不换号，稍后再试。')
+          : tr(`${displayTeam(team)} is disabled. Enable it in the panel first.`, `${displayTeam(team)} 已禁用，先在面板里启用，才能设为默认。`)
+      )
+    }
     const from = current()?.team ?? tr('system sign-in', '系统账号')
     if (id !== snapshot.currentId) recordSwitch({ at: Date.now(), from, to: team, reason: tr('Set as default', '手动设为默认'), kind: 'manual' })
     else orca.log(`manual select: ${team} (already the default)`)
@@ -1079,6 +1265,81 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
+  /** Disable or Enable on an account's tile. Disabled: the plugin never makes it the default and
+   *  never moves a session onto it; its usage is still read and its sign-in still renewed. Counts
+   *  from this call on (the list in memory is what every switch asks, changed before the write to
+   *  storage; a write that fails undoes it and says so). Then, with the numbers the panel shows: a
+   *  default that is now disabled is left at once for the best enabled account, and a switch that
+   *  waited for a now disabled account is dropped. */
+  async function setDisabled(id: string, off: boolean): Promise<Snapshot> {
+    await knowDisabled()
+    if (disabled === null) {
+      throw new Error(
+        disabledProblem === 'corrupt'
+          ? tr('The stored list of disabled accounts cannot be read. Start it over with the button above the accounts first.', '存下来的禁用名单读不出来，先点账号上方的按钮重建名单。')
+          : tr('The list of disabled accounts could not be read. Try again in a moment.', '读不到禁用名单，稍后再试。')
+      )
+    }
+    const was = disabled
+    if (was.has(id) === off) return snapshot
+    if (off) {
+      const why = cannotDisable(id, snapshot.rows.map((row) => row.id), was)
+      if (why) throw new Error(why)
+    }
+    const next = new Set(was)
+    if (off) next.add(id)
+    else next.delete(id)
+    disabled = next
+    try {
+      await orca.storage.set(DISABLED_KEY, [...next])
+    } catch (error) {
+      if (disabled === next) disabled = was
+      throw new Error(tr(`Could not save it, so nothing changed (${errorText(error)})`, `没存上，所以没有改（${errorText(error)}）`))
+    }
+    const team = snapshot.rows.find((row) => row.id === id)?.team ?? id
+    orca.log(`account ${off ? 'disabled' : 'enabled'}: ${team} (${id}); disabled now: ${next.size === 0 ? 'none' : [...next].join(', ')}`)
+    return await applyDisabled()
+  }
+
+  /** What is stored is not a list (the panel says so): the person starts it over with every
+   *  account enabled, and switching goes on. */
+  async function resetDisabled(): Promise<Snapshot> {
+    await knowDisabled()
+    if (disabled !== null || disabledProblem !== 'corrupt') return await publish(snapshot)
+    await orca.storage.set(DISABLED_KEY, [])
+    disabled = new Set()
+    disabledProblem = null
+    disabledLogged = ''
+    orca.log('disabled accounts: the list was started over by the person, every account enabled')
+    return await applyDisabled()
+  }
+
+  /** The list of disabled accounts changed: with the numbers at hand (nothing is read), leaves a
+   *  default that is disabled now, drops a switch that waited for a disabled account, and ranks the
+   *  accounts again. After a refresh under way, which may have decided by the list as it was. */
+  async function applyDisabled(): Promise<Snapshot> {
+    if (inFlight) await inFlight.catch(() => undefined)
+    const rules = await settings()
+    const now = Date.now()
+    const off = offSet()
+    const usages = snapshot.rows.map(numbersOf)
+    let { currentId, currentIsSystem, lastDecision } = snapshot
+    let lastFailover = snapshot.lastFailover ?? null
+    if (disabled !== null && currentId !== null && off.has(currentId) && enabledOf(usages, off).length > 0) {
+      const left = await leaveDefault(usages, currentId, currentIsSystem, rules, now, false)
+      lastDecision = left.decision
+      if (left.failover) {
+        lastFailover = left.failover
+        currentId = left.id
+        currentIsSystem = false
+      }
+    }
+    const waiting = snapshot.waiting && offSet().has(snapshot.waiting.toId) ? null : (snapshot.waiting ?? null)
+    const next = await publish({ ...snapshot, rows: rankAccounts(usages, offSet(), currentId, rules, now), currentId, currentIsSystem, lastDecision, lastFailover, waiting })
+    await schedule().catch((error) => orca.log(`schedule failed: ${errorText(error)}`))
+    return next
+  }
+
   /** Arms the next refresh: in a minute (current account only) while the current account is near
    *  its 5h (or Fable) leave threshold, else after the normal interval (every account). */
   async function schedule(): Promise<void> {
@@ -1088,8 +1349,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     // An interval of 0 is manual only: no timed full refresh, but fast polling near the limit stays.
     const base = rules.refreshMinutes > 0 ? rules.refreshMinutes * 60_000 : Number.POSITIVE_INFINITY
     // While no account can run Fable on plan quota, the Fable threshold is no reason to hurry.
-    const active = activeRules(snapshot.rows, snapshot.currentId, rules)
-    const next = nextPoll(current(), base, fastMs, active)
+    const active = liveRules(rules)
+    // A disabled default is not watched for its own limit: it waits to be left, and every account
+    // is read again soon to see whether an enabled one has room by now.
+    const held = snapshot.currentId !== null && offSet().has(snapshot.currentId)
+    const next = held ? { delayMs: Math.min(base, HELD_CHECK_MS), fast: false } : nextPoll(current(), base, fastMs, active)
     fastMs = next.fast ? next.delayMs : null
     if ((snapshot.fastPolling ?? false) !== next.fast) {
       snapshot = { ...snapshot, fastPolling: next.fast }
@@ -1256,12 +1520,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (Date.now() - (noticeAt.get(input.key) ?? 0) < LIMIT_NOTICE_MS) return null
     noticeAt.set(input.key, Date.now())
     const { out } = input
+    // A disabled account is kept for something else: no notification that it is used up. The stop
+    // stays in the log.
+    if (out && offSet().has(out.id)) {
+      orca.log(`limit: ${input.title} stopped on ${out.team}, which is disabled in the panel; no notification`)
+      return null
+    }
     const team = out ? displayTeam(out.team) : null
-    const active = activeRules(snapshot.rows, snapshot.currentId, rules)
-    // Where to go on: the default if it has room (the plugin may just have moved it), else the freest.
+    const active = liveRules(rules)
+    // Where to go on: the default if it has room (the plugin may just have moved it), else the
+    // freest. Never a disabled account.
     const now = current()
-    const moved = now && !now.error && (now.fiveHour ?? 0) < 99 && !exhaustedReason(now, active) ? now.team : null
-    const best = moved ? null : pickBest(snapshot.rows, active, Date.now(), snapshot.currentId)
+    const moved = now && !now.disabled && !now.error && (now.fiveHour ?? 0) < 99 && !exhaustedReason(now, active) ? now.team : null
+    const best = moved ? null : pickBest(liveRows(), active, Date.now(), snapshot.currentId)
     const what = `${team ? `${team} 5h ${pct(out?.fiveHour)}` : 'terminal shows the limit'}${moved ? `, default ${moved}` : ''}${input.note ? ` (${input.note})` : ''}`
     const sent = await needsYou(
       limitEpisode(out ?? (now ? numbersOf(now) : null), Date.now()),
@@ -1308,7 +1579,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     // when the default has no room either (nothing to switch to) is there more to say. Claude in a
     // terminal keeps its account until restarted.
     const fresh = current()
-    const roomy = !!fresh && !fresh.error && (fresh.fiveHour ?? 0) < 99 && !exhaustedReason(fresh, activeRules(snapshot.rows, snapshot.currentId, rules))
+    const roomy = !!fresh && !fresh.disabled && !fresh.error && (fresh.fiveHour ?? 0) < 99 && !exhaustedReason(fresh, liveRules(rules))
     const title = await nameOf(payload)
     if (!shown && roomy) {
       orca.log(`limit: ${title} waits for you on a used-up account; the default ${fresh!.team} has room, no notification`)
@@ -1987,7 +2258,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const listing = await listingOf(now)
     const defaultId = snapshot.currentIsSystem ? null : snapshot.currentId
-    const verdict = goneVerdict({ session: now, tried: once(), procs, listing, rows: snapshot.rows, defaultId, rules: await settings() })
+    await knowDisabled()
+    const verdict = goneVerdict({ session: now, tried: once(), procs, listing, rows: snapshot.rows, defaultId, rules: await settings(), disabled })
     if (verdict.kind === 'drop') return drop(verdict)
     if (verdict.kind === 'wait') {
       wait(sessionId, { ...now, skip: verdict.skip })
@@ -1999,6 +2271,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!toHome) {
       wait(sessionId, { ...now, skip: 'no-home' })
       return { handled: true, part: { result: 'skipped', reason: 'no-home', detail: `its process is gone, but no Claude home is known for the default ${to.team}`, ...numbers() } }
+    }
+    // Asked again right before “Continue” goes out: the default may have been disabled just now.
+    const refused = mayUse(to.id)
+    if (refused) {
+      wait(sessionId, { ...now, skip: 'default-disabled' })
+      orca.log(`continue: ${title} left alone (default-disabled: the default ${to.team}: ${refused}; ${trigger})`)
+      return { handled: true, part: { result: 'skipped', reason: 'default-disabled', detail: `its process is gone, but the default ${to.team}: ${refused}`, ...numbers() } }
     }
     const fromTeam = (now.fromId ? snapshot.rows.find((r) => r.id === now.fromId)?.team : undefined) ?? null
     resent.add(sessionId)
@@ -2146,6 +2425,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { sessionId, title } = session
     const wasWaiting = stuck.has(sessionId)
     await knowHomes()
+    await knowDisabled()
     let procs: Awaited<ReturnType<StuckIo['find']>> = []
     try {
       procs = await stuckIo().find(sessionId)
@@ -2175,7 +2455,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       defaultId,
       rules: await settings(),
       tried: tried.get(sessionId) ?? new Set(),
-      gaveUp: gaveUp.has(sessionId)
+      gaveUp: gaveUp.has(sessionId),
+      disabled
     })
     if (!verdict.act && verdict.skip === 'no-process' && wasWaiting) {
       // It waited, and its process is gone now: “Continue” once, if Orca only cleared it away.
@@ -2205,7 +2486,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       return await resumeGone(entry, trigger)
     }
     if (!verdict.act) {
-      const waits = verdict.skip === 'same-account' || verdict.skip === 'default-full' || verdict.skip === 'no-default' || verdict.skip === 'background'
+      const waits =
+        verdict.skip === 'same-account' ||
+        verdict.skip === 'default-full' ||
+        verdict.skip === 'default-disabled' ||
+        verdict.skip === 'no-default' ||
+        verdict.skip === 'background'
       if (waits) {
         const was = stuck.get(sessionId)
         const now = Date.now()
@@ -2262,6 +2548,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       const was = stuck.get(sessionId)
       if (was) wait(sessionId, { ...was, skip: 'no-home' })
       return { handled: false, part: { result: 'skipped', reason: 'no-home', detail: `no Claude home known for the default ${to.team}`, ...numbers } }
+    }
+    // Asked again right before the steps: the default may have been disabled just now. It waits
+    // for the default to move, as it does when the default has no room.
+    const refused = mayUse(to.id)
+    if (refused) {
+      wait(sessionId, {
+        ...stoppedOf(session),
+        at: stuck.get(sessionId)?.at ?? Date.now(),
+        skip: 'default-disabled',
+        worker: stuck.get(sessionId)?.worker ?? (await workerOf(session)),
+        fromId: from.id,
+        ...(proc.model ? { model: proc.model } : {})
+      })
+      orca.log(`continue: ${title} left alone (default-disabled: the default ${to.team}: ${refused}; ${trigger})`)
+      return { handled: false, part: { result: 'skipped', reason: 'default-disabled', detail: `the default ${to.team}: ${refused}`, ...numbers, ...(proc.model ? { model: proc.model } : {}) } }
     }
     tried.set(sessionId, (tried.get(sessionId) ?? new Set<number>()).add(proc.pid))
     forget(sessionId)
@@ -2501,6 +2802,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return await refresh({ currentOnly: snapshot.fastPolling === true })
   })
   orca.panels.handle('account.select', ({ id }) => select(id))
+  orca.panels.handle('account.setDisabled', async ({ id, disabled: off }) => {
+    await loaded
+    return await setDisabled(id, off === true)
+  })
+  orca.panels.handle('disabled.reset', async () => {
+    await loaded
+    return await resetDisabled()
+  })
   orca.panels.handle('mode.set', async ({ mode: next }) => {
     await loaded
     if (!isMode(next)) return snapshot
@@ -2613,6 +2922,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const shown = shownCrash(lastCrash, Date.now())
       if (shown) orca.log(`last abnormal exit: ${new Date(shown.at).toISOString()}, ${crashLine(shown)}${shown.version ? ` (${shown.version})` : ''}`)
       mode = storedMode(storedModeKey, legacyFable)
+      // Read on its own: a failed read holds switching, it does not stop the start.
+      await knowDisabled()
       update = storedUpdate(updateStored)
       continueOn = continueStored === true && movesStuckSessions(platform())
       // The sessions the plugin waited for before it restarted (none can be left before this read:
@@ -2641,9 +2952,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       snapshot = {
         ...snapshot,
+        // The marks as the list says now, whatever the stored snapshot carried.
+        rows: snapshot.rows.map((row) => {
+          const { disabled: _was, ...rest } = row
+          return offSet().has(row.id) ? { ...rest, disabled: true } : rest
+        }),
         welcome: welcome === 'pending' ? 'first' : welcome === 'again' ? 'again' : null,
         switches: switches.slice(-SWITCHES_SHOWN),
-        lastCrash: shown
+        lastCrash: shown,
+        disabledProblem
       }
     }
   )

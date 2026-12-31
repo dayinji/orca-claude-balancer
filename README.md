@@ -4,14 +4,15 @@ English | [简体中文](README.zh-CN.md)
 
 ![Claude Balancer](assets/cover.png)
 
-If you sign in to Claude with several accounts or teams in [Orca](https://github.com/stablyai/orca), Claude Balancer keeps their quota evenly used. It shows every account's 5-hour and 7-day usage, makes the freest account the default for new sessions, and leaves an account before it runs out.
+If you sign in to Claude with several accounts or teams in [Orca](https://github.com/stablyai/orca), Claude Balancer keeps their quota evenly used. It shows every account's 5-hour and 7-day usage, makes the freest account the default for new sessions, and leaves an account before it runs out. An account you disable in the panel is never switched to.
 
 ![Every account's quota at a glance](assets/screenshot-1.png)
 
 ## What it does
 
 - **Quota panel and status bar.** One tile per account, with three bars for what is left of its 5h, 7d and Fable quota: the longer, the better. A bar turns amber below 15% left. The status bar shows the current default and what it has left; hover it for every account.
-- **Picks the freest account.** Score = share of the 7-day quota left ÷ hours until it resets, so quota that is about to reset gets used first.
+- **Picks the freest enabled account.** Score = share of the 7-day quota left ÷ hours until it resets, so quota that is about to reset gets used first. Accounts you [disabled](#disable-an-account) are left out.
+- **Disable an account** to keep it out of switching, for example one you keep for a tool outside Orca. See [below](#disable-an-account).
 - **Switch modes for Fable, Opus and usage credits.** The plugin cannot see which model a session runs, so on the settings page you pick the order to go through. It uses the first stage that still has an account, falls back one stage at a time, and goes back as soon as an earlier stage has an account again:
 
   | Mode | Order |
@@ -31,7 +32,7 @@ If you sign in to Claude with several accounts or teams in [Orca](https://github
   - **Leave threshold** (default 5h 95%, 7d 100%): when the current default reaches it, or the account is locked, the plugin switches at once, whatever the score gap. In the Fable stage, also when its Fable reaches the 7d threshold or its plan has no Fable; in the usage credits stage, when its credits stop paying. From 10 points below the 5h threshold (5 below the Fable one) it checks the current account every minute.
   - **Switch gap** (default 30%): otherwise it switches only when another account scores at least that much higher, and only once every Claude session has been idle for an hour (see [Why it switches as little as possible](#why-it-switches-as-little-as-possible)). Going over the candidate limit alone never moves the current account.
 - **Auto-switch master toggle.** One switch at the top of the panel (also in Settings and the command palette) turns all automatic switching off. The plugin then only suggests, and **Set as default** is one click away.
-- **Notifications only when you have to do something**, at most one per used-up account and window: every account is used up (or the default now pays with usage credits), a session stopped at the limit that the plugin will not move by itself (Claude in a terminal, any session while Continue stuck sessions is off, or a move that failed), and sign-in or update reminders. Switching, moving a session and waiting for its background work notify nobody; they are in the panel (switch history, **Recent decisions**) and the log. A network or API error gets nothing.
+- **Notifications only when you have to do something**, at most one per used-up account and window: every enabled account is used up (or the default now pays with usage credits), a session stopped at the limit that the plugin will not move by itself (Claude in a terminal, any session while Continue stuck sessions is off, or a move that failed), and sign-in or update reminders. Switching, moving a session and waiting for its background work notify nobody; they are in the panel (switch history, **Recent decisions**) and the log. A network or API error gets nothing.
 - **Continue stuck sessions on the new default** (off by default): ends the process of a Chat or worker stuck at an old account's limit and sends it “Continue”, so Orca resumes it on the default. See [below](#continue-stuck-sessions-on-the-new-default-off-by-default) for exactly when it acts and what it costs.
 - **One look that follows Orca:** its light and dark theme, and a **language switch** (Auto, English, 简体中文).
 - **Refreshes when you open the panel** (if the data is over a minute old), and on a timer you choose: off, 1, 5, 10 or 30 minutes.
@@ -67,7 +68,7 @@ Orca then asks you to approve what the plugin may do. Here is why it needs each 
 | Access | Why |
 | --- | --- |
 | Run its own code (trusted worker) | To run `orca account list` / `orca account select` (the plugin API has no account methods) and `orca bot list` / `orca bot chats` (to name a bot's chat by its title in the log and the history: the plugin API gives a chat no title), to read each account's Claude sign-in (from the macOS keychain with `security`, or on Windows from the account's `.credentials.json`), to call Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`), and to run your own `claude` once for an idle account whose sign-in needs renewing (see Limits). For a copy installed from the GitHub link, also to look for new releases and, when you press Update, run `orca plugin update` (see [Updates](#updates)). |
-| Notifications | To tell you when you have to act: every account used up, a session it cannot move, a sign-in to renew, a new version. |
+| Notifications | To tell you when you have to act: every enabled account used up, a session it cannot move, a sign-in to renew, a new version. |
 | Agent status and terminal output (read only) | For the out-of-quota notification: to hear when a Claude session stops (for you, or on an error such as the usage limit), and to see whether its terminal shows a usage-limit message. On macOS, for a Chat or worker it reads the process list (`ps`) to tell which account the session runs on (on Windows, the `sessionId` in Claude Code's `sessions/*.json` in each account's config folder), only while some account is out of 5-hour quota or at 85% or more of it, and where the session's background shells write their output (`lsof`), to tell a background command from a Monitor. The plugin never types into a terminal and never starts or stops a session. |
 | Storage and settings | Its last usage snapshot, the panel language, the switch mode, the latest release it saw, and your settings. |
 
@@ -98,11 +99,22 @@ People updating from 1.1 or older do not see the card: their auto-switch keeps w
 
 <img src="assets/readme/panel-en.png" width="720" alt="Three sidebar panels side by side: light, dark, and waiting for idle chats with one tile opened to its resets, usage credits and a Set as default button">
 
-- **On top, three lines:** the switch mode and the stage it switches by (click it for the settings), then what is going on and why. Seven states: normal (the next account, and until when the current one goes on), about to switch, just switched, waiting for idle chats (with **Switch now**), down to Opus, paying with usage credits, and no account to switch to.
+- **On top, three lines:** the switch mode and the stage it switches by (click it for the settings), then what is going on and why. Seven states: normal (the next account, and until when the current one goes on), about to switch, just switched, waiting for idle chats (with **Switch now**), down to Opus, paying with usage credits, and no account to switch to. With an account disabled there are a few more: every enabled account is used up, the default is a disabled account, and no account is enabled.
 - **One tile per account**, in a fixed order by name. Each has three bars for what is left of 5h, 7d and Fable, with the number under each and, under that, when it resets. A bar turns amber below 15% left; a used-up window shows in bold when it comes back. A plan without Fable shows a hatched bar and “no Fable”. The current default has a blue frame and “in use”; the next account says “next”; an account with usage credits on shows this month's spend.
-- **Click a tile** for its full reset times, usage credits, why it is or is not picked, and **Set as default**.
+- **Click a tile** for its full reset times, usage credits, why it is or is not picked, **Set as default** and **Disable** / **Enable**. A disabled account's tile is greyed, says “disabled” and comes after the enabled ones.
 - **At the bottom:** the last three switches (when, from and to, why, and whether it had to, waited for idle chats or was by hand), when the numbers were read, and **How switching works**.
 - In a wide sidebar the tiles go four to a row and the switches sit beside the three lines. Colours come from Orca's theme; the bar blue, the amber and the money colour are the plugin's own, in a light and a dark shade. Movement (the frame sliding to the new default, bars and numbers easing to new values, tiles opening) is off when the system asks for reduced motion.
+
+### Disable an account
+
+Open an account's tile and press **Disable** to keep the plugin away from it: an account you keep for a tool outside Orca, say, whose quota Orca should not spend. It takes effect at once, and **Enable** on the same tile undoes it.
+
+- **A disabled account is never switched to.** Not when balancing, not when the default runs out, not in any switch mode (usage credits included), not by **Pick the freest account now**, and no stuck session is moved onto it. **Set as default** cannot be pressed on its tile until you enable it.
+- **Everything else stays the same for it.** Its usage is still read and shown, and its sign-in is still renewed, so whatever else uses that sign-in keeps working. No notification says that it is used up, back, or needs its sign-in renewed; a problem with it shows on its own tile only.
+- **Disabling the account in use** makes the best enabled account the default at once, by the usual rules. Sessions already running on it are treated as after any other switch (see [Limits](#limits)): an idle Chat moves with its next message; a process that stays open keeps the account until it ends. If no enabled account has quota, the default stays where it is, the panel says why, and it is left as soon as one has room. The same happens whenever the default turns out to be a disabled account, for example after you picked it in Orca's own account switcher; the plugin then tells you where it moved and that you need to enable the account to use it. This holds with auto-switch off too.
+- **When every enabled account is used up,** the plugin does not fall back to a disabled one. The panel and the notification say “every enabled account”, and name the disabled ones, so quota left on a disabled account does not look like a fault.
+- **One account stays enabled:** the last enabled account cannot be disabled. If only disabled accounts are left (the enabled one was removed from Orca), nothing switches and the panel says so.
+- The choice is kept in the plugin's own storage by account id. It survives restarts and updates, and a new account starts enabled. If that list cannot be read, the plugin switches nothing until it can, rather than treat every account as enabled.
 
 ## Settings
 

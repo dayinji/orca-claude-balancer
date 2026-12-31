@@ -233,6 +233,8 @@ async function setSetting(key: string, value: unknown): Promise<void> {
 
 async function busy(task: () => Promise<void>): Promise<void> {
   state.busy = true
+  // What went wrong before is no longer news once something else is asked for.
+  state.message = null
   draw()
   try {
     await task()
@@ -310,6 +312,17 @@ root.addEventListener('click', (event) => {
     state.open = null
     void busy(async () => {
       data = await orca.plugin.request('account.select', { id })
+    })
+  } else if (action === 'disable' && button.dataset.id) {
+    // Disable or Enable on a tile: at once, no question asked. The tile stays open.
+    const id = button.dataset.id
+    const disabled = button.dataset.off === 'true'
+    void busy(async () => {
+      data = await orca.plugin.request('account.setDisabled', { id, disabled }, { timeoutMs: 60_000 })
+    })
+  } else if (action === 'disabled-reset') {
+    void busy(async () => {
+      data = await orca.plugin.request('disabled.reset')
     })
   } else if (action === 'autoswitch') {
     const on = button.dataset.on === 'true'

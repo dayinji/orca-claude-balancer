@@ -31,7 +31,25 @@ import {
 /** The rules the snapshot's rows were judged by: those of the active stage (the worker ranks the
  *  rows the same way). */
 export function snapshotActiveRules(data: Snapshot): Rules {
-  return activeRules(data.rows, data.currentId, data.rules ?? DEFAULT_RULES)
+  return activeRules(liveRows(data), liveCurrentId(data), data.rules ?? DEFAULT_RULES)
+}
+
+/** The accounts switching counts: every one the person has not disabled in the panel. */
+export function liveRows(data: Snapshot): UsageRow[] {
+  return data.rows.filter((row) => !row.disabled)
+}
+
+/** The default as the rules see it: null when it is a disabled account (or none is managed). */
+export function liveCurrentId(data: Snapshot): string | null {
+  return data.rows.some((row) => row.id === data.currentId && row.disabled) ? null : data.currentId
+}
+
+/** The disabled accounts' names, "Extended 3, Team 2" / "Extended 3、Team 2"; '' when none is. */
+export function disabledNames(data: Snapshot): string {
+  return data.rows
+    .filter((row) => row.disabled)
+    .map((row) => displayTeam(row.team))
+    .join(tr(', ', '、'))
 }
 
 /** The account the panel recommends: the best candidate (the rows come ranked, best first). While
@@ -39,7 +57,7 @@ export function snapshotActiveRules(data: Snapshot): Rules {
 export function recommendedRow(data: Snapshot): UsageRow | null {
   const best = data.rows.find((row) => !row.skip) ?? null
   const current = data.rows.find((row) => row.id === data.currentId && !row.skip && !row.error)
-  if (best && current && activeStage(data.rows, data.currentId, data.rules ?? DEFAULT_RULES) === 'paid' && creditsUsable(current)) return current
+  if (best && current && activeStage(liveRows(data), liveCurrentId(data), data.rules ?? DEFAULT_RULES) === 'paid' && creditsUsable(current)) return current
   return best
 }
 
@@ -111,8 +129,10 @@ export function dayLabel(at: number, now: number): string {
  *  credits. 'waiting': a better account waits for idle chats. 'near': the current account is about
  *  to be left. 'down': a Fable mode moved down to Opus. 'next' / 'only': calm, with or without
  *  another account to go to. 'system' / 'nodata': the default is not a managed account or has no
- *  numbers. */
-export type StatusKind = 'fresh' | 'none' | 'paying' | 'waiting' | 'near' | 'down' | 'next' | 'only' | 'system' | 'nodata'
+ *  numbers. 'disabled': the default is an account the person disabled, about to be left or kept
+ *  until an enabled one has room. 'paused': nothing switches (no account is enabled, or the list of
+ *  disabled accounts is not known). */
+export type StatusKind = 'fresh' | 'none' | 'paying' | 'waiting' | 'near' | 'down' | 'next' | 'only' | 'system' | 'nodata' | 'disabled' | 'paused'
 
 export type PanelStatus = {
   kind: StatusKind
@@ -152,9 +172,9 @@ function backName(stage: Stage): string {
 }
 
 /** Why no account can serve this stage now, in a few words. */
-function stageOutWhy(rows: readonly UsageRow[], rules: Rules, stage: Stage): string {
+function stageOutWhy(rows: readonly UsageRow[], rules: Rules, stage: Stage, someDisabled = false): string {
   if (stage === 'paid') return tr('no usage credits can pay', '没有能付费的用量额度')
-  if (stage === 'opus') return tr('every 5h/7d is used up', '所有号的 5h/7d 都用完了')
+  if (stage === 'opus') return someDisabled ? tr('every enabled 5h/7d is used up', '启用的号 5h/7d 都用完了') : tr('every 5h/7d is used up', '所有号的 5h/7d 都用完了')
   const why = fableOutReason(rows, rules)
   return why === 'noPlan' ? tr('no plan has Fable', '套餐都不含 Fable') : why === 'busy' ? tr('no account can run Fable now', '暂时没有号能跑 Fable') : tr('every Fable is used up', 'Fable 都用完了')
 }
@@ -164,7 +184,7 @@ function firstBack(data: Snapshot, stages: readonly Stage[], now: number): { at:
   const rules = data.rules ?? DEFAULT_RULES
   let back: { at: number; team: string; stage: Stage } | null = null
   for (const stage of stages) {
-    const next = comesBack(data.rows, rules, stage, now)
+    const next = comesBack(liveRows(data), rules, stage, now)
     if (next && (!back || next.at < back.at)) back = { ...next, stage }
   }
   return back
@@ -175,7 +195,9 @@ export function panelStatus(data: Snapshot, now: number): PanelStatus {
   const rules = data.rules ?? DEFAULT_RULES
   const mode = modeOf(rules)
   const stages = MODES[mode]
-  const found = activeStage(data.rows, data.currentId, rules)
+  const live = liveRows(data)
+  const off = disabledNames(data)
+  const found = activeStage(live, liveCurrentId(data), rules)
   const active = snapshotActiveRules(data)
   const cur = data.rows.find((row) => row.id === data.currentId) ?? null
   const curName = cur ? displayTeam(cur.team) : tr('the system sign-in', '系统登录')
@@ -200,14 +222,41 @@ export function panelStatus(data: Snapshot, now: number): PanelStatus {
     ...extra
   })
   const higher = found ? stages.slice(0, stages.indexOf(found)) : stages
+  /** What disabling decides holds whatever auto-switch says, so no "suggestions only" before it. */
+  const plain = (kind: StatusKind, headline: string, sub: string, extra: Partial<PanelStatus> = {}): PanelStatus => ({ ...out(kind, headline, ''), sub, ...extra })
+
+  if (data.disabledProblem) {
+    return plain(
+      'paused',
+      tr('Switching is paused: the list of disabled accounts cannot be read', '读不到禁用名单，先不换号'),
+      data.disabledProblem === 'corrupt'
+        ? tr('What is stored is not a list. Nothing switches until you start it over below.', '存下来的名单读不出来；在下面重建名单之前，插件不会换号')
+        : tr('It is read again at every refresh, and switching goes on once it is read.', '每次刷新都会再读一次，读到了就继续换号')
+    )
+  }
+  if (data.rows.length > 0 && live.length === 0) {
+    return plain('paused', tr('No account is enabled', '没有启用的号'), tr('Nothing switches. Enable an account below to go on.', '插件不会换号；在下面启用一个号就恢复'))
+  }
+  if (cur?.disabled) {
+    // The default is a disabled account: left at once when an enabled one can be picked.
+    if (next) return plain('disabled', tr(`${curName} is disabled: switching to ${nextName}`, `${curName} 已禁用，马上换到 ${nextName}`), '', { dot: true })
+    const back = firstBack(data, stages, now)
+    const sub = [
+      tr(`staying on ${curName} for now`, `先留在 ${curName}`),
+      back ? tr(`leaving it when ${displayTeam(back.team)} is back, ${clock(back.at, now)}`, `${clock(back.at, now)} ${displayTeam(back.team)} 恢复后换走`) : tr('leaving it once an enabled account has room', '等启用的号有额度就换走')
+    ].join(sep)
+    return plain('disabled', tr(`${curName} is disabled, but no enabled account has room`, `${curName} 已禁用，但启用的号都没有额度`), sub, { dot: true })
+  }
 
   if (found === null) {
     const back = firstBack(data, stages, now)
     const stay = cur ? tr(`staying on ${curName}`, `先留在 ${curName}`) : ''
+    // Said outright, so quota showing on a disabled account does not read as a fault.
+    const notUsed = off ? tr(`${off} disabled, not switched to`, `${off} 已禁用，不会切过去`) : ''
     const sub = back
-      ? [tr(`${displayTeam(back.team)} is back first, ${clock(back.at, now)}`, `最早 ${clock(back.at, now)} ${displayTeam(back.team)} 恢复`), back.team !== cur?.team ? stay : ''].filter(Boolean).join(sep)
-      : [stages.map((stage) => stageOutWhy(data.rows, rules, stage)).join(tr('; ', '；')), stay].filter(Boolean).join(sep)
-    return out('none', tr('No account to switch to', '没有能换的号'), sub)
+      ? [tr(`${displayTeam(back.team)} is back first, ${clock(back.at, now)}`, `最早 ${clock(back.at, now)} ${displayTeam(back.team)} 恢复`), back.team !== cur?.team ? stay : '', notUsed].filter(Boolean).join(sep)
+      : [stages.map((stage) => stageOutWhy(live, rules, stage, !!off)).join(tr('; ', '；')), stay, notUsed].filter(Boolean).join(sep)
+    return out('none', off ? tr('Every enabled account is used up', '启用的号都用满了') : tr('No account to switch to', '没有能换的号'), sub)
   }
 
   if (found === 'paid') {
@@ -269,9 +318,9 @@ export function panelStatus(data: Snapshot, now: number): PanelStatus {
       higher.includes('paid') && higher.includes('fable')
         ? tr('No Fable and no usage credits: switching by Opus', 'Fable 和用量额度都用不了，按 Opus 换')
         : higher.includes('fable')
-          ? fableOutReason(data.rows, rules) === 'noPlan'
+          ? fableOutReason(live, rules) === 'noPlan'
             ? tr('No plan has Fable: switching by Opus', '套餐都不含 Fable，按 Opus 换')
-            : fableOutReason(data.rows, rules) === 'busy'
+            : fableOutReason(live, rules) === 'busy'
               ? tr('No account can run Fable now: switching by Opus', '暂时没有号能跑 Fable，先按 Opus 换')
               : tr('Fable is used up everywhere: switching by Opus', 'Fable 都用完了，先按 Opus 换')
           : tr(`${stageName(higher[0])} is out: switching by ${stageName(found)}`, `${stageName(higher[0])} 用不了，按 ${stageName(found)} 换`)
@@ -288,6 +337,7 @@ export function panelStatus(data: Snapshot, now: number): PanelStatus {
   if (!next) {
     const after = stages[stages.indexOf(found) + 1]
     if (data.rows.length === 1) return out('only', tr(`${curName} is the only account`, `只有 ${curName} 一个号`), '')
+    if (live.length === 1) return out('only', tr(`${curName} is the only enabled account`, `只有 ${curName} 一个启用的号`), tr(`${off} disabled, not switched to`, `${off} 已禁用，不会切过去`))
     const sub = [after ? tr(`after its leave threshold, switching goes by ${stageName(after)}`, `到切走线后改按 ${stageName(after)} 换`) : tr('after its leave threshold there is no account left', '到切走线后就没有能换的号了'), creditsNote].filter(Boolean).join(sep)
     return out('only', tr(`Only ${curName} can go on`, `只剩 ${curName} 还能用`), sub, { money })
   }
@@ -304,9 +354,15 @@ export function panelStatus(data: Snapshot, now: number): PanelStatus {
 
 // ---- the accounts ------------------------------------------------------------------------------
 
-/** The accounts in a fixed order (by name), so a tile stays where it is when the numbers move. */
+/** The accounts in a fixed order (by name), so a tile stays where it is when the numbers move;
+ *  the disabled ones after the enabled ones. */
 export function tileOrder(rows: readonly UsageRow[]): UsageRow[] {
-  return [...rows].sort((a, b) => displayTeam(a.team).localeCompare(displayTeam(b.team), undefined, { numeric: true, sensitivity: 'base' }) || a.id.localeCompare(b.id))
+  return [...rows].sort(
+    (a, b) =>
+      (a.disabled ? 1 : 0) - (b.disabled ? 1 : 0) ||
+      displayTeam(a.team).localeCompare(displayTeam(b.team), undefined, { numeric: true, sensitivity: 'base' }) ||
+      a.id.localeCompare(b.id)
+  )
 }
 
 /** Whether the account cannot be used now: locked, or its 5h or 7d at the leave threshold. Its tile

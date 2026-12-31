@@ -283,7 +283,44 @@ export function fableScore(row: AccountUsage, now: number): number | null {
   return quota ? rate(quota.used, quota.resetsAt, now) : null
 }
 
-export type Ranked = AccountUsage & { score: number; skip: string | null }
+/** `disabled`: the person disabled the account in the panel (disabled.ts). It is never picked, and
+ *  it counts for nothing in the rules: its `skip` says so. */
+export type Ranked = AccountUsage & { score: number; skip: string | null; disabled?: boolean }
+
+/** The skip reason of a disabled account. */
+export function disabledSkip(): string {
+  return tr('disabled', '已禁用')
+}
+
+/** The accounts switching may use: every one the person has not disabled. */
+export function enabledOf<T extends { id: string }>(rows: readonly T[], disabled: ReadonlySet<string>): T[] {
+  return disabled.size === 0 ? [...rows] : rows.filter((row) => !disabled.has(row.id))
+}
+
+/** The current default as the rules see it: null when it is disabled (it serves no stage). */
+export function enabledCurrent(currentId: string | null, disabled: ReadonlySet<string>): string | null {
+  return currentId !== null && disabled.has(currentId) ? null : currentId
+}
+
+/** Every account ranked for the panel: the enabled ones under the rules that apply among them
+ *  (activeRules), best first, then the disabled ones, marked and skipped. */
+export function rankAccounts(rows: readonly AccountUsage[], disabled: ReadonlySet<string>, currentId: string | null, rules: Rules, now: number): Ranked[] {
+  const live = enabledOf(rows, disabled)
+  const active = activeRules(live, enabledCurrent(currentId, disabled), rules)
+  const off = rank(rows.filter((row) => disabled.has(row.id)), active, now).map((row) => ({ ...row, skip: disabledSkip(), disabled: true }))
+  return [...rank(live, active, now), ...off]
+}
+
+/** The default is a disabled account: where to move to, by the usual rules among the enabled
+ *  accounts (the first stage of the mode with a candidate, its best one). Null when no enabled
+ *  account can be picked now; `pays` when the one found is paid for with usage credits. */
+export function leaveDisabled(rows: readonly AccountUsage[], disabled: ReadonlySet<string>, rules: Rules, now: number): { to: Ranked; pays: boolean } | null {
+  const live = enabledOf(rows, disabled)
+  const stage = activeStage(live, null, rules)
+  if (!stage) return null
+  const to = pickBest(live, withStage(rules, stage), now)
+  return to ? { to, pays: stage === 'paid' } : null
+}
 
 /** Every account with its score and skip reason under exactly these rules, best first; skipped
  *  ones last. Callers that judge live accounts pass activeRules(...), so Fable counts only while
@@ -623,19 +660,22 @@ export function shortTeam(team: string): string {
   return name.length <= 16 ? name : `${name.slice(0, 15)}…`
 }
 
-/** The status bar tooltip: every account in one compact line each, under Orca's 256 limit. With
+/** The status bar tooltip: every account in one compact line each, under Orca's 256 limit (a
+ *  disabled one last, marked ✕ like any account that cannot be picked). With
  *  Fable needed each line also carries what is left of Fable ("no" when the plan has none, "$" when the
  *  current default would pay for it with usage credits). Pass the rules as set. */
 export function compactTooltip(
-  rows: readonly AccountUsage[],
+  rows: readonly (AccountUsage & { disabled?: boolean })[],
   currentId: string | null,
   rules: Rules,
   now: number,
   footer: string
 ): string {
   const fable = needsFable(rules)
-  const active = activeRules(rows, currentId, rules)
-  const lines = rank(rows, active, now).map((row) => {
+  // Disabled accounts come last, marked not pickable; the rules run among the others.
+  const off = new Set(rows.filter((row) => row.disabled).map((row) => row.id))
+  const active = activeRules(enabledOf(rows, off), enabledCurrent(currentId, off), rules)
+  const lines = rankAccounts(rows, off, currentId, rules, now).map((row) => {
     const mark = row.id === currentId ? '●' : '·'
     let usage = row.error ? tr('no data', '无数据') : `${left(row.fiveHour)}/${left(row.sevenDay)}`
     if (fable && !row.error) {

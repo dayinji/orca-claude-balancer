@@ -3,6 +3,7 @@
 // the motion. One look since 1.3.14: three lines of status on top, then one tile per account with
 // three upright bars (5h, 7d and Fable left), then the last switches.
 import type { CrashRecord, StepName } from './crash'
+import { isLastEnabled, lastEnabledReason } from './disabled'
 import { tr } from './i18n'
 import { readsSignIn } from './platform'
 import { DEFAULT_PREFS, type MenuPrefs } from './prefs'
@@ -84,6 +85,19 @@ export function guides(data: Snapshot | null, working: boolean): { blocking: str
     }
   }
   const notes: string[] = []
+  if (data.disabledProblem === 'corrupt') {
+    notes.push(`<section class="guide warn note"><h2>${tr('The list of disabled accounts cannot be read', '禁用名单读不出来')}</h2>
+<p>${tr(
+      'What the plugin stored is not a list, so it cannot tell which accounts you disabled. Nothing switches until you start the list over: every account is enabled then, and you disable again the ones to keep out.',
+      '插件存下来的内容不是一份名单，没法知道你禁用了哪些号。在你重建名单之前不会换号：重建后所有号都是启用的，要留着不用的号请再禁用一次。'
+    )}</p><div class="row"><button class="btn" data-action="disabled-reset"${working ? ' disabled' : ''}>${tr('Start over, all enabled', '重建名单（全部启用）')}</button></div></section>`)
+  } else if (data.disabledProblem) {
+    notes.push(`<section class="guide warn note"><h2>${tr('The list of disabled accounts could not be read', '读不到禁用名单')}</h2>
+<p>${tr(
+      'Nothing switches meanwhile: any account might be one you disabled. It is read again at every refresh.',
+      '这期间不会换号：任何一个号都可能是你禁用的。每次刷新都会再读一次。'
+    )}</p><div class="row">${refreshButton()}</div></section>`)
+  }
   // With the welcome card showing, the card carries this hint itself.
   if (data.rows.length === 1 && !data.welcome) {
     notes.push(`<section class="guide note"><h2>${tr('Only one account', '只有一个账号')}</h2>
@@ -132,6 +146,14 @@ export function rulesList(data: Snapshot): string {
       '切换就是执行 `orca account select`：之后新开的会话用新账号，空闲的 Chat 在下一条消息时改用新账号。数字可以点上面的齿轮改，也可以在 设置 → 插件 → Claude Balancer 里改。'
     )
   ]
+  if (data.rows.some((row) => row.disabled)) {
+    lines.push(
+      tr(
+        'Disabled accounts are never switched to, in any stage; every rule above counts the enabled accounts only. Their usage is still read and their sign-ins still renewed.',
+        '禁用的号在任何阶段都不会被切过去；上面每条规则只算启用的号。它们的用量照常读取，登录照常续期。'
+      )
+    )
+  }
   return `<ol class="rules">${lines.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ol>`
 }
 
@@ -382,7 +404,8 @@ function tags(row: UsageRow, data: Snapshot, nextId: string | null): string {
   const t: string[] = []
   const waiting = data.autoSwitch !== false ? data.waiting : null
   if (row.id === data.currentId) t.push(`<span class="acc">${tr('in use', '在用')}</span>`)
-  else if (row.id === (waiting ? waiting.toId : nextId)) t.push(tr('next', '下一个'))
+  else if (!row.disabled && row.id === (waiting ? waiting.toId : nextId)) t.push(tr('next', '下一个'))
+  if (row.disabled) t.push(`<span class="offt">${tr('disabled', '已禁用')}</span>`)
   if (row.error) t.push(row.errorKind === 'auth' || row.errorKind === 'expired' ? tr('sign in', '要登录') : tr('no data', '读不到'))
   else if (row.locked) t.push(tr('locked', '已锁定'))
   // Usage credits spent this month; the current default's are in the lines on top, and its name
@@ -421,19 +444,42 @@ function details(row: UsageRow, data: Snapshot, now: number, working: boolean, r
       )
     } else if (c) lines.push(tr('Usage credits off', '没开用量付费'))
     const paying = current && paysNow(row, active, rules)
-    lines.push(`<span title="${escapeHtml(scoreDetail(row, now, active))}">${escapeHtml(advice(row, row.id === recommendedId, now, active, current, paying))}</span>`)
+    // A disabled account gets no advice: it is not for the plugin to use.
+    if (!row.disabled) lines.push(`<span title="${escapeHtml(scoreDetail(row, now, active))}">${escapeHtml(advice(row, row.id === recommendedId, now, active, current, paying))}</span>`)
     if (row.stale) lines.push(escapeHtml(tr(`Old numbers: ${row.stale}`, `旧数据：${row.stale}`)))
   }
   if (current && data.currentIsSystem) lines.push(tr('Claude uses the system sign-in of this team', 'Claude 用的是这个 team 的系统登录'))
   if (row.signInExpiresAt && row.signInExpiresAt - now < SIGN_IN_WARN_MS) lines.push(escapeHtml(tr(`Sign-in expires ${signInLeft(row.signInExpiresAt, now)}`, `登录 ${signInLeft(row.signInExpiresAt, now)}到期`)))
-  const button = current ? '' : `<button class="btn" data-action="select" data-id="${escapeHtml(row.id)}"${working || row.error ? ' disabled' : ''}>${tr('Set as default', '设为默认')}</button>`
-  return `<div class="more"><div><div class="det">${lines.map((line) => `<p>${line}</p>`).join('')}${button}</div></div></div>`
+  if (row.disabled) {
+    lines.push(
+      `<span class="offn">${tr(
+        'Disabled: the plugin never switches to it. Its usage is still read and its sign-in still renewed.',
+        '已禁用：插件不会切到它。用量照常读取，登录照常续期。'
+      )}</span>`
+    )
+  }
+  const id = escapeHtml(row.id)
+  // A disabled account cannot be made the default from here: enable it first.
+  const first = tr('Enable it first', '先启用才能设为默认')
+  const select = current
+    ? ''
+    : `<button class="btn" data-action="select" data-id="${id}"${working || row.error || row.disabled ? ' disabled' : ''}${row.disabled ? ` title="${first}"` : ''}>${tr('Set as default', '设为默认')}</button>`
+  const ids = data.rows.map((r) => r.id)
+  const off = new Set(data.rows.filter((r) => r.disabled).map((r) => r.id))
+  // One account has to stay enabled; while the list is not known, nothing can be changed in it.
+  const last = isLastEnabled(row.id, ids, off)
+  const unknown = !!data.disabledProblem
+  const toggle = row.disabled
+    ? `<button class="btn" data-action="disable" data-id="${id}" data-off="false"${working || unknown ? ' disabled' : ''}>${tr('Enable', '启用')}</button>`
+    : `<button class="btn" data-action="disable" data-id="${id}" data-off="true"${working || last || unknown ? ' disabled' : ''}${last ? ` title="${escapeHtml(lastEnabledReason())}"` : ''}>${tr('Disable', '禁用')}</button>`
+  if (last && data.rows.length > 1) lines.push(`<span class="offn">${escapeHtml(tr('Cannot be disabled: one account has to stay enabled.', '不能禁用：至少要留一个启用的号。'))}</span>`)
+  return `<div class="more"><div><div class="det">${lines.map((line) => `<p>${line}</p>`).join('')}<div class="acts">${select}${toggle}</div></div></div></div>`
 }
 
 function tile(row: UsageRow, data: Snapshot, now: number, view: { working: boolean; open: string | null; nextId: string | null; recommendedId: string | null; dimFable: boolean }): string {
   const current = row.id === data.currentId
   const open = view.open === row.id
-  const cls = ['tile', current ? 'cur' : '', isOff(row, data) ? 'off' : '', row.error ? 'err' : '', open ? 'open' : ''].filter(Boolean).join(' ')
+  const cls = ['tile', current ? 'cur' : '', isOff(row, data) ? 'off' : '', row.disabled ? 'dis' : '', row.error ? 'err' : '', open ? 'open' : ''].filter(Boolean).join(' ')
   const name = displayTeam(row.team)
   const columns = cols(row, data, now)
   const said = columns
@@ -539,7 +585,13 @@ const PANEL_CSS = `
 .det { font-size:11.5px; color:var(--orca-muted-foreground); padding:0 10px 9px; line-height:1.55; position:relative; z-index:2; }
 .det p { margin:0 0 2px; }
 .det b { color:var(--orca-foreground); font-weight:500; }
-.det .btn { margin-top:6px; }
+.det .acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.det .offn { color:var(--orca-foreground); }
+/* A disabled account: its name and numbers stay readable, its bars lose their colour. */
+.dis .nm { color:var(--orca-muted-foreground); }
+.dis .cols { opacity:.5; }
+.dis .vbar > b, .dis .vbar.low > b { background:var(--orca-muted-foreground); }
+.tags .offt { color:var(--orca-foreground); font-weight:600; }
 
 .pf { margin-top:18px; padding-top:12px; border-top:1px solid var(--orca-border); font-size:11.5px; color:var(--orca-muted-foreground); }
 .pf h2 { font-size:11px; font-weight:600; color:var(--orca-muted-foreground); margin:0 0 5px; }

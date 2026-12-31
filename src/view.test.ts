@@ -5,7 +5,7 @@ import { renderSettings, SETTINGS_CSS } from './settings-view'
 import { setLang } from './i18n'
 import { normalizePrefs, effectiveLang } from './prefs'
 import { panelStatus, pastWhen, shortWhen, tileOrder, tileWhen } from './vm'
-import { activeRules, DEFAULT_RULES, rank, type AccountUsage, type Credits, type Mode } from './scoring'
+import { activeRules, DEFAULT_RULES, rank, rankAccounts, type AccountUsage, type Credits, type Mode } from './scoring'
 import type { SwitchRecord } from './quiet'
 import type { DecisionRecord } from './decisions'
 
@@ -679,4 +679,81 @@ test('after the worker ended on an error, the panel says so for a day: when, wha
   }
   assert.ok(!/data-state="crashed"/.test(renderPanel(snap(team(), 'a', { lastCrash: null }), idle, NOW)))
   assert.ok(!/data-state="crashed"/.test(renderPanel(snap(team(), 'a'), idle, NOW)))
+})
+
+// ---- disabled accounts ---------------------------------------------------------------------------
+
+/** A snapshot as the worker publishes it with `off` disabled: ranked among the enabled accounts,
+ *  the disabled ones last and marked. */
+function snapOff(accounts: AccountUsage[], currentId: string | null, off: string[], extra: Partial<Snapshot> = {}): Snapshot {
+  const rules = { ...DEFAULT_RULES, mode: 'fable-opus-paid' as Mode }
+  return { ...snap(accounts, currentId, extra), rows: rankAccounts(accounts, new Set(off), currentId, rules, NOW) }
+}
+
+test('a disabled account stays in the list: greyed, marked, its numbers and reset times shown, after the enabled ones', () => {
+  const data = snapOff(team(), 'a', ['b'])
+  assert.deepEqual(tileOrder(data.rows).map((r) => r.id).at(-1), 'b')
+  const html = renderPanel(data, { ...idle, open: 'b' }, NOW)
+  const b = tileOf(html, 'b')
+  assert.match(html, /class="tile dis open" data-k="row:b"/)
+  assert.match(b, /<span class="offt">已禁用<\/span>/)
+  assert.match(b, /data-num="b:5" data-v="97">97</, '5h left still shown')
+  assert.match(b, /data-num="b:7" data-v="88">88</)
+  assert.match(b, /7d <b>.*<\/b> 重置/)
+  assert.match(b, /已禁用：插件不会切到它。用量照常读取，登录照常续期。/)
+  // Enable is a plain panel button; Set as default cannot be pressed until then.
+  assert.match(b, /<button class="btn" data-action="disable" data-id="b" data-off="false">启用<\/button>/)
+  assert.match(b, /<button class="btn" data-action="select" data-id="b" disabled title="先启用才能设为默认">设为默认<\/button>/)
+  assert.ok(!/下一个/.test(b), 'never the next account')
+  assert.ok(!/type="checkbox"/.test(html))
+  // An enabled one offers Disable.
+  const a = tileOf(renderPanel(data, { ...idle, open: 'a' }, NOW), 'a')
+  assert.match(a, /<button class="btn" data-action="disable" data-id="a" data-off="true">禁用<\/button>/)
+})
+
+test('the last enabled account cannot be disabled, and its tile says why', () => {
+  const two = [acct('a', 'Team Alpha', 34, 41, 38), acct('b', 'Team Beta', 3, 12, 10)]
+  const html = renderPanel(snapOff(two, 'a', ['b']), { ...idle, open: 'a' }, NOW)
+  const a = tileOf(html, 'a')
+  assert.match(a, /data-action="disable" data-id="a" data-off="true" disabled title="至少要留一个启用的号：先启用别的号，才能禁用它">禁用</)
+  assert.match(a, /不能禁用：至少要留一个启用的号。/)
+  assert.equal(panelStatus(snapOff(two, 'a', ['b']), NOW).headline, '只有 Team Alpha 一个启用的号')
+})
+
+test('the lines on top: every enabled account used up, a disabled default, no account enabled, a list that cannot be read', () => {
+  const full = [acct('a', 'Team Alpha', 100, 41, 38), acct('b', 'Team Beta', 3, 12, 10), acct('c', 'Team Gamma', 100, 30, 20)]
+  let s = panelStatus(snapOff(full, 'a', ['b']), NOW)
+  assert.equal(s.headline, '启用的号都用满了')
+  assert.match(s.sub, /Team Beta 已禁用，不会切过去/)
+  // The default is disabled and an enabled account has room: about to be left.
+  s = panelStatus(snapOff(team(), 'b', ['b']), NOW)
+  assert.equal(s.kind, 'disabled')
+  assert.match(s.headline, /^Team Beta 已禁用，马上换到 /)
+  // ...and none has room: it stays, with the reason.
+  s = panelStatus(snapOff(full, 'b', ['b']), NOW)
+  assert.equal(s.headline, 'Team Beta 已禁用，但启用的号都没有额度')
+  assert.match(s.sub, /先留在 Team Beta · .*恢复后换走/)
+  s = panelStatus(snapOff(full, 'a', ['a', 'b', 'c']), NOW)
+  assert.deepEqual([s.kind, s.headline], ['paused', '没有启用的号'])
+  s = panelStatus(snapOff(team(), 'a', [], { disabledProblem: 'unread' }), NOW)
+  assert.deepEqual([s.kind, s.headline], ['paused', '读不到禁用名单，先不换号'])
+  const corrupt = renderPanel(snapOff(team(), 'a', [], { disabledProblem: 'corrupt' }), { ...idle, open: 'a' }, NOW)
+  assert.match(corrupt, /data-action="disabled-reset">重建名单（全部启用）</)
+  assert.match(tileOf(corrupt, 'a'), /data-action="disable" data-id="a" data-off="true" disabled/, 'nothing to change in a list that is not known')
+})
+
+test('disabled accounts in English', () => {
+  setLang('en')
+  try {
+    const data = snapOff(team(), 'a', ['b'])
+    const b = tileOf(renderPanel(data, { ...idle, open: 'b' }, NOW), 'b')
+    assert.match(b, /<span class="offt">disabled<\/span>/)
+    assert.match(b, />Enable<\/button>/)
+    assert.match(b, /Disabled: the plugin never switches to it\. Its usage is still read and its sign-in still renewed\./)
+    assert.match(tileOf(renderPanel(data, { ...idle, open: 'a' }, NOW), 'a'), />Disable<\/button>/)
+    const full = [acct('a', 'Team Alpha', 100, 41, 38), acct('b', 'Team Beta', 3, 12, 10)]
+    assert.equal(panelStatus(snapOff(full, 'a', ['b']), NOW).headline, 'Every enabled account is used up')
+  } finally {
+    setLang('zh')
+  }
 })
